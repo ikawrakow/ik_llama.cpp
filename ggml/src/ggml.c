@@ -24435,92 +24435,35 @@ static void ggml_compute_forward_upscale_f32(
             }
         }
     } else if (mode == GGML_SCALE_MODE_BILINEAR) {
-        // horizontal taps depend only on i0: compute them once per thread
-        GGML_ASSERT(ne00 <= INT32_MAX);
-        const size_t tap_size = (size_t) ne0 * GGML_UPSCALE_BILINEAR_TAP_SIZE;
-        GGML_ASSERT(params->wdata != NULL);
-        GGML_ASSERT((size_t) ith * (tap_size + CACHE_LINE_SIZE) + tap_size <= params->wsize);
-
-        char * wbase = (char *) params->wdata + ith * (tap_size + CACHE_LINE_SIZE);
-        int32_t * x0s = (int32_t *) wbase;
-        int32_t * x1s = x0s + ne0;
-        float   * dxs = (float *) (x1s + ne0);
-
-        const float sf0i = 1.0f / sf0;
-        const float sf1i = 1.0f / sf1;
-
-        for (int64_t i0 = 0; i0 < ne0; i0++) {
-            const float x = ((float)i0 + pixel_offset) * sf0i - pixel_offset;
-            const int64_t x0_raw = (int64_t) floorf(x);
-            const int64_t x1_raw = x0_raw + 1;
-
-            const int64_t x0 = GGML_CLAMP(x0_raw, 0, ne00 - 1);
-            const int64_t x1 = GGML_CLAMP(x1_raw, 0, ne00 - 1);
-
-            float dx = x - (float)x0;
-            dx = GGML_CLAMP(dx, 0.0f, 1.0f);
-
-            x0s[i0] = (int32_t) x0;
-            x1s[i0] = (int32_t) x1;
-            dxs[i0] = dx;
-        }
-
-        const bool src_cont = src0->nb[0] == sizeof(float);
-        const bool dst_cont = dst->nb[0] == sizeof(float);
-
         for (int64_t i3 = 0; i3 < ne3; i3++) {
-            const int64_t i03_raw = (int64_t) (i3 / sf3);
-            const int64_t i03 = GGML_CLAMP(i03_raw, 0, ne03 - 1);
+            const int64_t i03 = i3 / sf3;
             for (int64_t i2 = ith; i2 < ne2; i2 += nth) {
-                const int64_t i02_raw = (int64_t) (i2 / sf2);
-                const int64_t i02 = GGML_CLAMP(i02_raw, 0, ne02 - 1);
-
-                const char * src_plane = (const char *)src0->data + i02*nb02 + i03*nb03;
-                      char * dst_plane = (      char *)dst->data  + i2*nb2  + i3*nb3;
-
+                const int64_t i02 = i2 / sf2;
                 for (int64_t i1 = 0; i1 < ne1; i1++) {
-                    const float y = ((float)i1 + pixel_offset) * sf1i - pixel_offset;
-                    const int64_t y0_raw = (int64_t) floorf(y);
-                    const int64_t y1_raw = y0_raw + 1;
-
-                    const int64_t y0 = GGML_CLAMP(y0_raw, 0, ne01 - 1);
-                    const int64_t y1 = GGML_CLAMP(y1_raw, 0, ne01 - 1);
-
+                    const float y = ((float)i1 + pixel_offset) / sf1 - pixel_offset;
+                    int64_t y0 = (int64_t)floorf(y);
+                    int64_t y1 = y0 + 1;
+                    y0 = MAX(0, MIN(y0, ne01 - 1));
+                    y1 = MAX(0, MIN(y1, ne01 - 1));
                     float dy = y - (float)y0;
-                    dy = GGML_CLAMP(dy, 0.0f, 1.0f);
+                    dy = MAX(0.0f, MIN(dy, 1.0f));
 
-                    const char * row0 = src_plane + y0*nb01;
-                    const char * row1 = src_plane + y1*nb01;
-                          char * orow = dst_plane + i1*nb1;
+                    for (int64_t i0 = 0; i0 < ne0; i0++) {
+                        const float x = ((float)i0 + pixel_offset) / sf0 - pixel_offset;
+                        int64_t x0 = (int64_t)floorf(x);
+                        int64_t x1 = x0 + 1;
+                        x0 = MAX(0, MIN(x0, ne00 - 1));
+                        x1 = MAX(0, MIN(x1, ne00 - 1));
+                        float dx = x - (float)x0;
+                        dx = MAX(0.0f, MIN(dx, 1.0f));
 
-                    if (src_cont && dst_cont) {
-                        const float * r0 = (const float *) row0;
-                        const float * r1 = (const float *) row1;
-                        float * d = (float *) orow;
+                        const float a = *(const float *)((const char *)src0->data + x0*nb00 + y0*nb01 + i02*nb02 + i03*nb03);
+                        const float b = *(const float *)((const char *)src0->data + x1*nb00 + y0*nb01 + i02*nb02 + i03*nb03);
+                        const float c = *(const float *)((const char *)src0->data + x0*nb00 + y1*nb01 + i02*nb02 + i03*nb03);
+                        const float d = *(const float *)((const char *)src0->data + x1*nb00 + y1*nb01 + i02*nb02 + i03*nb03);
 
-                        for (int64_t i0 = 0; i0 < ne0; i0++) {
-                            const float dx = dxs[i0];
-                            const float v00 = r0[x0s[i0]];
-                            const float v01 = r0[x1s[i0]];
-                            const float v10 = r1[x0s[i0]];
-                            const float v11 = r1[x1s[i0]];
-
-                            const float top = v00 + dx * (v01 - v00);
-                            const float bot = v10 + dx * (v11 - v10);
-                            d[i0] = top + dy * (bot - top);
-                        }
-                    } else {
-                        for (int64_t i0 = 0; i0 < ne0; i0++) {
-                            const float dx = dxs[i0];
-                            const float v00 = *(const float *)(row0 + (size_t) x0s[i0]*nb00);
-                            const float v01 = *(const float *)(row0 + (size_t) x1s[i0]*nb00);
-                            const float v10 = *(const float *)(row1 + (size_t) x0s[i0]*nb00);
-                            const float v11 = *(const float *)(row1 + (size_t) x1s[i0]*nb00);
-
-                            const float top = v00 + dx * (v01 - v00);
-                            const float bot = v10 + dx * (v11 - v10);
-                            *(float *)(orow + i0*nb0) = top + dy * (bot - top);
-                        }
+                        float * y_dst = (float *)((char *)dst->data + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+                        *y_dst = a*(1 - dx)*(1 - dy) + b*dx*(1 - dy) + c*(1 - dx)*dy + d*dx*dy;
                     }
                 }
             }
