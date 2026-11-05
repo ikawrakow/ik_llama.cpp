@@ -327,6 +327,7 @@ class TensorNameMap:
             "model.layers.{bid}.mlp.gate.expert_bias",                  # bailingmoe2
             "model.layers.{bid}.mlp.expert_bias",                       # hy_v3
             "model.layers.{bid}.block_sparse_moe.e_score_correction",   # minimax-m2
+            "model.layers.{bid}.block_sparse_moe.gate.e_score_correction", # kimi-k3
             "model.layers.{bid}.mlp.experts.e_score_correction_bias",   # laguna
             "model.layers.{bid}.mlp.experts.e_score_correction",        # laguna
             "model.layers.{bid}.feed_forward.expert_bias",              # lfm2moe
@@ -383,6 +384,21 @@ class TensorNameMap:
 
         MODEL_TENSOR.FFN_EFFORT_STEER: (
             "model.layers.{bid}.moe.reasoning_effort_steering",  # raon1
+        ),
+
+        MODEL_TENSOR.FFN_ROUTED_DOWN: (
+            "model.layers.{bid}.block_sparse_moe.routed_expert_down_proj",  # kimi-k3
+            "model.layers.{bid}.mlp.routed_expert_down_proj",
+        ),
+
+        MODEL_TENSOR.FFN_ROUTED_UP: (
+            "model.layers.{bid}.block_sparse_moe.routed_expert_up_proj",  # kimi-k3
+            "model.layers.{bid}.mlp.routed_expert_up_proj",
+        ),
+
+        MODEL_TENSOR.FFN_ROUTED_NORM: (
+            "model.layers.{bid}.block_sparse_moe.routed_expert_norm",  # kimi-k3
+            "model.layers.{bid}.mlp.routed_expert_norm",
         ),
 
         # AWQ-activation gate
