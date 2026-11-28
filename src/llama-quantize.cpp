@@ -240,134 +240,81 @@ static void llama_tensor_dequantize_internal(
 }
 
 static ggml_type change_type_if_necessary(ggml_type new_type, int nx, int ny, bool repack_is_forbidden) {
-    bool convert_incompatible_tensor = false;
-    switch(new_type) {
-    case GGML_TYPE_Q2_K:
-    case GGML_TYPE_Q3_K:
-    case GGML_TYPE_Q4_K:
-    case GGML_TYPE_Q5_K:
-    case GGML_TYPE_Q6_K:
-    case GGML_TYPE_IQ4_XS:
-    case GGML_TYPE_IQ2_XS:
-    case GGML_TYPE_IQ2_XXS:
-    case GGML_TYPE_IQ2_S:
-    case GGML_TYPE_IQ3_XXS:
-    case GGML_TYPE_IQ1_S:
-    case GGML_TYPE_IQ3_S:
-    case GGML_TYPE_IQ1_M:
-    case GGML_TYPE_IQ4_K:
-    case GGML_TYPE_IQ2_K:
-    case GGML_TYPE_IQ5_K:
-    case GGML_TYPE_IQ3_K:
-    case GGML_TYPE_Q4_K_R4:
-    case GGML_TYPE_IQ6_K:
-    case GGML_TYPE_IQ4_KS:
-    case GGML_TYPE_IQ4_XS_R8:
-    case GGML_TYPE_IQ2_KS:
-    case GGML_TYPE_IQ4_KSS:
-    case GGML_TYPE_Q6_K_R4:
-    case GGML_TYPE_Q5_K_R4:
-    case GGML_TYPE_Q3_K_R4:
-    case GGML_TYPE_Q2_K_R4:
-    case GGML_TYPE_IQ4_K_R4:
-    case GGML_TYPE_Q8_K_R8:
-    case GGML_TYPE_IQ3_K_R4:
-    case GGML_TYPE_IQ2_K_R4:
-    case GGML_TYPE_IQ5_K_R4:
-    case GGML_TYPE_IQ4_KS_R4:
-    case GGML_TYPE_IQ3_XXS_R4:
-    case GGML_TYPE_IQ2_XXS_R4:
-    case GGML_TYPE_IQ2_XS_R4:
-    case GGML_TYPE_IQ2_S_R4:
-    case GGML_TYPE_IQ3_S_R4:
-    case GGML_TYPE_IQ3_KS:
-    case GGML_TYPE_IQ2_KT:
-    case GGML_TYPE_IQ3_KT:
-    case GGML_TYPE_IQ4_KT:
-    case GGML_TYPE_IQ5_KS:
-    case GGML_TYPE_IQ5_KS_R4:
-    case GGML_TYPE_IQ2_KL:
-    case GGML_TYPE_IQ1_KT:
-    case GGML_TYPE_IQ1_S_R4:
-    case GGML_TYPE_IQ1_M_R4:
-    case GGML_TYPE_NVFP4_KS:
+    if (new_type == GGML_TYPE_COUNT) return GGML_TYPE_COUNT;
+    ggml_type fallback_type = new_type;
+    bool checked = false;
+    switch (new_type) {
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:       fallback_type = GGML_TYPE_IQ1_KT; break;
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XXS_R4:  fallback_type = GGML_TYPE_IQ2_KT; break;
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_XS_R4:
+        case GGML_TYPE_IQ2_KS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ2_S_R4:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_XXS_R4:
+        case GGML_TYPE_IQ1_S_R4:
+        case GGML_TYPE_IQ1_M_R4:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q2_K_R4:
+        case GGML_TYPE_IQ2_K:
+        case GGML_TYPE_IQ2_K_R4:
+        case GGML_TYPE_IQ2_KL:
+        case GGML_TYPE_IQ1_KT:
+        case GGML_TYPE_IQ2_KT:      fallback_type = GGML_TYPE_IQ3_KT; break;
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_S_R4:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q3_K_R4:
+        case GGML_TYPE_IQ3_KS:
+        case GGML_TYPE_IQ3_K:
+        case GGML_TYPE_IQ3_K_R4:    fallback_type = GGML_TYPE_IQ4_KT; break;
+        case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_KS:
+        case GGML_TYPE_IQ4_KS_R4:
+        case GGML_TYPE_IQ4_XS_R8:
+        case GGML_TYPE_IQ3_KT:
+        case GGML_TYPE_IQ4_KT:
+        case GGML_TYPE_IQ4_XS:      fallback_type = ny % 16 == 0 && !repack_is_forbidden ? GGML_TYPE_IQ4_KS_R16 : GGML_TYPE_IQ4_NL; break;
+        case GGML_TYPE_IQ4_K:
+        case GGML_TYPE_IQ4_K_R4:
+        case GGML_TYPE_Q4_K_R4:
+        case GGML_TYPE_IQ5_KS:
+        case GGML_TYPE_IQ5_KS_R4:
+        case GGML_TYPE_Q4_K:        fallback_type = GGML_TYPE_Q5_0; break;
+        case GGML_TYPE_IQ5_K:
+        case GGML_TYPE_IQ5_K_R4:
+        case GGML_TYPE_Q5_K_R4:
+        case GGML_TYPE_Q5_K:        fallback_type = GGML_TYPE_Q6_0; break;
+        case GGML_TYPE_IQ6_K:
+        case GGML_TYPE_Q6_K_R4:
+        case GGML_TYPE_Q8_K_R8:
+        case GGML_TYPE_Q6_K:        fallback_type = GGML_TYPE_Q8_0; break;
+        case GGML_TYPE_NVFP4_KS:    fallback_type = GGML_TYPE_MXFP4; break;
+        case GGML_TYPE_IQ3_KS_R16:  fallback_type = GGML_TYPE_IQ4_KT;
+                                    if (nx % 32 == 0 && ny % 16 == 0) return new_type;
+                                    else {
+                                        LLAMA_LOG_WARN("\n\n%s : tensor %d x %d is not compatible with %s (needs cols %% 32 == 0 and rows %% 16 == 0)", __func__, nx, ny, ggml_type_name(new_type));
+                                        new_type = fallback_type;
+                                    }
+                                    checked = true;
+                                    break;
+        case GGML_TYPE_IQ1_BN:
+        case GGML_TYPE_IQ2_BN:
+        case GGML_TYPE_IQ2_BN_R4:   if (nx % QK_IQ1BN != 0) fallback_type = GGML_TYPE_COUNT;
+        default:                    if (fallback_type == GGML_TYPE_COUNT) throw std::runtime_error("\nUnsupported tensor size encountered\n");
+                                    return new_type;
+    }
+    if (!checked) {
         const int blck = ggml_row_blck_size(new_type);
         if (nx % blck != 0) {
             LLAMA_LOG_WARN("\n\n%s : tensor cols %d x %d are not divisible by %d, required for %s", __func__, nx, ny, blck, ggml_type_name(new_type));
-            convert_incompatible_tensor = true;
+            new_type = fallback_type;
         }
-        break;
-    case GGML_TYPE_IQ1_BN:
-    case GGML_TYPE_IQ2_BN:
-    case GGML_TYPE_IQ2_BN_R4:
-        if (nx % QK_IQ1BN != 0) {
-            convert_incompatible_tensor = true;
-        }
-        break;
-    case GGML_TYPE_IQ3_KS_R16:
-        if (nx % 32 != 0 || ny % 16 != 0) {
-            LLAMA_LOG_WARN("\n\n%s : tensor %d x %d is not compatible with %s (needs cols %% 32 == 0 and rows %% 16 == 0)", __func__, nx, ny, ggml_type_name(new_type));
-            convert_incompatible_tensor = true;
-        }
-        break;
     }
-
-    if (convert_incompatible_tensor) {
-        switch (new_type) {
-            case GGML_TYPE_IQ1_S:
-            case GGML_TYPE_IQ1_M: new_type = GGML_TYPE_IQ1_KT; break;
-            case GGML_TYPE_IQ2_XXS:
-            case GGML_TYPE_IQ2_XXS_R4: new_type = GGML_TYPE_IQ2_KT; break;
-            case GGML_TYPE_IQ2_XS:
-            case GGML_TYPE_IQ2_XS_R4:
-            case GGML_TYPE_IQ2_KS:
-            case GGML_TYPE_IQ2_S:
-            case GGML_TYPE_IQ2_S_R4:
-            case GGML_TYPE_IQ3_XXS:
-            case GGML_TYPE_IQ3_XXS_R4:
-            case GGML_TYPE_IQ1_S_R4:
-            case GGML_TYPE_IQ1_M_R4:
-            case GGML_TYPE_Q2_K:
-            case GGML_TYPE_Q2_K_R4:
-            case GGML_TYPE_IQ2_K:
-            case GGML_TYPE_IQ2_K_R4:
-            case GGML_TYPE_IQ2_KL:
-            case GGML_TYPE_IQ1_KT:
-            case GGML_TYPE_IQ2_KT: new_type = GGML_TYPE_IQ3_KT; break;
-            case GGML_TYPE_IQ3_S:
-            case GGML_TYPE_IQ3_S_R4:
-            case GGML_TYPE_Q3_K:
-            case GGML_TYPE_Q3_K_R4:
-            case GGML_TYPE_IQ3_KS:
-            case GGML_TYPE_IQ3_K:
-            case GGML_TYPE_IQ3_KS_R16:
-            case GGML_TYPE_IQ3_K_R4: new_type = GGML_TYPE_IQ4_KT; break;
-            case GGML_TYPE_IQ4_KSS:
-            case GGML_TYPE_IQ4_KS:
-            case GGML_TYPE_IQ4_KS_R4:
-            case GGML_TYPE_IQ4_KS_R16:
-            case GGML_TYPE_IQ4_XS_R8:
-            case GGML_TYPE_IQ3_KT:
-            case GGML_TYPE_IQ4_KT:
-            case GGML_TYPE_IQ4_XS: new_type = ny % 16 == 0 && !repack_is_forbidden ? GGML_TYPE_IQ4_KS_R16 : GGML_TYPE_IQ4_NL; break;
-            case GGML_TYPE_IQ4_K:
-            case GGML_TYPE_IQ4_K_R4:
-            case GGML_TYPE_Q4_K_R4:
-            case GGML_TYPE_IQ5_KS:
-            case GGML_TYPE_IQ5_KS_R4:
-            case GGML_TYPE_IQ5_KS_R16:
-            case GGML_TYPE_Q4_K:   new_type = GGML_TYPE_Q5_0;   break;
-            case GGML_TYPE_IQ5_K:
-            case GGML_TYPE_IQ5_K_R4:
-            case GGML_TYPE_Q5_K_R4:
-            case GGML_TYPE_Q5_K:   new_type = GGML_TYPE_Q6_0;   break;
-            case GGML_TYPE_IQ6_K:
-            case GGML_TYPE_Q6_K_R4:
-            case GGML_TYPE_Q8_K_R8:
-            case GGML_TYPE_Q6_K:   new_type = GGML_TYPE_Q8_0;   break;
-            case GGML_TYPE_NVFP4_KS: new_type = GGML_TYPE_MXFP4; break;
-            default: throw std::runtime_error("\nUnsupported tensor size encountered\n");
-        }
+    if (new_type == fallback_type) {
         if (nx % ggml_row_blck_size(new_type) != 0) {
             new_type = GGML_TYPE_F16;
         }
