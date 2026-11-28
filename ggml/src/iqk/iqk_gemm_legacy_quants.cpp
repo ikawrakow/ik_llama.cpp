@@ -2001,12 +2001,16 @@ template <int nrc_y>
 static inline void mul_mat_q8_0_r8_q8_2_avx2(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     GGML_ASSERT(nrc_x%8 == 0);
     Q8<nrc_y, block_q8_2_x4> q8(info);
-    auto m1 = _mm256_set1_epi16(1);
     int nb = n / QK8_0;
     __m256 acc[nrc_y] = {};
     float d8[4*nrc_y];
     __m256i qx[4], sx[4];
+#ifdef HAVE_VNNI256
+    auto dot = [&qx, &sx] (const int8_t * qy) {
+#else
+    auto m1 = _mm256_set1_epi16(1);
     auto dot = [&qx, &sx, &m1] (const int8_t * qy) {
+#endif
         auto y128 = _mm_loadu_si128((const __m128i*)qy);
         auto y = MM256_SET1_M128I(y128);
 #ifdef HAVE_VNNI256
