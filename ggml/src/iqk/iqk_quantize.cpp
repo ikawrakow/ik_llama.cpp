@@ -9681,33 +9681,33 @@ bool iqk_should_modify_tensor([[maybe_unused]] const struct ggml_tensor * tensor
     //return mptr ? true : false;
 }
 
-bool iqk_modify_tensor(struct ggml_tensor * tensor) {
+bool iqk_modify_tensor([[maybe_unused]] struct ggml_tensor * tensor) {
     return false;
-    auto mptr = get_modify_info(tensor->type);
-    if (!mptr) return false;
-    if (is_forbidden_tensor(std::string{tensor->name})) return false;
+    // auto mptr = get_modify_info(tensor->type);
+    // if (!mptr) return false;
+    // if (is_forbidden_tensor(std::string{tensor->name})) return false;
 
-    auto& m = *mptr;
-    int nrows = ggml_nrows(tensor);
-    int nchunks = nrows/m.nrows;
-    int max_thread = std::max(1, int(std::thread::hardware_concurrency()/2));
-    int nthread = std::min(nchunks, max_thread);
-    auto row_size = ggml_row_size(tensor->type, tensor->ne[0]);
-    std::atomic<int> counter(0);
-    auto compute = [&counter, &m, tensor, row_size, nchunks] () {
-        int64_t n_per_call = m.nrows*tensor->ne[0];
-        while (true) {
-            int row = counter.fetch_add(1);
-            if (row >= nchunks) break;
-            m.mod_func(n_per_call, (char *)tensor->data + row_size*row*m.nrows);
-        }
-    };
-    std::vector<std::thread> workers(nthread-1);
-    for (auto& w : workers) w = std::thread(compute);
-    compute();
-    for (auto& w : workers) w.join();
+    // auto& m = *mptr;
+    // int nrows = ggml_nrows(tensor);
+    // int nchunks = nrows/m.nrows;
+    // int max_thread = std::max(1, int(std::thread::hardware_concurrency()/2));
+    // int nthread = std::min(nchunks, max_thread);
+    // auto row_size = ggml_row_size(tensor->type, tensor->ne[0]);
+    // std::atomic<int> counter(0);
+    // auto compute = [&counter, &m, tensor, row_size, nchunks] () {
+    //     int64_t n_per_call = m.nrows*tensor->ne[0];
+    //     while (true) {
+    //         int row = counter.fetch_add(1);
+    //         if (row >= nchunks) break;
+    //         m.mod_func(n_per_call, (char *)tensor->data + row_size*row*m.nrows);
+    //     }
+    // };
+    // std::vector<std::thread> workers(nthread-1);
+    // for (auto& w : workers) w = std::thread(compute);
+    // compute();
+    // for (auto& w : workers) w.join();
 
-    return true;
+    // return true;
 }
 
 namespace {
