@@ -168,7 +168,7 @@ struct mtmd_context {
         clip_context_params ctx_clip_params {
             /* use_gpu           */ ctx_params.use_gpu,
             /* verbosity         */ ctx_params.verbosity,
-            /* flash_attn_type   */ CLIP_FLASH_ATTN_TYPE_DISABLED,
+            /* flash_attn_type   */ mtmd_get_clip_flash_attn_type(ctx_params.flash_attn_type),
             /* image_min_tokens  */ ctx_params.image_min_tokens,
             /* image_max_tokens  */ ctx_params.image_max_tokens,
             /* kq_type           */ ctx_params.kq_type,
@@ -279,7 +279,10 @@ struct mtmd_context {
             img_end = "[IMG_END]";
 
         } else if (proj == PROJECTOR_TYPE_QWEN2VL || proj == PROJECTOR_TYPE_QWEN25VL || proj == PROJECTOR_TYPE_QWEN3VL || proj == PROJECTOR_TYPE_LING3VL) {
-            // <|vision_start|> ... (image embeddings) ... <|vision_end|>
+            img_beg = "<|vision_start|>";
+            img_end = "<|vision_end|>";
+
+        } else if (proj == PROJECTOR_TYPE_LFM3VL) {
             img_beg = "<|vision_start|>";
             img_end = "<|vision_end|>";
 
