@@ -241,40 +241,77 @@ static void llama_tensor_dequantize_internal(
 
 static ggml_type change_type_if_necessary(ggml_type new_type, int nx, int ny, bool repack_is_forbidden) {
     bool convert_incompatible_tensor = false;
-    if (new_type == GGML_TYPE_Q2_K    || new_type == GGML_TYPE_Q3_K    || new_type == GGML_TYPE_Q4_K   ||
-        new_type == GGML_TYPE_Q5_K    || new_type == GGML_TYPE_Q6_K    || new_type == GGML_TYPE_IQ4_XS ||
-        new_type == GGML_TYPE_IQ2_XS  || new_type == GGML_TYPE_IQ2_XXS || new_type == GGML_TYPE_IQ2_S  ||
-        new_type == GGML_TYPE_IQ3_XXS || new_type == GGML_TYPE_IQ1_S   || new_type == GGML_TYPE_IQ3_S  ||
-        new_type == GGML_TYPE_IQ1_M   || new_type == GGML_TYPE_IQ4_K   || new_type == GGML_TYPE_IQ2_K  ||
-        new_type == GGML_TYPE_IQ5_K   || new_type == GGML_TYPE_IQ3_K   || new_type == GGML_TYPE_Q4_K_R4 ||
-        new_type == GGML_TYPE_IQ6_K   || new_type == GGML_TYPE_IQ4_KS  || new_type == GGML_TYPE_IQ4_XS_R8 ||
-        new_type == GGML_TYPE_IQ2_KS  || new_type == GGML_TYPE_IQ4_KSS || new_type == GGML_TYPE_Q6_K_R4 ||
-        new_type == GGML_TYPE_Q5_K_R4 || new_type == GGML_TYPE_Q3_K_R4 || new_type == GGML_TYPE_Q2_K_R4 ||
-        new_type == GGML_TYPE_IQ4_K_R4|| new_type == GGML_TYPE_Q8_K_R8 || new_type == GGML_TYPE_IQ3_K_R4||
-        new_type == GGML_TYPE_IQ2_K_R4|| new_type == GGML_TYPE_IQ5_K_R4|| new_type == GGML_TYPE_IQ4_KS_R4 ||
-        new_type == GGML_TYPE_IQ3_XXS_R4 || new_type == GGML_TYPE_IQ2_XXS_R4 || new_type == GGML_TYPE_IQ2_XS_R4 ||
-        new_type == GGML_TYPE_IQ2_S_R4|| new_type == GGML_TYPE_IQ3_S_R4|| new_type == GGML_TYPE_IQ3_KS ||
-        new_type == GGML_TYPE_IQ2_KT  || new_type == GGML_TYPE_IQ3_KT  || new_type == GGML_TYPE_IQ4_KT ||
-        new_type == GGML_TYPE_IQ5_KS || new_type == GGML_TYPE_IQ5_KS_R4|| new_type == GGML_TYPE_IQ2_KL ||
-        new_type == GGML_TYPE_IQ1_KT  || new_type == GGML_TYPE_IQ1_S_R4 ||
-        new_type == GGML_TYPE_IQ1_M_R4 || new_type == GGML_TYPE_NVFP4_KS) {
+    switch(new_type) {
+    case GGML_TYPE_Q2_K:
+    case GGML_TYPE_Q3_K:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_K:
+    case GGML_TYPE_Q6_K:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ2_XS:
+    case GGML_TYPE_IQ2_XXS:
+    case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ1_S:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ1_M:
+    case GGML_TYPE_IQ4_K:
+    case GGML_TYPE_IQ2_K:
+    case GGML_TYPE_IQ5_K:
+    case GGML_TYPE_IQ3_K:
+    case GGML_TYPE_Q4_K_R4:
+    case GGML_TYPE_IQ6_K:
+    case GGML_TYPE_IQ4_KS:
+    case GGML_TYPE_IQ4_XS_R8:
+    case GGML_TYPE_IQ2_KS:
+    case GGML_TYPE_IQ4_KSS:
+    case GGML_TYPE_Q6_K_R4:
+    case GGML_TYPE_Q5_K_R4:
+    case GGML_TYPE_Q3_K_R4:
+    case GGML_TYPE_Q2_K_R4:
+    case GGML_TYPE_IQ4_K_R4:
+    case GGML_TYPE_Q8_K_R8:
+    case GGML_TYPE_IQ3_K_R4:
+    case GGML_TYPE_IQ2_K_R4:
+    case GGML_TYPE_IQ5_K_R4:
+    case GGML_TYPE_IQ4_KS_R4:
+    case GGML_TYPE_IQ3_XXS_R4:
+    case GGML_TYPE_IQ2_XXS_R4:
+    case GGML_TYPE_IQ2_XS_R4:
+    case GGML_TYPE_IQ2_S_R4:
+    case GGML_TYPE_IQ3_S_R4:
+    case GGML_TYPE_IQ3_KS:
+    case GGML_TYPE_IQ2_KT:
+    case GGML_TYPE_IQ3_KT:
+    case GGML_TYPE_IQ4_KT:
+    case GGML_TYPE_IQ5_KS:
+    case GGML_TYPE_IQ5_KS_R4:
+    case GGML_TYPE_IQ2_KL:
+    case GGML_TYPE_IQ1_KT:
+    case GGML_TYPE_IQ1_S_R4:
+    case GGML_TYPE_IQ1_M_R4:
+    case GGML_TYPE_NVFP4_KS:
         const int blck = ggml_row_blck_size(new_type);
         if (nx % blck != 0) {
             LLAMA_LOG_WARN("\n\n%s : tensor cols %d x %d are not divisible by %d, required for %s", __func__, nx, ny, blck, ggml_type_name(new_type));
             convert_incompatible_tensor = true;
         }
-    }
-    if (new_type == GGML_TYPE_IQ1_BN || new_type == GGML_TYPE_IQ2_BN || new_type == GGML_TYPE_IQ2_BN_R4) {
+        break;
+    case GGML_TYPE_IQ1_BN:
+    case GGML_TYPE_IQ2_BN:
+    case GGML_TYPE_IQ2_BN_R4:
         if (nx % QK_IQ1BN != 0) {
             convert_incompatible_tensor = true;
         }
-    }
-    if (new_type == GGML_TYPE_IQ3_KS_R16) {
+        break;
+    case GGML_TYPE_IQ3_KS_R16:
         if (nx % 32 != 0 || ny % 16 != 0) {
             LLAMA_LOG_WARN("\n\n%s : tensor %d x %d is not compatible with %s (needs cols %% 32 == 0 and rows %% 16 == 0)", __func__, nx, ny, ggml_type_name(new_type));
             convert_incompatible_tensor = true;
         }
+        break;
     }
+
     if (convert_incompatible_tensor) {
         switch (new_type) {
             case GGML_TYPE_IQ1_S:
