@@ -1180,6 +1180,7 @@ static ggml_backend_i ggml_backend_rpc_interface = {
     /* .event_record            = */ ggml_backend_rpc_event_record,
     /* .event_wait              = */ ggml_backend_rpc_event_wait,
     /* .event_synchronize       = */ ggml_backend_rpc_device_event_synchronize,
+    /* .cpy_all_inputs          = */ NULL,
 };
 
 GGML_API GGML_CALL ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device) {
@@ -1226,14 +1227,12 @@ extern "C" GGML_CALL int ggml_backend_rpc_reg_devices();
 GGML_CALL int ggml_backend_rpc_reg_devices() {
     //static std::unordered_map<std::string, ggml_backend_buffer_type_t> buft_map;
     int device_count = (int)rpc_server_map.size();
-    int i = 0;
     for (auto& it : rpc_server_map)
     {     
         std::string name = it.second->name;
         std::string endpoint = std::string(it.second->endpoint);
         uint32_t device = it.second->device;
         ggml_backend_register(name.c_str(), ggml_backend_reg_rpc_init, ggml_backend_rpc_buffer_type(endpoint.c_str(), device), &(it.second));
-        i++;
     }
     return device_count;
 }
