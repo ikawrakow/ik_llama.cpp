@@ -304,6 +304,7 @@ static ggml_type change_type_if_necessary(ggml_type new_type, int nx, int ny, bo
         case GGML_TYPE_IQ1_BN:
         case GGML_TYPE_IQ2_BN:
         case GGML_TYPE_IQ2_BN_R4:   if (nx % QK_IQ1BN != 0) fallback_type = GGML_TYPE_COUNT;
+                                    [[fallthrough]];
         default:                    if (fallback_type == GGML_TYPE_COUNT) throw std::runtime_error("\nUnsupported tensor size encountered\n");
                                     return new_type;
     }
