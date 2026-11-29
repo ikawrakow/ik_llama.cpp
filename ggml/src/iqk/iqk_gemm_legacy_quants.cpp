@@ -4766,7 +4766,7 @@ void mul_mat_qx_r8_q8_0(int n, const void * vx, size_t bx, const DataInfo& info,
             }
         }
         for (int ib = 4*(nb/4); ib < nb; ++ib) {
-            auto scales = deq.prepare(ib, 0, qx);
+            auto scales = deq.prepare(ib/4, ib%4, qx);
             for (int iy = 0; iy < nrc_y; ++iy) {
                 auto qy = (const block_q8_0 *)q8.y[iy];
                 auto y = vld1q_s8_x2(qy[ib].qs);
