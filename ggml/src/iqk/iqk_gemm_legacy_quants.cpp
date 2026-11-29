@@ -5715,6 +5715,27 @@ void iqk_convert_nvfp4_ks_q80_r8(int n, const void * vx, size_t bx, void * vy, i
     }
 }
 
+void iqk_convert_mxfp4_r8_q80_r8(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    const int nb = n/QK_MXFP4;
+    block_q8_0_r8 * y = (block_q8_0_r8 *)vy;
+    const auto m4     = vdupq_n_u8(0xf);
+    const auto values = vld1q_s8(kvalues_mxfp4);
+    for (int ix = 0; ix < nrc_x; ix += 8) {
+        auto x = (const block_mxfp4_r8 *)((const char *)vx + ix*bx);
+        for (int i = 0; i < nb; ++i) {
+            for (int k = 0; k < 8; ++k) {
+                y[i].d[k] = GGML_FP32_TO_FP16(GGML_E8M0_TO_FP32_HALF(x[i].e[k]));
+            }
+            for (int j = 0; j < 8; ++j) {
+                auto v = vld1q_u8(x[i].qs + 16*j);
+                vst1q_s8(y[i].qs + 16*j,       vqtbl1q_s8(values, vandq_u8(v, m4)));
+                vst1q_s8(y[i].qs + 16*j + 128, vqtbl1q_s8(values, vshrq_n_u8(v, 4)));
+            }
+        }
+        y += nb;
+    }
+}
+
 }
 
 bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx, void * vy, int nrc_x) {
@@ -5726,6 +5747,7 @@ bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx
         case GGML_TYPE_Q6_0  : iqk_convert_qX_q80_r8<block_q6_0, DeqQ60>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_IQ4_NL: iqk_convert_qX_q80_r8<block_iq4_nl, DeqIQ4NL>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_MXFP4 : iqk_convert_qX_q80_r8<block_mxfp4, DeqMXFP4>(n, vx, bx, vy, nrc_x); break;
+        case GGML_TYPE_MXFP4_R8: iqk_convert_mxfp4_r8_q80_r8(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_NVFP4_KS: iqk_convert_nvfp4_ks_q80_r8(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q8_0  : iqk_convert_qX_q80_r8<block_q8_0, DeqQ80>(n, vx, bx, vy, nrc_x); break;
         default: return false;
