@@ -4834,6 +4834,43 @@ struct Q4_0_R8_Dequantizer {
     const float32x4_t norm = vdupq_n_f32(1.f/16);
 };
 
+struct Q2_0_R8_Dequantizer {
+    Q2_0_R8_Dequantizer(const void * vx, size_t bx) : cx((const char *)vx), bx(bx) {}
+    inline void new_row(int ix) { iq2 = (const block_q2_0_r8 *)(cx + ix*bx); }
+    inline int8x16_t unpack(uint8x16_t bits) const {
+        return vsubq_s8(vreinterpretq_s8_u8(vandq_u8(bits, m3)), one);
+    }
+    inline float32x4x2_t prepare(int ib4, int k, int8x16_t * qx) const {
+        int ib = 4*ib4 + k;
+        const auto& x = iq2[ib/2];
+        const uint8_t * qs = x.qs + 64*(ib%2);
+        auto scales16 = vld1q_f16((const float16_t *)x.d);
+        float32x4x2_t scales = { vcvt_f32_f16(vget_low_f16(scales16)), vcvt_f32_f16(vget_high_f16(scales16)) };
+        for (int j = 0; j < 2; ++j) {
+            auto lo = vld1q_u8(qs + 16*j);
+            auto hi = vld1q_u8(qs + 16*j + 32);
+            qx[8*j+0] = unpack(lo);
+            qx[8*j+1] = unpack(hi);
+            qx[8*j+2] = unpack(vshrq_n_u8(lo, 2));
+            qx[8*j+3] = unpack(vshrq_n_u8(hi, 2));
+            qx[8*j+4] = unpack(vshrq_n_u8(lo, 4));
+            qx[8*j+5] = unpack(vshrq_n_u8(hi, 4));
+            qx[8*j+6] = unpack(vshrq_n_u8(lo, 6));
+            qx[8*j+7] = unpack(vshrq_n_u8(hi, 6));
+        }
+        return scales;
+    }
+    inline float32x4_t result(float32x4_t acc) const {
+        return acc;
+    }
+
+    const char * cx;
+    const size_t bx;
+    const block_q2_0_r8 * iq2;
+    const uint8x16_t m3 = vdupq_n_u8(0x03);
+    const int8x16_t one = vdupq_n_s8(1);
+};
+
 struct MXFP4_R8_Dequantizer {
     MXFP4_R8_Dequantizer(const void * vx, size_t bx) : cx((const char *)vx), bx(bx), values(vld1q_s8(kvalues_mxfp4)) {}
     inline void new_row(int ix) { iq4 = (const block_mxfp4_r8 *)(cx + ix*bx); }
@@ -5742,6 +5779,9 @@ bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mu
             break;
         case GGML_TYPE_MXFP4_R8:
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qx_r8_q8_0, MXFP4_R8_Dequantizer, kernels);
+            break;
+        case GGML_TYPE_Q2_0_R8:
+            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qx_r8_q8_0, Q2_0_R8_Dequantizer, kernels);
             break;
         case GGML_TYPE_Q5_0_R4:
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qx_r4_q8_0, Q5_0_R4_Dequantizer, kernels);
