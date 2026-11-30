@@ -1601,6 +1601,37 @@ void common_speculative_begin(common_speculative * spec, const llama_tokens & pr
     }
 }
 
+void common_speculative_prepare_dflash_prefill(
+        common_speculative * spec,
+        const common_params_speculative & params,
+        int32_t n_draft_max) {
+    if (spec == nullptr || n_draft_max <= 0 || params.autotune ||
+            (spec->tuner != nullptr && spec->tuner->enabled) ||
+            spec->configs.size() != 1 ||
+            !common_speculative_type_is_dflash_family(spec->configs[0].type)) {
+        return;
+    }
+
+    const auto runtime_stages = params.get_resolved_stages();
+    if (runtime_stages.size() != 1 || spec->impls.size() != 1 ||
+            !common_speculative_stage_chain_matches(runtime_stages, spec->configs)) {
+        return;
+    }
+
+    const common_params_speculative impl_params =
+            common_speculative_get_runtime_params(spec->configs[0], params, runtime_stages[0]);
+    if (impl_params.n_max <= 0) {
+        return;
+    }
+
+    auto * dflash_state = dynamic_cast<common_speculative_state_dflash *>(spec->impls[0].get());
+    if (dflash_state == nullptr) {
+        return;
+    }
+
+    dflash_state->prepare_prefill();
+}
+
 llama_tokens common_speculative_draft(
         common_speculative * spec,
         common_params_speculative & params,

@@ -121,6 +121,13 @@ void common_speculative_free(common_speculative * spec);
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, const llama_tokens & prompt);
 
+// Project DFlash-family prompt K/V at the prefill boundary when the caller has
+// resolved a fixed single-stage DFlash route and a positive usable draft budget.
+void common_speculative_prepare_dflash_prefill(
+        common_speculative * spec,
+        const common_params_speculative & params,
+        int32_t n_draft_max);
+
 // apply per-request runtime parameters before prompt warmup can touch companion state
 void common_speculative_prepare_request(common_speculative * spec, common_params_speculative & params);
 
