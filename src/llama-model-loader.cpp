@@ -29,6 +29,11 @@
 #include <atomic>
 #include <mutex>
 #include <cstring>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 #include <cmath>
 
 #if defined(_WIN32)
@@ -1733,7 +1738,7 @@ bool llama_model_loader::load_all_data(
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
     // Number of worker threads for cuda and host tensor loading.
-    const int n_workers = 8;
+    const int n_workers = getenv("LLAMA_LOAD_THREADS") ? std::max(1, atoi(getenv("LLAMA_LOAD_THREADS"))) : 8;
 
     std::vector<std::vector<no_init<uint8_t>>> read_bufs(n_workers);
 
@@ -1781,6 +1786,54 @@ bool llama_model_loader::load_all_data(
 #endif
 
 
+#if defined(__linux__)
+    // O_DIRECT path (see load_tensor). LLAMA_LOAD_DIRECT=0 turns it off.
+    const bool direct_io = !(getenv("LLAMA_LOAD_DIRECT") && atoi(getenv("LLAMA_LOAD_DIRECT")) == 0);
+    std::atomic<size_t> n_direct_bytes{0};
+    // Reads n_size bytes at file offset offs into dst through a 64 MiB bounce buffer (dst and offs rarely
+    // share the 512-byte alignment O_DIRECT needs). Returns false if the file cannot be opened with
+    // O_DIRECT (e.g. tmpfs), so the caller falls back to buffered reads; throws on read errors.
+    auto direct_read = [&](int file_fd, uint8_t * dst, size_t offs, size_t n_size, const char * name) -> bool {
+        constexpr size_t align = 4096;
+        constexpr size_t chunk = 64u << 20;
+        const std::string path = "/proc/self/fd/" + std::to_string(file_fd);
+        const int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
+        if (fd < 0) {
+            return false;
+        }
+        std::unique_ptr<uint8_t, decltype(&std::free)> bounce((uint8_t *) std::aligned_alloc(align, chunk), &std::free);
+        if (!bounce) {
+            close(fd);
+            return false;
+        }
+        const size_t end = offs + n_size;
+        for (size_t pos = offs & ~(align - 1); pos < end; ) {
+            const size_t  want = std::min(chunk, ((end - pos) + align - 1) & ~(align - 1));
+            const ssize_t got  = pread(fd, bounce.get(), want, (off_t) pos);
+            if (got <= 0) {
+                const int err = errno;
+                close(fd);
+                throw std::runtime_error(format("direct read error in tensor '%s': %s", name,
+                            got < 0 ? strerror(err) : "unexpected end of file"));
+            }
+            const size_t lo = std::max(pos, offs), hi = std::min(pos + (size_t) got, end);
+            memcpy(dst + (lo - offs), bounce.get() + (lo - pos), hi - lo);
+            pos += (size_t) got;
+        }
+        close(fd);
+        n_direct_bytes.fetch_add(n_size, std::memory_order_relaxed);
+        return true;
+    };
+    auto is_mmap_buffer = [&](ggml_backend_buffer_t buf) {
+        for (const auto & it : bufs_mmap) {
+            if (it.second == buf) {
+                return true;
+            }
+        }
+        return false;
+    };
+#endif
+
     // Tensors are loaded in a threadpool. A lot of the ops are serialized
     // and this is the mutex we use.
     std::mutex load_mutex;
@@ -1802,6 +1855,22 @@ bool llama_model_loader::load_all_data(
             load_nvfp4_tensor(cur, buffer_size, *weight, *file, read_bufs[thread_idx], model, load_mutex, check_tensors);
             return n_size;
         }
+
+#if defined(__linux__)
+        // Large tensors in their own host buffer (e.g. pinned CUDA_Host experts): read them with O_DIRECT
+        // instead of buffered reads. When the weights fill most of RAM, buffered reads fill the page cache
+        // with the remaining memory and the kernel then reclaims cache for every page copied, which caps
+        // loading at ~9 GB/s; direct reads keep the RAID near its sequential rate (14 GB/s measured).
+        if (direct_io && cur->buffer != nullptr && cur->data != nullptr && cur->view_src == nullptr &&
+                ggml_backend_buffer_is_host(cur->buffer) && n_size >= (8u << 20) &&
+                !(use_mmap && is_mmap_buffer(cur->buffer)) &&
+                direct_read(files.at(weight->idx)->file_id(), (uint8_t *) cur->data, weight->offs, n_size, ggml_get_name(cur))) {
+            if (check_tensors && !ggml_validate_row_data(cur->type, cur->data, n_size)) {
+                throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+            }
+            return n_size;
+        }
+#endif
 
         // mmap. Serialized.
         if (use_mmap) {
@@ -2072,6 +2141,11 @@ bool llama_model_loader::load_all_data(
         t.join();
     }
 
+#if defined(__linux__)
+    if (n_direct_bytes > 0) {
+        LLAMA_LOG_INFO("%s: %.2f GiB read with O_DIRECT\n", __func__, n_direct_bytes.load() / 1073741824.0);
+    }
+#endif
     size_done = loaded.load();
     if (first_exception) {
         std::rethrow_exception(first_exception);
