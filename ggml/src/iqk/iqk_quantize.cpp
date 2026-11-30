@@ -4476,7 +4476,9 @@ void iqk_quantize_row_q8_K_T(const float * x, void * vy, int64_t k) {
         }
         if (!amax) {
             y[i].d = 0;
+            y[i].sum = 0;
             memset(y[i].qs, 0, QK_K);
+            memset(y[i].bsums, 0, sizeof(y[i].bsums));
             x += QK_K;
             continue;
         }
