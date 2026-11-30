@@ -437,6 +437,7 @@ public:
 
     // for compatibility with speculative decoding, ctx shift, slot save/load
     const std::vector<llama_token>& get_text_tokens() const;
+    const std::vector<llama_token>& get_text_tokens_for_spec(std::vector<llama_token> & scratch) const;
 
     // for compatibility with speculative decoding
     void set_token(llama_pos pos, llama_token id);
