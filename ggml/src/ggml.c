@@ -13355,7 +13355,7 @@ static void ggml_compute_forward_dup_f32(
     if (ggml_is_contiguous(dst)) {
         // TODO: simplify
         if (nb00 == sizeof(float)) {
-            if (dst->type == GGML_TYPE_F32) {
+            if (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_I32) {
                 size_t id = 0;
                 const size_t rs = ne00 * nb00;
                 char * dst_ptr = (char *) dst->data;
@@ -13395,7 +13395,7 @@ static void ggml_compute_forward_dup_f32(
         } else {
             //printf("%s: this is not optimal - fix me\n", __func__);
 
-            if (dst->type == GGML_TYPE_F32) {
+            if (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_I32) {
                 size_t id = 0;
                 float * dst_ptr = (float *) dst->data;
 
@@ -13464,7 +13464,7 @@ static void ggml_compute_forward_dup_f32(
     int64_t i12 = 0;
     int64_t i13 = 0;
 
-    if (dst->type == GGML_TYPE_F32) {
+    if (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_I32) {
         for (int64_t i03 = 0; i03 < ne03; i03++) {
             for (int64_t i02 = 0; i02 < ne02; i02++) {
                 i10 += ne00 * ir0;
@@ -13927,6 +13927,7 @@ static void ggml_compute_forward_dup(
                 ggml_compute_forward_dup_bf16(params, dst);
             } break;
         case GGML_TYPE_F32:
+        case GGML_TYPE_I32:
             {
                 ggml_compute_forward_dup_f32(params, dst);
             } break;
