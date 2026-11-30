@@ -1146,11 +1146,22 @@ static ggml_tensor * ds4_build_engram(ggml_context * ctx0, llm_build_context & l
         t = ggml_reshape_3d(ctx0, t, n_embd, hc, nt);
         t = ggml_rms_norm(ctx0, t, hparams.f_norm_rms_eps);
         t = ggml_reshape_2d(ctx0, t, hc_dim, nt);
-        t = ggml_mul(ctx0, t, w);
+        if (w != nullptr) {
+            t = ggml_mul(ctx0, t, w);
+        }
         return ggml_reshape_3d(ctx0, t, n_embd, hc, nt);
     };
-    ggml_tensor * k = grouped_norm(key, as_f32(layer.engram_k, "engram_k"));
-    ggml_tensor * q = grouped_norm(ggml_cont(ctx0, x), as_f32(layer.engram_q, "engram_q"));
+    ggml_tensor * k;
+    ggml_tensor * q;
+    if (layer.engram_gate != nullptr) {
+        // sum(norm(key)*wk * norm(x)*wq) == sum(norm(key) * norm(x)*(wq*wk)): the file stores wq*wk
+        // (unsloth's ple.* layout), so the key side is only normalized and the product scales the query
+        k = grouped_norm(key, nullptr);
+        q = grouped_norm(ggml_cont(ctx0, x), as_f32(layer.engram_gate, "engram_gate"));
+    } else {
+        k = grouped_norm(key, as_f32(layer.engram_k, "engram_k"));
+        q = grouped_norm(ggml_cont(ctx0, x), as_f32(layer.engram_q, "engram_q"));
+    }
 
     ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, k, q));                 // [1, hc, nt]
     s = ggml_scale(ctx0, s, 1.0f/sqrtf((float) n_embd));
