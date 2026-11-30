@@ -11,7 +11,6 @@
 struct inkling_stack {
     std::vector<ggml_tensor *> rows;
     ggml_tensor * keys = nullptr;
-    ggml_tensor * values = nullptr;
 };
 
 static ggml_tensor * inkling_norm(ggml_context * ctx, ggml_tensor * value) {
@@ -34,24 +33,13 @@ static inkling_stack inkling_sources(ggml_context * ctx, const inkling_stack & b
         stack.keys = inkling_append(ctx, stack.keys, blocks.rows[i]);
     }
     inkling_push(ctx, stack, partial);
-    stack.values = ggml_cont(ctx, ggml_transpose(ctx, stack.keys));
     return stack;
 }
 
 static ggml_tensor * inkling_mix(ggml_context * ctx, const inkling_stack & stack, ggml_tensor * partial, ggml_tensor * query) {
     auto keys = partial ? inkling_append(ctx, stack.keys, inkling_norm(ctx, partial)) : stack.keys;
-    auto values = partial || !stack.values ? ggml_cont(ctx, ggml_transpose(ctx, keys)) : stack.values;
-    ggml_tensor * scores;
-    if (keys->ne[2] == 1) {
-        // avoid permute and contiguous by simply swapping the order of the GEMM operands
-        scores = ggml_mul_mat(ctx, keys, query);
-    } else {
-        scores = ggml_mul_mat(ctx, query, keys);
-        scores = ggml_cont(ctx, ggml_transpose(ctx, scores));
-    }
-    auto probs = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f / std::sqrt(float(keys->ne[0])), 0.0f);
-    auto result = ggml_mul_mat(ctx, values, probs);
-    ggml_mul_mat_set_prec(result, GGML_PREC_F32);
+    auto scores = ggml_mul_mat(ctx, query, keys);
+    auto result = ggml_inkling2_mix(ctx, keys, scores, 1.0f / std::sqrt(float(keys->ne[0])));
     return result;
 }
 
@@ -207,7 +195,6 @@ static ggml_tensor * inkling_attention(llm_build_context & llm, ggml_cgraph * gf
     sinks = ggml_reshape_3d(ctx, sinks, 1, heads, tokens);
     auto rs = ggml_concat(ctx, r, sinks, 0);
     rs = ggml_pad(ctx, rs, rel_bias->ne[0] - rs->ne[0], 0, 0, 0);
-    auto table = ggml_mul_mat(ctx, rel_bias, rs);
     auto & zero = shared.zero[heads];
     if (!zero) {
         zero = ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, heads), 0.0f);
@@ -219,7 +206,7 @@ static ggml_tensor * inkling_attention(llm_build_context & llm, ggml_cgraph * gf
         auto values = ggml_view_3d(ctx, v_cache, dv, count, kv_heads, row, ggml_row_size(v_cache->type, dv), offset * row);
         auto pos_k = compact ? llm.lctx.inp_pos_k_swa : llm.lctx.inp_pos_k;
         result = ggml_flash_attn_ext(ctx, q, keys, values, mask, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_rel_bias(result, table, llm.lctx.inp_pos_q, pos_k);
+        ggml_flash_attn_ext_add_rel_bias(result, rel_bias, rs, llm.lctx.inp_pos_q, pos_k);
         ggml_flash_attn_ext_add_sinks(result, zero);
         const int n_swa = hp.swa_layers[il] ? hp.n_swa : 0;
         if (n_swa > 0 && !kv.cells_disordered && llm.cparams.n_seq_max == 1) {
@@ -230,6 +217,7 @@ static ggml_tensor * inkling_attention(llm_build_context & llm, ggml_cgraph * gf
         auto kq = ggml_mul_mat(ctx, keys, q);
         ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
         kq = ggml_scale(ctx, kq, scale);
+        auto table = ggml_mul_mat(ctx, rel_bias, rs);
         auto indices = compact ? llm.lctx.inp_rel_pos_swa : llm.lctx.inp_rel_pos;
         auto bias = ggml_get_rows(ctx, ggml_cont(ctx, ggml_transpose(ctx, table)), indices);
         bias = ggml_cont(ctx, ggml_permute(ctx, bias, 2, 0, 1, 3));
@@ -242,6 +230,9 @@ static ggml_tensor * inkling_attention(llm_build_context & llm, ggml_cgraph * gf
     }
     if (v_hadamard > 0) {
         result = ggml_hadamard(ctx, result, v_hadamard);
+    }
+    if (!llm.cparams.offload_kqv) {
+        ggml_backend_sched_set_tensor_backend(llm.lctx.sched, result, llm.lctx.backend_cpu);
     }
     result = ggml_reshape_2d(ctx, result, dv * heads, tokens);
     llm.cb(result, "kqv_merged_cont", il);
