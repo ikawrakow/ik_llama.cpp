@@ -348,11 +348,19 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         const int64_t rebuild_start_us = cache_plan.rebuild_cache ? ggml_time_us() : 0;
         if (cache_plan.rebuild_cache) {
-            dflash_materialize_target_window_features(*this);
-            target_features = target_window.data();
-            target_feature_floats = target_window.size();
-            window_update.append_features = target_window.data();
-            window_update.append_floats = target_window.size();
+            const size_t row_width = (size_t) n_target_features;
+            const int32_t read_start = (target_window_ring_write_pos - target_window_rows + cross_ctx) % cross_ctx;
+            const int32_t first_rows = std::min<int32_t>(target_window_rows, cross_ctx - read_start);
+            if (first_rows == target_window_rows) {
+                target_features = target_window_ring.data() + (size_t) read_start * row_width;
+                target_feature_floats = (size_t) target_window_rows * row_width;
+            } else {
+                dflash_materialize_target_window_features(*this);
+                target_features = target_window.data();
+                target_feature_floats = target_window.size();
+            }
+            window_update.append_features = target_features;
+            window_update.append_floats = target_feature_floats;
             window_update.append_rows = target_window_rows;
         }
 
