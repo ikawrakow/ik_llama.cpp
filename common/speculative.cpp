@@ -1893,6 +1893,7 @@ static bool common_speculative_feature_view_from_hidden_rows(
     }
 
     const size_t n_rows = hidden_rows.size() / (size_t) width;
+    view.packed_data = hidden_rows.data();
     view.rows.reserve(n_rows);
     for (size_t i = 0; i < n_rows; ++i) {
         view.rows.push_back({

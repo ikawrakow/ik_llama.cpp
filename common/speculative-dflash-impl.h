@@ -655,9 +655,10 @@ static bool dflash_append_target_features(
     }
 
     const size_t row_width = (size_t) state.n_target_features;
+    const float * row_data = nullptr;
+    const bool rows_use_packed_data = features.packed_data != nullptr;
     std::vector<float> new_rows;
     std::vector<llama_pos> new_positions;
-    new_rows.reserve(features.rows.size() * row_width);
     new_positions.reserve(features.rows.size());
 
     for (const auto & row : features.rows) {
@@ -666,11 +667,22 @@ static bool dflash_append_target_features(
         }
 
         new_positions.push_back(row.pos);
-        new_rows.insert(new_rows.end(), row.data, row.data + row_width);
     }
 
     if (new_positions.empty()) {
         return false;
+    }
+
+    if (rows_use_packed_data && new_positions.size() == features.rows.size()) {
+        row_data = features.packed_data;
+    } else {
+        new_rows.reserve(new_positions.size() * row_width);
+        for (const auto & row : features.rows) {
+            if (row.seq_id == seq_id && row.data != nullptr) {
+                new_rows.insert(new_rows.end(), row.data, row.data + row_width);
+            }
+        }
+        row_data = new_rows.data();
     }
 
     const int32_t n_rows = (int32_t) new_positions.size();
@@ -686,7 +698,7 @@ static bool dflash_append_target_features(
         std::vector<float>().swap(state.target_window_append_features);
         dflash_ring_reset_rows(
                 state,
-                new_rows.data() + (size_t) keep_from * row_width,
+                row_data + (size_t) keep_from * row_width,
                 state.cross_ctx);
 
         state.target_window_rows = state.cross_ctx;
@@ -717,7 +729,7 @@ static bool dflash_append_target_features(
                     next_window.begin());
         }
         std::copy(
-                new_rows.begin(), new_rows.end(),
+                row_data, row_data + (size_t) n_rows * row_width,
                 next_window.begin() + (size_t) keep_old_rows * row_width);
 
         std::vector<llama_pos> next_window_pos((size_t) total_rows);
@@ -747,7 +759,7 @@ static bool dflash_append_target_features(
         std::copy(state.target_window_pos.end() - keep_old_rows, state.target_window_pos.end(), next_window_pos.begin());
     }
 
-    state.target_window_append_features.assign(new_rows.begin(), new_rows.end());
+    state.target_window_append_features.assign(row_data, row_data + (size_t) n_rows * row_width);
     dflash_ring_append_rows(state, state.target_window_append_features.data(), n_rows);
     std::copy(new_positions.begin(), new_positions.end(), next_window_pos.begin() + keep_old_rows);
 

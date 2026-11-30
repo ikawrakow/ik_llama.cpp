@@ -56,6 +56,7 @@ static bool llama_spec_prepare_hidden_feature_view(
         llama_spec_feature_view & view) {
     view.kind = LLAMA_SPEC_FEATURE_HIDDEN_STATE;
     view.width = 0;
+    view.packed_data = nullptr;
     view.rows.clear();
 
     if (ctx == nullptr || n_rows < 0) {

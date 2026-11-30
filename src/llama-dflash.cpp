@@ -57,8 +57,6 @@ static ggml_backend_t llama_backend_for_tensor(const llama_context & lctx, const
     return nullptr;
 }
 
-// Clear the borrowed graph and input metadata. This does not free the scheduler,
-// cache buffers, or their allocations.
 static void clear_dflash_kv_graph(llama_context & lctx) {
     lctx.dflash.kv.cache_graph = nullptr;
     lctx.dflash.kv.cache_graph_rows = 0;
@@ -543,9 +541,6 @@ bool llama_update_dflash_kv_cache(llama_context & lctx) {
         if (can_reuse_kv_graph) {
             gf_kv = lctx.dflash.kv.cache_graph;
         } else {
-            // The graph and its inputs are stored in cache_compute_meta, which is
-            // rewritten by the builder. Do not leave a prior pointer reusable if
-            // this build or allocation fails.
             clear_dflash_kv_graph(lctx);
             gf_kv = llm_build_context::llama_build_graph_dflash_kv_cache(lctx);
             const bool graph_inputs_ready = gf_kv != nullptr &&
@@ -660,8 +655,8 @@ bool llama_prepare_dflash_graph_inputs(
     ggml_tensor * kq_mask = lctx.dflash.kv.kq_mask_tensor;
     ggml_tensor * kq_mask_swa = lctx.dflash.kv.kq_mask_swa_tensor;
 
-    // An all-SWA draft has no full mask; an all-full draft has no SWA mask. Both masks share the
-    // same dimensions, so use whichever one is live to derive shape.
+    // An all-SWA draft has no full mask, an all-full draft has no SWA mask. Both masks share the
+    // same dimensions so use whichever one is live to derive shape.
     ggml_tensor * mask_dims = kq_mask != nullptr ? kq_mask : kq_mask_swa;
     if (mask_dims == nullptr) {
         LLAMA_LOG_ERROR("%s: DFlash graph inputs are not initialized\n", __func__);

@@ -935,6 +935,7 @@ bool llama_spec_get_dflash_feature_view(
     if (!llama_spec_materialize_dflash_rows_prepared(ctx, row_count, row_width, n_layers, row_indices, ctx->dflash.feature_view_buffer, view.width)) {
         return false;
     }
+    view.packed_data = ctx->dflash.feature_view_buffer.data();
 
     view.rows.reserve(batch_indices.size());
     for (int32_t batch_index : batch_indices) {
@@ -997,6 +998,7 @@ bool llama_spec_get_dflash_feature_view_for_seq(
     if (!llama_spec_materialize_dflash_rows_prepared(ctx, row_count, row_width, n_layers, row_indices, ctx->dflash.feature_view_buffer, view.width)) {
         return false;
     }
+    view.packed_data = ctx->dflash.feature_view_buffer.data();
 
     view.rows.reserve(row_indices.size());
     for (size_t i = 0; i < batch_indices.size(); ++i) {
