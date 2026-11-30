@@ -9832,6 +9832,52 @@ void dequantize_row_ms_i2s(const void * vx, float * y, int64_t k) {
 }
 
 namespace {
+#ifdef __ARM_NEON
+inline float iqk_kt_hsum_8(float32x4_t lo, float32x4_t hi) {
+    auto h = vaddq_f32(lo, hi);
+    auto p = vadd_f32(vget_low_f32(h), vget_high_f32(h));
+    return vget_lane_f32(p, 0) + vget_lane_f32(p, 1);
+}
+inline float32x4_t iqk_kt_hsum_4x4(const float32x4_t * t) {
+    auto a0 = vaddq_f32(vzip1q_f32(t[0], t[2]), vzip2q_f32(t[0], t[2]));
+    auto a1 = vaddq_f32(vzip1q_f32(t[1], t[3]), vzip2q_f32(t[1], t[3]));
+    return vaddq_f32(vzip1q_f32(a0, a1), vzip2q_f32(a0, a1));
+}
+inline float32x4x2_t iqk_kt_hsum_8x8(const float32x4_t * tl, const float32x4_t * th) {
+    float32x4_t al[4], ah[4];
+    for (int i = 0; i < 4; ++i) {
+        al[i] = vaddq_f32(tl[i], th[i]);
+        ah[i] = vaddq_f32(tl[i+4], th[i+4]);
+    }
+    return { iqk_kt_hsum_4x4(al), iqk_kt_hsum_4x4(ah) };
+}
+template <typename Score>
+inline int iqk_kt_best_index(int npoint, int32x4x2_t idx, const Score& score) {
+    float32x4x2_t vbest = { vdupq_n_f32(INFINITY), vdupq_n_f32(INFINITY) };
+    int32x4x2_t best_index = { vdupq_n_s32(-1), vdupq_n_s32(-1) };
+    const auto add8 = vdupq_n_s32(8);
+    for (int j = 0; j < npoint; j += 8) {
+        auto s = score(j);
+        for (int k = 0; k < 2; ++k) {
+            best_index.val[k] = vbslq_s32(vcltq_f32(s.val[k], vbest.val[k]), idx.val[k], best_index.val[k]);
+            vbest.val[k] = vbslq_f32(vcltq_f32(vbest.val[k], s.val[k]), vbest.val[k], s.val[k]);
+            idx.val[k] = vaddq_s32(idx.val[k], add8);
+        }
+    }
+    float sx[8];
+    int index[8];
+    vst1q_f32(sx, vbest.val[0]);
+    vst1q_f32(sx + 4, vbest.val[1]);
+    vst1q_s32(index, best_index.val[0]);
+    vst1q_s32(index + 4, best_index.val[1]);
+    float best = INFINITY;
+    int jbest = -1;
+    for (int i = 0; i < 8; ++i) {
+        if (sx[i] < best) { best = sx[i]; jbest = index[i]; }
+    }
+    return jbest;
+}
+#endif
 template <int block_size, int group_size, int num_bits, bool is_abs = false, bool is_int = false>
 class QuantizerIQKT {
     static_assert(group_size == 8 || group_size == 4);
@@ -9988,6 +10034,26 @@ std::pair<float, float> QuantizerIQKT<block_size, group_size, num_bits, is_abs, 
     }
     sumqx = hsum_float_8(vqx);
     sumq2 = hsum_float_8(vq2);
+#elif defined __ARM_NEON
+    float32x4x2_t vqx = { vdupq_n_f32(0), vdupq_n_f32(0) };
+    float32x4x2_t vq2 = { vdupq_n_f32(0), vdupq_n_f32(0) };
+    for (int l = 0; l < kBlockSize; l += 8) {
+        float32x4x2_t vq;
+        if constexpr (kGroupSize == 8) {
+            auto q = m_values.data() + kGroupSize*best_idx[l/kGroupSize];
+            vq = { vld1q_f32(q), vld1q_f32(q + 4) };
+        } else {
+            vq = { vld1q_f32(m_values.data() + kGroupSize*best_idx[l/kGroupSize+0]),
+                   vld1q_f32(m_values.data() + kGroupSize*best_idx[l/kGroupSize+1]) };
+        }
+        for (int k = 0; k < 2; ++k) {
+            auto vqw = vmulq_f32(vq.val[k], vld1q_f32(weight + l + 4*k));
+            vqx.val[k] = vfmaq_f32(vqx.val[k], vqw, vld1q_f32(xb + l + 4*k));
+            vq2.val[k] = vfmaq_f32(vq2.val[k], vqw, vq.val[k]);
+        }
+    }
+    sumqx = iqk_kt_hsum_8(vqx.val[0], vqx.val[1]);
+    sumq2 = iqk_kt_hsum_8(vq2.val[0], vq2.val[1]);
 #else
     for (int l = 0; l < kNg; ++l) {
         auto xl = xb + kGroupSize*l;
@@ -10202,6 +10268,104 @@ void QuantizerIQKT<block_size, group_size, num_bits, is_abs, is_int>::find_best_
             for (int i = 0; i < 8; ++i) {
                 if (sx[i] < best) { best = sx[i]; jbest = index[i]; }
             }
+            if (jbest < 0) {
+                fprintf(stderr, "Oops: jbest = %d for cluster %d with %d points\n", jbest, jbest_cluster, int(points.size()));
+                GGML_ASSERT(false);
+            }
+            best_idx[l] = points[jbest];
+        }
+    }
+#elif defined __ARM_NEON
+    auto vid = vdupq_n_f32(id);
+    if constexpr (kGroupSize == 8) {
+        static const int32_t k_idx[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        const int32x4x2_t add_idx = { vld1q_s32(k_idx), vld1q_s32(k_idx + 4) };
+        for (int l = 0; l < kNg; ++l) {
+            const float32x4x2_t vx = { vmulq_f32(vid, vld1q_f32(xb + 8*l)), vmulq_f32(vid, vld1q_f32(xb + 8*l + 4)) };
+            const float32x4x2_t vw = { vld1q_f32(weight + 8*l), vld1q_f32(weight + 8*l + 4) };
+            auto score = [&vx, &vw] (const float * q) {
+                float32x4_t tl[8], th[8];
+                for (int i = 0; i < 8; ++i) {
+                    auto d0 = vsubq_f32(vld1q_f32(q + 8*i), vx.val[0]);
+                    auto d1 = vsubq_f32(vld1q_f32(q + 8*i + 4), vx.val[1]);
+                    tl[i] = vmulq_f32(vw.val[0], vmulq_f32(d0, d0));
+                    th[i] = vmulq_f32(vw.val[1], vmulq_f32(d1, d1));
+                }
+                return iqk_kt_hsum_8x8(tl, th);
+            };
+            int jbest = -1;
+            if (ncluster == 256 || ncluster == 6561) {
+                float sx[8];
+                vst1q_f32(sx, vx.val[0]);
+                vst1q_f32(sx + 4, vx.val[1]);
+                uint16_t u = 0;
+                if (ncluster == 256) {
+                    for (int j = 0; j < 8; ++j) if (sx[j] > m_mid[j]) u |= (1 << j);
+                } else {
+                    int s = 1;
+                    for (int j = 0; j < 8; ++j) { u += s*bin3(j, sx[j]); s *= 3; }
+                }
+                jbest = u;
+            } else {
+                jbest = iqk_kt_best_index(ncluster, add_idx, [&] (int j) { return score(m_clusters.data() + kGroupSize*j); });
+            }
+            auto& points = m_in_cluster[jbest];
+            auto& values = points.empty() ? m_values : m_c_values[jbest];
+            int npoint = values.size()/kGroupSize;
+            int jbest_cluster = jbest;
+            jbest = iqk_kt_best_index(npoint, add_idx, [&] (int j) { return score(values.data() + kGroupSize*j); });
+            if (jbest < 0) {
+                fprintf(stderr, "Oops: jbest = %d for cluster %d with %d points\n", jbest, jbest_cluster, int(points.size()));
+                GGML_ASSERT(false);
+            }
+            best_idx[l] = points.empty() ? jbest : points[jbest];
+        }
+    } else {
+        static const int32_t k_idx[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+        const int32x4x2_t add_idx = { vld1q_s32(k_idx), vld1q_s32(k_idx + 4) };
+        for (int l = 0; l < kNg; ++l) {
+            const auto vx = vmulq_f32(vid, vld1q_f32(xb + 4*l));
+            const auto vw = vld1q_f32(weight + 4*l);
+            int jbest = -1;
+            if (ncluster == 256 || ncluster == 625) {
+                float sx[4];
+                vst1q_f32(sx, vx);
+                uint16_t u = 0;
+                if (ncluster == 256) {
+                    for (int k = 0; k < 4; ++k) u |= (bin4(sx[k]) << 2*k);
+                } else {
+                    int l = 1;
+                    for (int k = 0; k < 4; ++k) { u += bin5(sx[k])*l; l *= 5; }
+                }
+                jbest = u;
+            } else {
+                jbest = iqk_kt_best_index(ncluster, add_idx, [&] (int j) {
+                    float32x4_t tl[4], th[4];
+                    for (int i = 0; i < 4; ++i) {
+                        auto q = m_clusters.data() + kGroupSize*(j+2*i);
+                        auto d0 = vabsq_f32(vsubq_f32(vld1q_f32(q), vx));
+                        auto d1 = vabsq_f32(vsubq_f32(vld1q_f32(q + 4), vx));
+                        tl[i] = vmulq_f32(vw, vmulq_f32(d0, vmulq_f32(d0, d0)));
+                        th[i] = vmulq_f32(vw, vmulq_f32(d1, vmulq_f32(d1, d1)));
+                    }
+                    return float32x4x2_t{ iqk_kt_hsum_4x4(tl), iqk_kt_hsum_4x4(th) };
+                });
+            }
+            auto& points = m_in_cluster[jbest];
+            auto& values = m_c_values[jbest];
+            GGML_ASSERT(!points.empty());
+            int jbest_cluster = jbest;
+            jbest = iqk_kt_best_index(int(points.size()), add_idx, [&] (int j) {
+                float32x4_t tl[4], th[4];
+                for (int i = 0; i < 4; ++i) {
+                    auto q = values.data() + kGroupSize*(j+2*i);
+                    auto d0 = vsubq_f32(vld1q_f32(q), vx);
+                    auto d1 = vsubq_f32(vld1q_f32(q + 4), vx);
+                    tl[i] = vmulq_f32(vw, vmulq_f32(d0, d0));
+                    th[i] = vmulq_f32(vw, vmulq_f32(d1, d1));
+                }
+                return float32x4x2_t{ iqk_kt_hsum_4x4(tl), iqk_kt_hsum_4x4(th) };
+            });
             if (jbest < 0) {
                 fprintf(stderr, "Oops: jbest = %d for cluster %d with %d points\n", jbest, jbest_cluster, int(points.size()));
                 GGML_ASSERT(false);
@@ -10473,10 +10637,10 @@ std::vector<float> QuantizerIQKT<block_size, group_size, num_bits, is_abs, is_in
 
 namespace {
 void iqk_kt_can_quantize([[maybe_unused]] ggml_type type) {
-#ifndef __AVX2__
+#if !defined __AVX2__ && !defined __ARM_NEON
     if (type == GGML_TYPE_IQ1_KT || type == GGML_TYPE_IQ2_KT || type == GGML_TYPE_IQ3_KT || type == GGML_TYPE_IQ4_KT) {
         fprintf(stderr, "\n==========================================================================================\n");
-        fprintf(stderr, "Trellis quantization is not supported on CPUs without AVX2 or AVX512 -> aborting\n");
+        fprintf(stderr, "Trellis quantization is not supported on CPUs without AVX2, AVX512 or NEON -> aborting\n");
         fprintf(stderr, "\nFor IQ1_KT, IQ2_KT, IQ3_KT and IQ4_KT quantization can be done with the CUDA backend by adding\n");
         fprintf(stderr, "    --cuda-quantize\n");
         fprintf(stderr, "to the command line\n");
