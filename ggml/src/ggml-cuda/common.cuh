@@ -799,6 +799,28 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S_R4> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = QR3_S;
+    // qi = 32 with vdr = 2 -> 16 threads per super-block, one 16-column half each (all 4 rows)
+    static constexpr int qi = 32;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ2_S_R4> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = 4;
+    static constexpr int qi = 32;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ3_XXS_R4> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = 4;
+    static constexpr int qi = 32;
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ2_K_R4> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR4_XS;
