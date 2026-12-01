@@ -693,6 +693,12 @@ json oaicompat_chat_params_parse(
         }
     }
 
+    // An empty schema means "any JSON object", but not when tools are active: a response-format
+    // grammar would then take precedence over the tool-call grammar.
+    if (json_schema.is_object() && json_schema.empty() && !(has_tools && tool_choice != "none")) {
+        json_schema["type"] = "object";
+    }
+
     // get input files
     if (!body.contains("messages")) {
         throw std::runtime_error("'messages' is required");
