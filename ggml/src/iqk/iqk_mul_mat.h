@@ -13,6 +13,16 @@
 extern "C" {
 #endif
 
+struct iqk_exact_cols {
+    const float   * x;    size_t x_nb1;
+    const int32_t * cols;
+    const void    * vals; size_t vals_nb1;
+    int k, bf16;
+    size_t x_nb2;
+};
+IQK_API void iqk_set_exact_cols(const struct iqk_exact_cols * ec);
+IQK_API void iqk_set_moe_exact_cols(const struct iqk_exact_cols * up, const struct iqk_exact_cols * gate);
+
 IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -44,6 +54,7 @@ IQK_API void iqk_vec_dot_f8_e4m3_ks(int n, float * s, size_t bs, const void * x,
 IQK_API void iqk_vec_dot_f8_e4m3_b128(int n, float * s, size_t bs, const void * x, size_t bx,
         const void * y, size_t by, int nrc);
 
+IQK_API bool iqk_has_kernels(int typeA, int typeB, int ne00);
 
 struct ggml_tensor;
 
