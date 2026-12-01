@@ -587,7 +587,7 @@ struct llama_moe_cache::impl {
     }
 
     ggml_tensor * get_experts(const ggml_tensor * t) const {
-        auto it = bindings.find(t);
+        auto it = bindings.find(t ? weight_of(t) : t);
         return it == bindings.end() ? nullptr : it->second.cached;
     }
 
@@ -596,7 +596,7 @@ struct llama_moe_cache::impl {
 #ifdef GGML_USE_CUDA
         if (!backend || !src || !dst || !src->buffer || !dst->buffer ||
                 !ggml_backend_is_cuda(backend) || n_tokens <= max_batch) return 0;
-        auto it_binding = bindings.find(src);
+        auto it_binding = bindings.find(weight_of(src));
         if (it_binding == bindings.end()) return 0;
         const binding & b = it_binding->second;
         if (b.layer < 0 || (size_t) b.layer >= layers.size()) return 0;
