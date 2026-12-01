@@ -764,7 +764,7 @@ GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float
         const float * imatrix) {
     const bool ks = type == GGML_TYPE_IQ3_KS || type == GGML_TYPE_IQ4_KS || type == GGML_TYPE_IQ5_KS || type == GGML_TYPE_IQ4_KS_R4 ||
         type == GGML_TYPE_IQ4_KS_R16 || type == GGML_TYPE_IQ5_KS_R4;
-    const bool is_nt = type == GGML_TYPE_IQ4_NT;
+    const bool is_nt = type == GGML_TYPE_IQ4_NT || type == GGML_TYPE_IQ3_NT;
     if (type != GGML_TYPE_IQ4_KT && type != GGML_TYPE_IQ3_KT && type != GGML_TYPE_IQ2_KT && type != GGML_TYPE_IQ1_KT && !ks && !is_nt) {
         return 0;
     }
@@ -792,7 +792,8 @@ GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float
         return ggml_cuda_quantize_ks(device, type, src, dst, nrows, n_per_row, nslice, imatrix);
     }
     if (is_nt) {
-        return ggml_cuda_quantize_nt(device, src, dst, nrows, n_per_row, nslice, imatrix);
+        return type == GGML_TYPE_IQ3_NT ? ggml_cuda_quantize_nt3(device, src, dst, nrows, n_per_row, nslice, imatrix)
+                                        : ggml_cuda_quantize_nt(device, src, dst, nrows, n_per_row, nslice, imatrix);
     }
     const kt_codebook cb = kt_get_codebook(device, type);
 

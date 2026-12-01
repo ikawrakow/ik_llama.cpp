@@ -306,6 +306,7 @@ struct MulMat {
             case GGML_TYPE_IQ5_KS_R16: return nrc_y >= 32 ? q8_k_type : type;
 #endif
             case GGML_TYPE_IQ4_NT : return nrc_y >= k_min_nrc_y ? GGML_TYPE_Q8_K128_R16 : type;
+            case GGML_TYPE_IQ3_NT : return nrc_y >= k_min_nrc_y ? GGML_TYPE_Q8_K128_R16 : type;
             case GGML_TYPE_IQ4_KSS: return nrc_y >= k_min_nrc_y ? q8_k_type : type;
             case GGML_TYPE_IQ4_K  : return nrc_y >= k_min_nrc_y ? q8_k_type : type;
             case GGML_TYPE_IQ4_K_R4: return nrc_y >= 32 ? q8_k_type : type;
@@ -526,6 +527,8 @@ bool iqk_convert_repack(int typeA, int n, const void * vx, size_t bx, void * vy,
     switch (typeA) {
         case GGML_TYPE_IQ4_NT:
             return iqk_convert_nt_q8_k128_r16(n, vx, bx, vy, nrc_x);
+        case GGML_TYPE_IQ3_NT:
+            return iqk_convert_nt3_q8_k128_r16(n, vx, bx, vy, nrc_x);
         //case GGML_TYPE_F16:
         //case GGML_TYPE_F32:
         //case GGML_TYPE_BF16:
@@ -709,7 +712,7 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
         int typeB, const void * B, long strideB,
         float * C, long stride_C, int ith, int nth) {
 
-    const iqk_exact_cols * aec = typeA == GGML_TYPE_IQ4_NT ? iqk_tl_exact_cols : nullptr;
+    const iqk_exact_cols * aec = typeA == GGML_TYPE_IQ4_NT || typeA == GGML_TYPE_IQ3_NT ? iqk_tl_exact_cols : nullptr;
     auto with_aec = [aec] (DataInfo info, int row0, int col0) { info.aec = aec; info.row0 = row0; info.col0 = col0; return info; };
 
     constexpr int k_min_step = 32;
@@ -1070,7 +1073,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
 
     MulMat mm;
 
-    const bool is_nt = typeA == GGML_TYPE_IQ4_NT;
+    const bool is_nt = typeA == GGML_TYPE_IQ4_NT || typeA == GGML_TYPE_IQ3_NT;
     const iqk_exact_cols * aec_up   = is_nt ? iqk_tl_moe_exact_cols_up   : nullptr;
     const iqk_exact_cols * aec_gate = is_nt ? iqk_tl_moe_exact_cols_gate : nullptr;
 
@@ -1210,6 +1213,7 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
         //case GGML_TYPE_TQP7:
             return iqk_set_kernels_ktquants(ne00, typeA, typeB, mm.funcs, mm.func16);
         case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_Q8_K128_R16:
             return iqk_set_kernels_nt(ne00, typeA, typeB, mm.funcs, mm.func16);
         case GGML_TYPE_Q2_0:

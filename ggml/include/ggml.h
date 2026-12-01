@@ -478,6 +478,7 @@ extern "C" {
         GGML_TYPE_F8_E4M3_KS = 169,
         GGML_TYPE_F8_E4M3_B128 = 170,
         GGML_TYPE_IQ4_NT     = 171,
+        GGML_TYPE_IQ3_NT     = 172,
 
         GGML_TYPE_Q4_0_R8    = 202,
         GGML_TYPE_Q5_0_R4    = 206,
@@ -590,6 +591,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_TQP7    = 155, // except 1d tensors (trellis, group-128)
         GGML_FTYPE_MOSTLY_NVFP4_KS = 156,
         GGML_FTYPE_MOSTLY_IQ4_NT  = 157,
+        GGML_FTYPE_MOSTLY_IQ3_NT  = 158,
                                          //
         GGML_FTYPE_MOSTLY_Q4_0_R8   = 202, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q8_0_R8   = 207, // except 1d tensors

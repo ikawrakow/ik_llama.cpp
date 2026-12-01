@@ -1340,7 +1340,7 @@ ggml_tensor * llm_build_context::llm_build_lora_mm_id(
     }
     struct ggml_tensor * res = ggml_mul_mat_id(ctx0, cache_w ? cache_w : w, cur_mm, cache_ids ? cache_ids : ids);
     if (auto ex = lctx.model.nt_exact_cols(w); ex != nullptr) {
-        GGML_ASSERT(!cache_w && !cache_ids && "IQ4_NT exact columns are not supported with the expert cache");
+        GGML_ASSERT(!cache_w && !cache_ids && "NT exact columns are not supported with the expert cache");
         res = ggml_add_exact_cols(ctx0, res, cur_mm, ex->cols, ex->vals, ids);
     }
     for (auto & it : lctx.lora_adapters) {
@@ -1514,6 +1514,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
     auto can_fuse_up_gate = [type_op] (const ggml_tensor * u, const ggml_tensor * g) {
         if (u->type == GGML_TYPE_F8_E4M3_KS || u->type == GGML_TYPE_F8_E4M3_B128) return false;
         if ((u->type == GGML_TYPE_IQ4_NT || g->type == GGML_TYPE_IQ4_NT) && !ggml_cpu_has_matmul_kernels(GGML_TYPE_IQ4_NT)) return false;
+        if ((u->type == GGML_TYPE_IQ3_NT || g->type == GGML_TYPE_IQ3_NT) && !ggml_cpu_has_matmul_kernels(GGML_TYPE_IQ3_NT)) return false;
         if (type_op != LLM_FFN_SWIGLU_OAI && type_op != LLM_FFN_SITU) return true;
         return ggml_is_quantized(u->type) && u->type == g->type;
     };

@@ -303,7 +303,7 @@ void quantize_row_q8_1_cuda(
     const int64_t block_num_x = (kx0_padded + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
     const dim3 num_blocks(block_num_x, kx1*channels, 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
-    if (type_x == GGML_TYPE_IQ4_NT && kx1 > 1) {
+    if ((type_x == GGML_TYPE_IQ4_NT || type_x == GGML_TYPE_IQ3_NT) && kx1 > 1) {
         GGML_ASSERT(kx0_padded % 256 == 0);
         quantize_q8_1_nt<<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx0_padded);
         return;

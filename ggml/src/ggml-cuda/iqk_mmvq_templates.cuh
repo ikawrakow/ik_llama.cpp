@@ -11,6 +11,7 @@
 #include "mmvq-args.h"
 #include "unary.cuh"
 #include "nt-common.cuh"
+#include "nt3-common.cuh"
 
 typedef void (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float *);
 typedef void (*vec_dot_q_tail_cuda_t)(const void * __restrict__ vbq, const void * __restrict__ bq8_1, const int & kbx, const int & iqs, const int & nt, float *);
@@ -32,6 +33,8 @@ static __device__ __forceinline__ void iqk_mmvq_dot(const void * __restrict__ vb
         const int & kbx, const int & iqs, const int ncols_x, float * result) {
     if constexpr (type == GGML_TYPE_IQ4_NT) {
         nt_vec_dot_q8_1(vbq, bq8_1, kbx, iqs, ncols_x, result);
+    } else if constexpr (type == GGML_TYPE_IQ3_NT) {
+        nt3_vec_dot_q8_1(vbq, bq8_1, kbx, iqs, ncols_x, result);
     } else {
         vec_dot_q_cuda(vbq, bq8_1, kbx, iqs, result);
     }
@@ -82,9 +85,13 @@ static __device__ void iqk_mul_mat_vec_q_kernel(
         // x block quant index when casting the quants to int
         const int kqs = vdr * (tid % (qi/vdr));
 
-        if constexpr (type == GGML_TYPE_IQ4_NT && n_interleaved == 1) {
+        if constexpr ((type == GGML_TYPE_IQ4_NT || type == GGML_TYPE_IQ3_NT) && n_interleaved == 1) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
+                if constexpr (type == GGML_TYPE_IQ3_NT)
+                nt3_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vx + min(row0 + i, nrows_x - 1)*row_size),
+                        &y[kby], blocks_per_col_y, kbx, kqs, ncols_x, tmp, i);
+                else
                 nt_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vx + min(row0 + i, nrows_x - 1)*row_size),
                         &y[kby], blocks_per_col_y, kbx, kqs, ncols_x, tmp, i);
             }
@@ -196,13 +203,20 @@ static __device__ void iqk_fused_mul_mat_vec_q_kernel(
         // x block quant index when casting the quants to int
         const int kqs = vdr * (tid % (qi/vdr));
 
-        if constexpr (type == GGML_TYPE_IQ4_NT && n_interleaved == 1) {
+        if constexpr ((type == GGML_TYPE_IQ4_NT || type == GGML_TYPE_IQ3_NT) && n_interleaved == 1) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
+                if constexpr (type == GGML_TYPE_IQ3_NT) {
+                nt3_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vup + (row0 + i)*row_size),
+                        &y[kby], blocks_per_col_y, kbx, kqs, ncols_x, tmp_u, i);
+                nt3_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vgate + (row0 + i)*row_size),
+                        &y[kby], blocks_per_col_y, kbx, kqs, ncols_x, tmp_g, i);
+                } else {
                 nt_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vup + (row0 + i)*row_size),
                         &y[kby], blocks_per_col_y, kbx, kqs, ncols_x, tmp_u, i);
                 nt_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vgate + (row0 + i)*row_size),
                         &y[kby], blocks_per_col_y, kbx, kqs, ncols_x, tmp_g, i);
+                }
             }
             continue;
         }
@@ -704,6 +718,7 @@ extern void mul_mat_vec_iq1_bn_q8_1_cuda(const mmvq_args & args, cudaStream_t st
 extern void mul_mat_vec_iq2_bn_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
 extern void mul_mat_vec_iq4_kss_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
 extern void mul_mat_vec_iq4_nt_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
+extern void mul_mat_vec_iq3_nt_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
 extern void mul_mat_vec_iq3ks_r16_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
 extern void mul_mat_vec_iq4_ks_r16_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
 extern void mul_mat_vec_iq5_ks_r16_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);

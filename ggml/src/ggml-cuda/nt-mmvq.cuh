@@ -2,6 +2,7 @@
 #include "common.cuh"
 #include "mmvq-args.h"
 #include "nt-common.cuh"
+#include "nt3-common.cuh"
 
 struct nt_ycol {
     const int8_t * qs; const half * d;
@@ -15,11 +16,18 @@ static __device__ __forceinline__ void nt_yload(const nt_ycol & y, int ib, int (
     q[0] = a.x; q[1] = a.y; q[2] = a.z; q[3] = a.w; q[4] = b.x; q[5] = b.y; q[6] = b.z; q[7] = b.w;
 }
 
+template <ggml_type T>
 static __device__ __forceinline__ float nt_dot64(const char * __restrict__ cx, const block_q8_1 * __restrict__ y, int kbx, int t4, int ncols) {
     const int j0 = t4*32, wb = j0/4, ia = j0/32, ib = ia + 2;
-    const uint32_t * q32 = (const uint32_t *)(cx + nt_hdr(ncols) + 64*kbx);
     const int * qa = (const int *)y[ia].qs, * qb = (const int *)y[ib].qs;
     int sa = 0, sb = 0;
+    if constexpr (T == GGML_TYPE_IQ3_NT) {
+        uint32_t lo[8], hi[8];
+        nt3_labels64(cx, ncols, kbx, t4, lo, hi);
+#pragma unroll
+        for (int m = 0; m < 8; ++m) { sa = __dp4a((int)lo[m], qa[m], sa); sb = __dp4a((int)hi[m], qb[m], sb); }
+    } else {
+    const uint32_t * q32 = (const uint32_t *)(cx + nt_hdr(ncols) + 64*kbx);
     uint32_t prev = q32[wb - 1];
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
@@ -29,10 +37,11 @@ static __device__ __forceinline__ float nt_dot64(const char * __restrict__ cx, c
         sa = __dp4a((int)lo, qa[m], sa); sb = __dp4a((int)hi, qb[m], sb);
         prev = cur;
     }
+    }
     return nt_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]) * (__low2float(y[ia].ds) * sa + __low2float(y[ib].ds) * sb);
 }
 
-template <int NW, bool FUSED, bool DUAL = false, bool R2 = false>
+template <ggml_type T, int NW, bool FUSED, bool DUAL = false, bool R2 = false>
 __launch_bounds__(32*NW, 1)
 static __global__ void nt_mul_mat_vec_1(const char * __restrict__ vx_u, const char * __restrict__ vx_g, const void * __restrict__ vy,
         float * __restrict__ dst, float * __restrict__ dst_g, const char * __restrict__ ids_data, const void * __restrict__ bias_u, const void * __restrict__ bias_g,
@@ -51,8 +60,8 @@ static __global__ void nt_mul_mat_vec_1(const char * __restrict__ vx_u, const ch
         const int nu = ncols_x/64;
         float su = 0, sg = 0;
         for (int u = lane; u < nu; u += 32) {
-            su += nt_dot64(cu, y + (u/2)*4, u/2, u%2, ncols_x);
-            sg += nt_dot64(cg, y + (u/2)*4, u/2, u%2, ncols_x);
+            su += nt_dot64<T>(cu, y + (u/2)*4, u/2, u%2, ncols_x);
+            sg += nt_dot64<T>(cg, y + (u/2)*4, u/2, u%2, ncols_x);
         }
         su = warp_reduce_sum(su);
         sg = warp_reduce_sum(sg);
@@ -74,8 +83,8 @@ static __global__ void nt_mul_mat_vec_1(const char * __restrict__ vx_u, const ch
     const int nu = ncols_x/64;
     float su = 0, sg = 0;
     for (int u = lane; u < nu; u += 32) {
-        su += nt_dot64(cu, y + (u/2)*4, u/2, u%2, ncols_x);
-        if (FUSED) sg += nt_dot64(cg, y + (u/2)*4, u/2, u%2, ncols_x);
+        su += nt_dot64<T>(cu, y + (u/2)*4, u/2, u%2, ncols_x);
+        if (FUSED) sg += nt_dot64<T>(cg, y + (u/2)*4, u/2, u%2, ncols_x);
     }
     su = warp_reduce_sum(su);
     if (FUSED) sg = warp_reduce_sum(sg);
@@ -119,36 +128,40 @@ static __global__ void nt_mul_mat_vec_1(const char * __restrict__ vx_u, const ch
 
 static constexpr int kNtR2MinRows = 2048;
 
-template <int NW>
+template <ggml_type T, int NW>
 static void nt_launch_1(const mmvq_args & a, cudaStream_t stream) {
-    const int64_t row_size = ggml_row_size(GGML_TYPE_IQ4_NT, a.ncols_x);
+    const int64_t row_size = ggml_row_size(T, a.ncols_x);
     const dim3 grid((a.nrows_x + NW - 1)/NW, a.ne2, 1), block(32, NW, 1);
     const bool fused = a.vx_u && a.vx_g && a.unary_op != GGML_UNARY_OP_COUNT;
     if (a.vx_u && a.vx_g && a.unary_op == GGML_UNARY_OP_COUNT && a.dst_g) {
-        nt_mul_mat_vec_1<NW, true, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, a.dst_g, a.ids_data,
+        nt_mul_mat_vec_1<T, NW, true, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, a.dst_g, a.ids_data,
                 nullptr, nullptr, 0, a.ncols_x, a.nrows_x, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     } else if (fused) {
-        nt_mul_mat_vec_1<NW, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, nullptr, a.ids_data,
+        nt_mul_mat_vec_1<T, NW, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, nullptr, a.ids_data,
                 a.bias_u, a.bias_g, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     } else if (a.nrows_x >= kNtR2MinRows) {
         const dim3 grid2((a.nrows_x + 2*NW - 1)/(2*NW), a.ne2, 1);
-        nt_mul_mat_vec_1<NW, false, false, true><<<grid2, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data,
+        nt_mul_mat_vec_1<T, NW, false, false, true><<<grid2, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data,
                 a.bias_u, nullptr, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     } else {
-        nt_mul_mat_vec_1<NW, false><<<grid, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data,
+        nt_mul_mat_vec_1<T, NW, false><<<grid, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data,
                 a.bias_u, nullptr, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     }
 }
 
-template <int NC>
+template <ggml_type T, int NC>
 static __device__ __forceinline__ void nt_dot64_n(const char * __restrict__ cx, const char * __restrict__ ybase, int np,
         int kbx, int t4, int ncols, float (&s)[NC]) {
     const int j0 = t4*32, wb = j0/4, ia = 4*kbx + j0/32, ib = ia + 2;
-    const uint32_t * q32 = (const uint32_t *)(cx + nt_hdr(ncols) + 64*kbx);
     uint32_t lo[8], hi[8];
+    if constexpr (T == GGML_TYPE_IQ3_NT) {
+        nt3_labels64(cx, ncols, kbx, t4, lo, hi);
+    } else {
+    const uint32_t * q32 = (const uint32_t *)(cx + nt_hdr(ncols) + 64*kbx);
     uint32_t prev = q32[wb - 1];
 #pragma unroll
     for (int m = 0; m < 8; ++m) { const uint32_t cur = q32[wb + m]; nt_labels8(prev, cur, lo[m], hi[m]); prev = cur; }
+    }
     const float d = nt_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
 #pragma unroll
     for (int j = 0; j < NC; ++j) {
@@ -184,7 +197,7 @@ static __device__ __forceinline__ float nt_unary(ggml_unary_op unary_op, float u
     }
 }
 
-template <int NW, int NC, bool FUSED, bool DUAL = false>
+template <ggml_type T, int NW, int NC, bool FUSED, bool DUAL = false>
 __launch_bounds__(32*NW, 4)
 static __global__ void nt_mul_mat_vec_n(const char * __restrict__ vx_u, const char * __restrict__ vx_g, const void * __restrict__ vy,
         float * __restrict__ dst, float * __restrict__ dst_g, const char * __restrict__ ids_data, const void * __restrict__ bias_u, const void * __restrict__ bias_g,
@@ -201,8 +214,8 @@ static __global__ void nt_mul_mat_vec_n(const char * __restrict__ vx_u, const ch
     const int nu = ncols_x/64;
     float su[NC] = {}, sg[NC] = {};
     for (int u = lane; u < nu; u += 32) {
-        nt_dot64_n<NC>(cu, ybase, nrows_y, u/2, u%2, ncols_x, su);
-        if (FUSED) nt_dot64_n<NC>(cg, ybase, nrows_y, u/2, u%2, ncols_x, sg);
+        nt_dot64_n<T, NC>(cu, ybase, nrows_y, u/2, u%2, ncols_x, su);
+        if (FUSED) nt_dot64_n<T, NC>(cg, ybase, nrows_y, u/2, u%2, ncols_x, sg);
     }
 #pragma unroll
     for (int j = 0; j < NC; ++j) {
@@ -225,33 +238,34 @@ static __global__ void nt_mul_mat_vec_n(const char * __restrict__ vx_u, const ch
     }
 }
 
-template <int NW, int NC>
+template <ggml_type T, int NW, int NC>
 static void nt_launch_n(const mmvq_args & a, cudaStream_t stream) {
-    const int64_t row_size = ggml_row_size(GGML_TYPE_IQ4_NT, a.ncols_x);
+    const int64_t row_size = ggml_row_size(T, a.ncols_x);
     const dim3 grid((a.nrows_x + NW - 1)/NW, a.ne2, 1), block(32, NW, 1);
     const bool fused = a.vx_u && a.vx_g && a.unary_op != GGML_UNARY_OP_COUNT;
     if (a.vx_u && a.vx_g && a.unary_op == GGML_UNARY_OP_COUNT && a.dst_g) {
-        nt_mul_mat_vec_n<NW, NC, true, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, a.dst_g, a.ids_data,
+        nt_mul_mat_vec_n<T, NW, NC, true, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, a.dst_g, a.ids_data,
                 nullptr, nullptr, 0, a.ncols_x, a.nrows_x, a.nrows_y, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     } else if (fused) {
-        nt_mul_mat_vec_n<NW, NC, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, nullptr, a.ids_data,
+        nt_mul_mat_vec_n<T, NW, NC, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, nullptr, a.ids_data,
                 a.bias_u, a.bias_g, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_y, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     } else {
-        nt_mul_mat_vec_n<NW, NC, false><<<grid, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data,
+        nt_mul_mat_vec_n<T, NW, NC, false><<<grid, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data,
                 a.bias_u, nullptr, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_y, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     }
 }
 
+template <ggml_type T = GGML_TYPE_IQ4_NT>
 static inline bool nt_mul_mat_vec_1_cuda(const mmvq_args & a, cudaStream_t stream) {
     switch (a.ncols_y) {
-        case 1: nt_launch_1<4>(a, stream); return true;
-        case 2: nt_launch_n<4, 2>(a, stream); return true;
-        case 3: nt_launch_n<4, 3>(a, stream); return true;
-        case 4: nt_launch_n<4, 4>(a, stream); return true;
-        case 5: nt_launch_n<4, 5>(a, stream); return true;
-        case 6: nt_launch_n<4, 6>(a, stream); return true;
-        case 7: nt_launch_n<4, 7>(a, stream); return true;
-        case 8: nt_launch_n<4, 8>(a, stream); return true;
-        default: GGML_ABORT("IQ4_NT: %d activation columns in the vector kernel (at most 8; the activations use the IQ4_NT layout)", (int)a.ncols_y);
+        case 1: nt_launch_1<T, 4>(a, stream); return true;
+        case 2: nt_launch_n<T, 4, 2>(a, stream); return true;
+        case 3: nt_launch_n<T, 4, 3>(a, stream); return true;
+        case 4: nt_launch_n<T, 4, 4>(a, stream); return true;
+        case 5: nt_launch_n<T, 4, 5>(a, stream); return true;
+        case 6: nt_launch_n<T, 4, 6>(a, stream); return true;
+        case 7: nt_launch_n<T, 4, 7>(a, stream); return true;
+        case 8: nt_launch_n<T, 4, 8>(a, stream); return true;
+        default: GGML_ABORT("%s: %d activation columns in the vector kernel (at most 8; the activations use the NT layout)", ggml_type_name(T), (int)a.ncols_y);
     }
 }

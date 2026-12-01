@@ -1578,6 +1578,19 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .nrows                    = 1,
         .row_meta_size            = 4,
     },
+    [GGML_TYPE_IQ3_NT] = {
+        .type_name                = "iq3_nt",
+        .blck_size                = 128,
+        .type_size                = 3*128/8 + 1,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_iq3_nt,
+        .from_float               = quantize_row_iq3_nt,
+        .from_float_ref           = (ggml_from_float_t)quantize_row_iq3_nt_ref,
+        .vec_dot                  = vec_dot_iq3_nt_q8_k128,
+        .vec_dot_type             = GGML_TYPE_Q8_K128,
+        .nrows                    = 1,
+        .row_meta_size            = 4,
+    },
     [GGML_TYPE_IQ5_KS] = {
         .type_name                = "iq5_ks",
         .blck_size                = QK_K,
@@ -2353,6 +2366,7 @@ static float fudge_factors[GGML_TYPE_COUNT] = {
     [GGML_TYPE_IQ5_KS_R4]  = 1.0f,
     [GGML_TYPE_IQ4_KSS]    = 1.01f,
     [GGML_TYPE_IQ4_NT]     = 1.0f,
+    [GGML_TYPE_IQ3_NT]     = 1.0f,
     [GGML_TYPE_IQ5_KS_R16] = 1.0f,
     [GGML_TYPE_IQ5_KS]     = 1.0f,
     [GGML_TYPE_Q8_K]       = 1.0f,
@@ -5393,6 +5407,10 @@ GGML_CALL size_t ggml_row_size(enum ggml_type type, int64_t ne) {
         assert(ne % 128 == 0);
         return GGML_PAD(4 + ne/128 + 2, 4) + ne/2;
     }
+    if (type == GGML_TYPE_IQ3_NT) {
+        assert(ne % 128 == 0);
+        return GGML_PAD(4 + ne/128 + 2, 4) + 3*ne/8;
+    }
     if (type == GGML_TYPE_IQ3_KS_R16) {
         // 16-row bands: 16 f32 row scales + (ne/32) blocks of 204 B, padded so
         // that a band is a whole number of bytes per row (16*row_size == band).
@@ -5568,6 +5586,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_IQ5_KS_R16:    wtype = GGML_TYPE_IQ5_KS_R16;break;
         case GGML_FTYPE_MOSTLY_IQ4_KSS:       wtype = GGML_TYPE_IQ4_KSS;  break;
         case GGML_FTYPE_MOSTLY_IQ4_NT:        wtype = GGML_TYPE_IQ4_NT;   break;
+        case GGML_FTYPE_MOSTLY_IQ3_NT:        wtype = GGML_TYPE_IQ3_NT;   break;
         case GGML_FTYPE_MOSTLY_IQ5_KS:        wtype = GGML_TYPE_IQ5_KS;   break;
         case GGML_FTYPE_MOSTLY_IQ2_K:         wtype = GGML_TYPE_IQ2_K;    break;
         case GGML_FTYPE_MOSTLY_IQ2_K_R4:      wtype = GGML_TYPE_IQ2_K_R4; break;
@@ -8904,7 +8923,7 @@ void ggml_moe_up_gate_set_exact_cols(
             struct ggml_tensor  * cols_gate,
             struct ggml_tensor  * vals_gate) {
     GGML_ASSERT(op->op == GGML_OP_MOE_FUSED_UP_GATE);
-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_IQ4_NT);
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_IQ4_NT || op->src[0]->type == GGML_TYPE_IQ3_NT);
     GGML_ASSERT(cols_up && vals_up && (!cols_gate) == (!op->src[1]) && (!vals_gate) == (!op->src[1]));
     GGML_ASSERT(cols_up->type == GGML_TYPE_I32 && (vals_up->type == GGML_TYPE_BF16 || vals_up->type == GGML_TYPE_F32));
     GGML_ASSERT(vals_up->ne[0] == op->src[0]->ne[1] && vals_up->ne[1] == cols_up->ne[0] && vals_up->ne[2] == op->src[0]->ne[2]);
@@ -14571,6 +14590,7 @@ static void ggml_compute_forward_add(
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
         case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -15131,6 +15151,7 @@ static void ggml_compute_forward_add1(
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
         case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -15317,6 +15338,7 @@ static void ggml_compute_forward_acc(
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
         case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -19256,7 +19278,7 @@ static bool ggml_nt_aec_fold(const struct ggml_cgraph * cgraph, int node_n, cons
     const struct ggml_tensor * n = cgraph->nodes[node_n + 1];
     if (n->op != GGML_OP_ADD_EXACT_COLS || n->src[0] != dst || n->src[1] != src1 || n->src[4] != NULL) return false;
     const struct ggml_tensor * w = dst->src[0];
-    if (w->type != GGML_TYPE_IQ4_NT || w->ne[2] != 1 || w->ne[3] != 1 ||
+    if ((w->type != GGML_TYPE_IQ4_NT && w->type != GGML_TYPE_IQ3_NT) || w->ne[2] != 1 || w->ne[3] != 1 ||
         src1->ne[2] != 1 || src1->ne[3] != 1 || src1->type != GGML_TYPE_F32) return false;
     ec->x = (const float *)src1->data; ec->x_nb1 = src1->nb[1]; ec->x_nb2 = 0;
     ec->cols = (const int32_t *)n->src[2]->data; ec->k = (int)n->src[2]->ne[0];
@@ -20524,6 +20546,7 @@ static void ggml_compute_forward_out_prod(
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
         case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -20954,6 +20977,7 @@ static void ggml_compute_forward_set(
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
         case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -21365,6 +21389,7 @@ static void ggml_compute_forward_get_rows(
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
         case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -22289,6 +22314,7 @@ static void ggml_compute_forward_clamp(
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
         case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -33279,6 +33305,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_IQ5_KS_R4:result = quantize_iq5_ks_r4(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ5_KS_R16:result = quantize_iq5_ks_r16(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ4_NT:  result = quantize_iq4_nt (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
+        case GGML_TYPE_IQ3_NT:  result = quantize_iq3_nt (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ4_KSS: result = quantize_iq4_kss(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ5_KS:  result = quantize_iq5_ks (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ2_K:   result = quantize_iq2_k  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;

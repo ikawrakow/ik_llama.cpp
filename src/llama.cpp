@@ -4260,7 +4260,7 @@ static void llm_apply_khad_pretransform(llama_model & model) {
                t == GGML_TYPE_IQ4_NL ||
                t == GGML_TYPE_Q4_K  || t == GGML_TYPE_Q5_K  || t == GGML_TYPE_Q6_K ||
                t == GGML_TYPE_IQ4_K || t == GGML_TYPE_IQ5_K ||
-               t == GGML_TYPE_IQ4_KS|| t == GGML_TYPE_IQ4_KSS|| t == GGML_TYPE_IQ4_NT ||
+               t == GGML_TYPE_IQ4_KS|| t == GGML_TYPE_IQ4_KSS|| t == GGML_TYPE_IQ4_NT || t == GGML_TYPE_IQ3_NT ||
                t == GGML_TYPE_IQ5_KS;
     };
 
@@ -5352,7 +5352,7 @@ static bool llm_load_tensors(
         std::vector<std::pair<ggml_context *, ggml_tensor *>> nt_weights;
         for (auto & it : ctx_map) {
             for (ggml_tensor * t = ggml_get_first_tensor(it.second); t; t = ggml_get_next_tensor(it.second, t)) {
-                if (t->type == GGML_TYPE_IQ4_NT && t->view_src == nullptr) nt_weights.push_back({it.second, t});
+                if ((t->type == GGML_TYPE_IQ4_NT || t->type == GGML_TYPE_IQ3_NT) && t->view_src == nullptr) nt_weights.push_back({it.second, t});
             }
         }
         for (auto & [ctx, t] : nt_weights) {
@@ -5364,7 +5364,7 @@ static bool llm_load_tensors(
             if (!cm || !vm) continue;
             if (cm->type != GGML_TYPE_I32 || (vm->type != GGML_TYPE_BF16 && vm->type != GGML_TYPE_F32) || vm->ne[0] != t->ne[1] ||
                 vm->ne[1] != cm->ne[0] || vm->ne[2] != cm->ne[1] || cm->ne[1] != t->ne[2]) {
-                throw std::runtime_error(format("IQ4_NT companion tensors of %s have unexpected shapes", ggml_get_name(t)));
+                throw std::runtime_error(format("NT companion tensors of %s have unexpected shapes", ggml_get_name(t)));
             }
             auto & ex = model.nt_exact_map[t];
             ex.cols = ml.create_tensor(ctx, cname, {cm->ne[0], cm->ne[1]});
@@ -5380,7 +5380,7 @@ static bool llm_load_tensors(
         }
         for (auto & [n, ne] : orphans) ml.create_tensor(nullptr, n, ne, llama_model_loader::TENSOR_SKIP);
         if (!model.nt_exact_map.empty()) {
-            LLAMA_LOG_INFO("%s: IQ4_NT exact columns for %zu of %zu IQ4_NT tensors (%zu companions of unused weights skipped)\n", __func__,
+            LLAMA_LOG_INFO("%s: NT exact columns for %zu of %zu IQ4_NT/IQ3_NT tensors (%zu companions of unused weights skipped)\n", __func__,
                     model.nt_exact_map.size(), nt_weights.size(), orphans.size());
         }
     }

@@ -258,7 +258,7 @@ static ggml_type change_type_if_necessary(ggml_type new_type, int nx, int ny, bo
         new_type == GGML_TYPE_IQ2_KT  || new_type == GGML_TYPE_IQ3_KT  || new_type == GGML_TYPE_IQ4_KT ||
         new_type == GGML_TYPE_IQ5_KS || new_type == GGML_TYPE_IQ5_KS_R4|| new_type == GGML_TYPE_IQ2_KL ||
         new_type == GGML_TYPE_IQ1_KT  || new_type == GGML_TYPE_IQ1_S_R4 ||
-        new_type == GGML_TYPE_IQ1_M_R4 || new_type == GGML_TYPE_NVFP4_KS || new_type == GGML_TYPE_IQ4_NT) {
+        new_type == GGML_TYPE_IQ1_M_R4 || new_type == GGML_TYPE_NVFP4_KS || new_type == GGML_TYPE_IQ4_NT || new_type == GGML_TYPE_IQ3_NT) {
         const int blck = ggml_row_blck_size(new_type);
         if (nx % blck != 0) {
             LLAMA_LOG_WARN("\n\n%s : tensor cols %d x %d are not divisible by %d, required for %s", __func__, nx, ny, blck, ggml_type_name(new_type));
@@ -303,6 +303,7 @@ static ggml_type change_type_if_necessary(ggml_type new_type, int nx, int ny, bo
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_Q3_K_R4:
             case GGML_TYPE_IQ3_KS:
+            case GGML_TYPE_IQ3_NT:
             case GGML_TYPE_IQ3_K:
             case GGML_TYPE_IQ3_KS_R16:
             case GGML_TYPE_IQ3_K_R4: new_type = GGML_TYPE_IQ4_KT; break;
@@ -443,7 +444,7 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS ||
                      ftype == LLAMA_FTYPE_MOSTLY_IQ1_S   || ftype == LLAMA_FTYPE_MOSTLY_IQ2_S  || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M   ||
                      ftype == LLAMA_FTYPE_MOSTLY_IQ1_M   || ftype == LLAMA_FTYPE_MOSTLY_IQ2_K  || ftype == LLAMA_FTYPE_MOSTLY_IQ3_K   ||
-                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_KS     || ftype == LLAMA_FTYPE_MOSTLY_IQ3_K_R4   || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS ||
+                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_KS     || ftype == LLAMA_FTYPE_MOSTLY_IQ3_K_R4   || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_NT ||
                      ftype == LLAMA_FTYPE_MOSTLY_IQ2_K_R4   || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ2_KL ||
                      ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M_R4   ||
                      ftype == LLAMA_FTYPE_MOSTLY_IQ1_S_R4   || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M_R4   ||
@@ -489,6 +490,9 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ4_NT) {
                 new_type = GGML_TYPE_IQ4_KS;
             }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_NT) {
+                new_type = GGML_TYPE_IQ3_KS;
+            }
         }
     } else if (name == "per_layer_token_embd.weight") {
         if (qs.params->per_layer_token_embedding_type < GGML_TYPE_COUNT) {
@@ -514,6 +518,9 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
             }
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ4_NT) {
                 new_type = GGML_TYPE_IQ4_KS;
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_NT) {
+                new_type = GGML_TYPE_IQ3_KS;
             }
         }
     } else if (ftype == LLAMA_FTYPE_MOSTLY_IQ1_S_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M_R4) {
@@ -678,7 +685,7 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
         else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_K && qs.model.hparams.n_gqa() >= 2) {
             new_type = GGML_TYPE_IQ4_K;
         }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS && qs.model.hparams.n_gqa() >= 2) {
+        else if ((ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_NT) && qs.model.hparams.n_gqa() >= 2) {
             new_type = GGML_TYPE_IQ4_KS;
         }
         else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_KL && qs.model.hparams.n_gqa() >= 2) {
@@ -731,7 +738,7 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
             else if (new_type == GGML_TYPE_Q2_K_R4 || new_type == GGML_TYPE_IQ3_XXS_R4) new_type = GGML_TYPE_IQ3_K_R4;
             else if (new_type == GGML_TYPE_Q3_K || new_type == GGML_TYPE_IQ3_S) new_type = GGML_TYPE_Q4_K;
             else if (new_type == GGML_TYPE_IQ3_K) new_type = GGML_TYPE_IQ4_K;
-            else if (new_type == GGML_TYPE_IQ3_KS) new_type = GGML_TYPE_IQ4_KS;
+            else if (new_type == GGML_TYPE_IQ3_KS || new_type == GGML_TYPE_IQ3_NT) new_type = GGML_TYPE_IQ4_KS;
             else if (new_type == GGML_TYPE_IQ2_KL) new_type = GGML_TYPE_IQ4_KS;
             else if (new_type == GGML_TYPE_IQ3_S_R4) new_type = GGML_TYPE_Q4_K_R4;
             else if (new_type == GGML_TYPE_Q3_K_R4) new_type = GGML_TYPE_Q4_K_R4;
@@ -859,7 +866,7 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
                     ftype == LLAMA_FTYPE_MOSTLY_IQ5_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ5_KS_R4 ||
                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_K  || ftype == LLAMA_FTYPE_MOSTLY_IQ3_K  || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KL  ||
                     ftype == LLAMA_FTYPE_MOSTLY_Q4_K_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS_R8 ||
-                    ftype == LLAMA_FTYPE_MOSTLY_Q3_K_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KT || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS ||
+                    ftype == LLAMA_FTYPE_MOSTLY_Q3_K_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KT || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_NT ||
                     ftype == LLAMA_FTYPE_MOSTLY_Q2_K_R4|| ftype == LLAMA_FTYPE_MOSTLY_IQ4_K_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_K_R4 ||
                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_K_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S_R4) {
                     new_type = GGML_TYPE_Q5_K; // should the IQ_K quants be applied here as the new type for the IQ_K ftypes ?
@@ -1305,7 +1312,7 @@ static std::string iq4nt_companion_name(const std::string & name, const char * s
     return base + suffix;
 }
 
-static void iq4nt_exact_values(const ggml_tensor * tensor, const float * f32_data, const char * qdata, const float * imatrix, int nthread,
+static void iq4nt_exact_values(ggml_type type, const ggml_tensor * tensor, const float * f32_data, const char * qdata, const float * imatrix, int nthread,
         std::vector<int32_t> & cols, std::vector<ggml_bf16_t> & vals) {
     GGML_ASSERT(imatrix && tensor->ne[3] == 1);
     const int64_t K = tensor->ne[0], nr = tensor->ne[1], nm = tensor->ne[2];
@@ -1315,14 +1322,16 @@ static void iq4nt_exact_values(const ggml_tensor * tensor, const float * f32_dat
     cols.resize(k*nm);
     vals.resize(nr*k*nm);
     for (int64_t m = 0; m < nm; ++m) GGML_ASSERT(iqk_iq4_nt_exact_columns(imatrix + m*K, K, cols.data() + m*k) == k);
-    const size_t rs = ggml_row_size(GGML_TYPE_IQ4_NT, K);
+    GGML_ASSERT(type == GGML_TYPE_IQ4_NT || type == GGML_TYPE_IQ3_NT);
+    const size_t rs = ggml_row_size(type, K);
     std::atomic<int64_t> next{0};
     auto work = [&]() {
         std::vector<float> y(K);
         for (int64_t g0 = next.fetch_add(64); g0 < nm*nr; g0 = next.fetch_add(64)) {
             for (int64_t g = g0; g < std::min(g0 + 64, nm*nr); ++g) {
                 const int64_t m = g/nr, r = g%nr;
-                dequantize_row_iq4_nt(qdata + g*rs, y.data(), K);
+                if (type == GGML_TYPE_IQ3_NT) dequantize_row_iq3_nt(qdata + g*rs, y.data(), K);
+                else dequantize_row_iq4_nt(qdata + g*rs, y.data(), K);
                 for (int j = 0; j < k; ++j) {
                     const int c = cols[m*k + j];
                     vals[m*nr*k + j*nr + r] = ggml_fp32_to_bf16(f32_data[g*K + c] - y[c]);
@@ -1485,6 +1494,7 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         case LLAMA_FTYPE_MOSTLY_IQ5_KS_R16:default_type = GGML_TYPE_IQ5_KS_R16;break;
         case LLAMA_FTYPE_MOSTLY_IQ4_KSS: default_type = GGML_TYPE_IQ4_KSS; break;
         case LLAMA_FTYPE_MOSTLY_IQ4_NT:  default_type = GGML_TYPE_IQ4_NT;  break;
+        case LLAMA_FTYPE_MOSTLY_IQ3_NT:  default_type = GGML_TYPE_IQ3_NT;  break;
         case LLAMA_FTYPE_MOSTLY_IQ5_KS:  default_type = GGML_TYPE_IQ5_KS;  break;
         case LLAMA_FTYPE_MOSTLY_IQ2_K:   default_type = GGML_TYPE_IQ2_K;   break;
         case LLAMA_FTYPE_MOSTLY_IQ2_K_R4:default_type = GGML_TYPE_IQ2_K_R4;break;
@@ -1911,7 +1921,7 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         ggml_tensor * tensor = ml.get_weight(i)->tensor;
         std::tie(plan[i].quantize, plan[i].new_type) = get_new_type(qs, tensor);
         const bool keeps = tensor->type == GGML_TYPE_NVFP4_KS || tensor->type == GGML_TYPE_F8_E4M3_KS || tensor->type == GGML_TYPE_F8_E4M3_B128;
-        if (plan[i].quantize && plan[i].new_type == GGML_TYPE_IQ4_NT && tensor->ne[0] % 128 == 0 && tensor->ne[3] == 1 &&
+        if (plan[i].quantize && (plan[i].new_type == GGML_TYPE_IQ4_NT || plan[i].new_type == GGML_TYPE_IQ3_NT) && tensor->ne[0] % 128 == 0 && tensor->ne[3] == 1 &&
             find_imatrix_data(ggml_get_name(tensor), tensor->ne[0]*tensor->ne[2], imatrix_data)) {
             if (!ctx_nt) {
                 ggml_init_params ip = { 2*ml.n_tensors*ggml_tensor_overhead(), nullptr, true };
@@ -2236,8 +2246,8 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
                     do_quantize(nthread, tensor, new_type, f32_data, (char *)new_data, imatrix, workers,
                             new_size, chunk_size_multiplier, params);
                     if (plan[i].nt_cols) {
-                        GGML_ASSERT(new_type == GGML_TYPE_IQ4_NT && "IQ4_NT companion tensors planned, but the type changed");
-                        iq4nt_exact_values(tensor, f32_data, (const char *)new_data, imatrix, nthread, nt_cols_buf, nt_vals_buf);
+                        GGML_ASSERT(new_type == plan[i].new_type && "NT companion tensors planned, but the type changed");
+                        iq4nt_exact_values(new_type, tensor, f32_data, (const char *)new_data, imatrix, nthread, nt_cols_buf, nt_vals_buf);
                         nt_done = true;
                     }
                 }
