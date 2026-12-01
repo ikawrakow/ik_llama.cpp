@@ -35,8 +35,8 @@ template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinlin
             const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
 
             const int signs[2] = {
-                __vcmpne4(((((aux32 >> 8*l) >> 0) & 0xf) * 0x00204081) & 0x01010101, 0x00000000),
-                __vcmpne4(((((aux32 >> 8*l) >> 4) & 0xf) * 0x00204081) & 0x01010101, 0x00000000)};
+                static_cast<int>(__vcmpne4(((((aux32 >> 8*l) >> 0) & 0xf) * 0x00204081) & 0x01010101, 0x00000000)),
+                static_cast<int>(__vcmpne4(((((aux32 >> 8*l) >> 4) & 0xf) * 0x00204081) & 0x01010101, 0x00000000))};
 
             const int grid_l = __vsub4(grid_pos.x ^ signs[0], signs[0]);
             const int grid_h = __vsub4(grid_pos.y ^ signs[1], signs[1]);
