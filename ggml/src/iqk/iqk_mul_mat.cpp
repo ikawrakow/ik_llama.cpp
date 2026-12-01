@@ -13,6 +13,8 @@
 
 #include <cstring>
 #include <cfloat>
+#include <cmath>
+#include <cstdint>
 #include <type_traits>
 #include <vector>
 #include <new>
@@ -1573,6 +1575,20 @@ void iqk_topk_moe(int n_experts, int n_experts_used, int nrows, const float * lo
 
 #ifdef GGML_IQK_FLASH_ATTENTION
 
+static inline bool iqk_fa_shape_supported(int Dk, int Dv) {
+    return (Dk == 576 && Dv == 512) ||
+           (Dk == 512 && Dv == 512) ||
+           (Dk == 320 && Dv == 256) ||
+           (Dk == 192 && Dv == 128) ||
+           (Dk == 192 && Dv == 192) ||
+           (Dk == 256 && Dv == 256) ||
+           (Dk == 128 && Dv == 128) ||
+           (Dk ==  96 && Dv ==  96) ||
+           (Dk ==  64 && Dv ==  64);
+}
+
+static const ggml_fp16_t iqk_fp16_neg_inf = 0xfc00; // -INFINITY in IEEE-754 half
+
 void * iqk_repack_k(int int_type_k, int nek0, int nek1, int nek2, int nek3, long nbk1, long nbk2, long nbk3,
         const void * data, void * work, int ith, int nth, int& repacked_type, uint64_t& row_size) {
     repacked_type = int_type_k;
@@ -1686,6 +1702,76 @@ void * iqk_repack_k(int int_type_k, int nek0, int nek1, int nek2, int nek3, long
 #include "iqk_flash_impl.h"
 #include "fa/iqk_fa_templates.h"
 
+namespace {
+bool iqk_flash_attn_impl_nomask(int int_type_k, int int_type_v,
+        int Dk, int Dv, int nq1, int nk1,
+        int stride_q, int stride_k, int stride_v, int stride_qkv,
+        const float * q, const void * k, const void * v,
+        const float * sinksf, int sink_stride,
+        float scale, float softcap, float * qkv,
+        float * M, float * S, const IQKRelBias & bias) {
+    static thread_local std::vector<ggml_fp16_t> zero_mask;
+    static thread_local std::vector<ggml_fp16_t> mask_pad;
+    static thread_local std::vector<char> kv_pad;
+    static thread_local int last_mask_nk1 = -1;
+
+    const void * mask = nullptr;
+    if (nk1%32 == 0) {
+        const int n = std::max(nk1, 256);
+        if ((int)zero_mask.size() < n) zero_mask.assign(n, 0);
+        mask = zero_mask.data();
+    } else {
+        if (int_type_k < 0 || int_type_k >= GGML_TYPE_COUNT ||
+            int_type_v < 0 || int_type_v >= GGML_TYPE_COUNT) return false;
+        const auto type_k = ggml_type(int_type_k);
+        const auto type_v = ggml_type(int_type_v);
+        if (type_k == GGML_TYPE_Q8_0_R8 || type_v == GGML_TYPE_Q8_0_R8) return false;
+        const int bs_k = ggml_blck_size(type_k);
+        const int bs_v = ggml_blck_size(type_v);
+        if (bs_k <= 0 || bs_v <= 0 || Dk%bs_k != 0 || Dv%bs_v != 0) return false;
+
+        const int nk_pad = 32*((nk1 + 31)/32);
+        const size_t row_k = ggml_row_size(type_k, Dk);
+        const size_t row_v = ggml_row_size(type_v, Dv);
+        kv_pad.resize(nk_pad*row_k + nk_pad*row_v + 127);
+        auto kp = (char *)(((uintptr_t)kv_pad.data() + 63) & ~(uintptr_t)63);
+        auto vp = (char *)(((uintptr_t)(kp + nk_pad*row_k) + 63) & ~(uintptr_t)63);
+        if (stride_k == (int)row_k) {
+            std::memcpy(kp, k, (size_t)nk1*row_k);
+        } else {
+            for (int i = 0; i < nk1; ++i) {
+                std::memcpy(kp + i*row_k, (const char *)k + i*stride_k, row_k);
+            }
+        }
+        if (stride_v == (int)row_v) {
+            std::memcpy(vp, v, (size_t)nk1*row_v);
+        } else {
+            for (int i = 0; i < nk1; ++i) {
+                std::memcpy(vp + i*row_v, (const char *)v + i*stride_v, row_v);
+            }
+        }
+        std::memset(kp + nk1*row_k, 0, (nk_pad - nk1)*row_k);
+        std::memset(vp + nk1*row_v, 0, (nk_pad - nk1)*row_v);
+        if (last_mask_nk1 != nk1) {
+            mask_pad.resize(nk_pad);
+            std::memset(mask_pad.data(), 0, (size_t)nk1*sizeof(ggml_fp16_t));
+            std::fill(mask_pad.begin() + nk1, mask_pad.end(), iqk_fp16_neg_inf);
+            last_mask_nk1 = nk1;
+        }
+        k = kp;
+        v = vp;
+        nk1 = nk_pad;
+        stride_k = (int)row_k;
+        stride_v = (int)row_v;
+        mask = mask_pad.data();
+    }
+
+    return iqk_flash_attn_impl(int_type_k, int_type_v, Dk, Dv, nq1, nk1,
+            stride_q, stride_k, stride_v, 0, stride_qkv,
+            q, k, v, mask, sinksf, sink_stride, scale, softcap, qkv, M, S, bias);
+}
+}
+
 bool iqk_flash_attn_impl(int int_type_k,         // type of k
                          int int_type_v,         // type of v
                          int Dk,                 // K head size
@@ -1708,11 +1794,21 @@ bool iqk_flash_attn_impl(int int_type_k,         // type of k
                          float       * qkv,      // v*softmax(scale*(k*q))
                          float * M, float * S, const IQKRelBias & bias) {
 
-    if (!mask || nk1%32 != 0) return false; // the implementation assumes mask is not null and nk is a multiple of 32
+    if (nk1 <= 0) return false;
+    if (!iqk_fa_shape_supported(Dk, Dv)) return false;
 
     if (bias.rs) {
+        if (!mask || nk1%32 != 0 || Dk != 128 || Dv != 128) return false;
         return iqk_fa_128_128_bias(int_type_k, int_type_v, nq1, nk1, stride_q, stride_k, stride_v, stride_m, stride_qkv,
                 q, k, v, mask, scale, softcap, qkv, sinksf, sink_stride, M, S, bias);
+    }
+
+    if (mask && nk1%32 != 0) return false;
+
+    if (!mask) {
+        return iqk_flash_attn_impl_nomask(int_type_k, int_type_v, Dk, Dv, nq1, nk1,
+                stride_q, stride_k, stride_v, stride_qkv, q, k, v,
+                sinksf, sink_stride, scale, softcap, qkv, M, S, bias);
     }
 
     if (Dk == 576 && Dv == 512) {
