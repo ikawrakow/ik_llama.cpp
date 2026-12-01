@@ -19355,6 +19355,35 @@ static int ggml_compute_forward_mul_mat(
     return node_n;
 }
 
+// Skip MoE row preparation when every selected expert ID is inactive.
+static bool ggml_compute_forward_moe_clear_empty(
+        const struct ggml_tensor * ids,
+              struct ggml_tensor * dst,
+        const int64_t n_as,
+        const int ith,
+        const int nth) {
+    bool has_active_ids = false;
+    for (int64_t iid1 = 0; iid1 < ids->ne[1] && !has_active_ids; ++iid1) {
+        for (int id = 0; id < ids->ne[0]; ++id) {
+            const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+            if (i02 >= 0 && i02 < n_as) {
+                has_active_ids = true;
+                break;
+            }
+        }
+    }
+    if (has_active_ids) {
+        return false;
+    }
+
+    for (int64_t iid1 = ith; iid1 < ids->ne[1]; iid1 += nth) {
+        for (int id = 0; id < ids->ne[0]; ++id) {
+            memset((char *) dst->data + id*dst->nb[1] + iid1*dst->nb[2], 0, dst->ne[0]*sizeof(float));
+        }
+    }
+    return true;
+}
+
 // ggml_compute_forward_mul_mat_id
 
 static void ggml_compute_forward_mul_mat_id(
@@ -19401,23 +19430,7 @@ static void ggml_compute_forward_mul_mat_id(
 
     GGML_ASSERT(ids->ne[1] == dst->ne[2]);
 
-    // shared IDs let each worker skip activation quantization and row bookkeeping without a flag or barrier
-    bool has_active_ids = false;
-    for (int64_t iid1 = 0; iid1 < ids->ne[1] && !has_active_ids; ++iid1) {
-        for (int id = 0; id < n_ids; ++id) {
-            const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
-            if (i02 >= 0 && i02 < n_as) {
-                has_active_ids = true;
-                break;
-            }
-        }
-    }
-    if (!has_active_ids) {
-        for (int64_t iid1 = ith; iid1 < ids->ne[1]; iid1 += nth) {
-            for (int id = 0; id < n_ids; ++id) {
-                memset((char *)dst->data + id*dst->nb[1] + iid1*dst->nb[2], 0, dst->ne[0]*sizeof(float));
-            }
-        }
+    if (ggml_compute_forward_moe_clear_empty(ids, dst, n_as, ith, nth)) {
         return;
     }
 
@@ -19750,6 +19763,11 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         ggml_moe_prefetch_kernel_hook(dst, ith);
     }
 
+    GGML_ASSERT(ids->ne[1] == dst->ne[2]);
+    if (ggml_compute_forward_moe_clear_empty(ids, dst, n_as, ith, nth)) {
+        return;
+    }
+
     char * wdata_src1_end = (src1->type == vec_dot_type) ?
             (char *) params->wdata :
             (char *) params->wdata + GGML_PAD(ggml_row_size(vec_dot_type, src1->ne[0])*ggml_nrows(src1), sizeof(int64_t));
@@ -19792,7 +19810,6 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ne12 + (i1)]
 
-    GGML_ASSERT(ids->ne[1] == dst->ne[2]);
     for (int64_t iid1 = ith; iid1 < ids->ne[1]; iid1 += nth) {
         for (int id = 0; id < n_ids; ++id) {
             const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
