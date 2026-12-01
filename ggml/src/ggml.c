@@ -25510,7 +25510,7 @@ static void ggml_compute_forward_inkling2_conv_f32(
     const struct ggml_tensor * src0 = dst->src[0]; // state
     const struct ggml_tensor * src1 = dst->src[1]; // x
     const struct ggml_tensor * src2 = dst->src[2]; // kernel
-    //const struct ggml_tensor * src3 = dst->src[3]; // kernel
+    const struct ggml_tensor * src3 = dst->src[3]; // kernel
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -25521,6 +25521,14 @@ static void ggml_compute_forward_inkling2_conv_f32(
 
     float scale;
     memcpy(&scale, dst->op_params, sizeof(scale));
+
+    int head_size = 0;
+    if (src3) {
+        GGML_ASSERT(src3->ne[0] % nc == 0);
+        int n_head = src3->ne[0] / nc;
+        GGML_ASSERT(nr % n_head == 0);
+        head_size = nr / n_head;
+    }
 
     GGML_ASSERT(nr % 16 == 0);
     GGML_ASSERT(nc <= 16);
@@ -25536,16 +25544,32 @@ static void ggml_compute_forward_inkling2_conv_f32(
         float * y = (float *)((char *)dst->data + ir*dst->nb[0]);
         float * s = (float *)((char *)src0->data + ir*src0->nb[1]);
         for (int j = 1; j < nc; ++j) aux[j] = s[j-1];
-        for (int it = 0; it < n_t; ++it) {
-            float sum = c[nc-1]*x[0];
-            for (int j = 0; j < nc-1; ++j) {
-                aux[j] = aux[j+1];
-                sum += aux[j]*c[j];
+        if (src3) {
+            int ia = ir / head_size;
+            const float * a = (const float *)src3->data + ia * nc;
+            for (int it = 0; it < n_t; ++it) {
+                float sum = (c[nc-1] + a[0])*x[0];
+                for (int j = 0; j < nc-1; ++j) {
+                    aux[j] = aux[j+1];
+                    sum += aux[j]*(c[j] + a[nc - 1 - j]);
+                }
+                aux[nc-1] = x[0];
+                y[0] = scale*(sum + x[0]);
+                y += dst->nb[1]/sizeof(float);
+                x += src1->nb[1]/sizeof(float);
             }
-            aux[nc-1] = x[0];
-            y[0] = scale*(sum + x[0]);
-            y += dst->nb[1]/sizeof(float);
-            x += src1->nb[1]/sizeof(float);
+        } else {
+            for (int it = 0; it < n_t; ++it) {
+                float sum = c[nc-1]*x[0];
+                for (int j = 0; j < nc-1; ++j) {
+                    aux[j] = aux[j+1];
+                    sum += aux[j]*c[j];
+                }
+                aux[nc-1] = x[0];
+                y[0] = scale*(sum + x[0]);
+                y += dst->nb[1]/sizeof(float);
+                x += src1->nb[1]/sizeof(float);
+            }
         }
         for (int j = 1; j < nc; ++j) s[j-1] = aux[j];
     }
