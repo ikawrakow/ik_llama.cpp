@@ -4896,9 +4896,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "MULTI_ADD_UNARY_SCALE",
     "INKLING2_CLIP",
     "INKLING2_MIX",
+    "INKLING2_CONV",
 };
 
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
+static_assert(GGML_OP_COUNT == 116, "GGML_OP_COUNT != 116");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -5028,11 +5029,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "c + a*b",
     "c*sum(unary(x,y))",
     "inkling2_clip(x)",
-    "inkling2_micx(x,y)",
+    "inkling2_mix(x,y)",
+    "inkling2_conv(s,x,c)",
 
 };
 
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
+static_assert(GGML_OP_COUNT == 116, "GGML_OP_COUNT != 116");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -11850,6 +11852,40 @@ struct ggml_tensor * ggml_ssm_conv(
 
     return result;
 }
+
+struct ggml_tensor * ggml_ssm_conv_ink2(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * delta,
+            float                 scale) {
+    GGML_ASSERT(s->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32);
+    if (delta) {
+        GGML_ASSERT(delta->type == GGML_TYPE_F32);
+    }
+    GGML_ASSERT(s->ne[2]*s->ne[3] == 1 && x->ne[2]*x->ne[3] == 1 && c->ne[2]*c->ne[3] == 1);
+
+    int d_conv  = c->ne[0];
+    int d_inner = c->ne[1];
+    int n_token = x->ne[1];
+
+    GGML_ASSERT(x->ne[0] == d_inner);
+    GGML_ASSERT(s->ne[1] == d_inner);
+    GGML_ASSERT(s->ne[0] == d_conv - 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_token);
+    result->src[0] = s;
+    result->src[1] = x;
+    result->src[2] = c;
+    result->src[3] = delta;
+    result->op = GGML_OP_INKLING2_CONV;
+
+    memcpy(result->op_params, &scale, sizeof(scale));
+
+    return result;
+}
+
 
 // ggml_ssm_scan
 
@@ -25469,6 +25505,65 @@ static int ggml_compute_forward_ssm_conv(const struct ggml_compute_params * para
     }
 }
 
+static void ggml_compute_forward_inkling2_conv_f32(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0]; // state
+    const struct ggml_tensor * src1 = dst->src[1]; // x
+    const struct ggml_tensor * src2 = dst->src[2]; // kernel
+    //const struct ggml_tensor * src3 = dst->src[3]; // kernel
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int nc  = src2->ne[0]; // d_conv
+    const int nr  = src2->ne[1]; // d_inner
+    const int n_t = src1->ne[1];
+
+    float scale;
+    memcpy(&scale, dst->op_params, sizeof(scale));
+
+    GGML_ASSERT(nr % 16 == 0);
+    GGML_ASSERT(nc <= 16);
+    int nr16 = nr/16;
+    int npt  = (nr16 + nth - 1)/nth;
+    int first = 16*npt*ith;
+    int last  = MIN(first + 16*npt, nr);
+
+    float aux[16];
+    for (int ir = first; ir < last; ++ir) {
+        const float * x = (const float *)((const char *)src1->data + src1->nb[0]*ir);
+        const float * c = (const float *)((const char *)src2->data + src2->nb[1]*ir);
+        float * y = (float *)((char *)dst->data + ir*dst->nb[0]);
+        float * s = (float *)((char *)src0->data + ir*src0->nb[1]);
+        for (int j = 1; j < nc; ++j) aux[j] = s[j-1];
+        for (int it = 0; it < n_t; ++it) {
+            float sum = c[nc-1]*x[0];
+            for (int j = 0; j < nc-1; ++j) {
+                aux[j] = aux[j+1];
+                sum += aux[j]*c[j];
+            }
+            aux[nc-1] = x[0];
+            y[0] = scale*(sum + x[0]);
+            y += dst->nb[1]/sizeof(float);
+            x += src1->nb[1]/sizeof(float);
+        }
+        for (int j = 1; j < nc; ++j) s[j-1] = aux[j];
+    }
+}
+
+static void ggml_compute_forward_inkling2_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_inkling2_conv_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
 // ggml_compute_forward_ssm_scan
 
 static void ggml_compute_forward_ssm_scan_f32(
@@ -28896,6 +28991,10 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             {
                 i = ggml_compute_forward_ssm_conv(params, tensor, i, cgraph);
             } break;
+        case GGML_OP_INKLING2_CONV:
+            {
+                ggml_compute_forward_inkling2_conv(params, tensor);
+            } break;
         case GGML_OP_SSM_SCAN:
             {
                 ggml_compute_forward_ssm_scan(params, tensor);
@@ -30117,6 +30216,7 @@ static void ggml_compute_backward(struct ggml_context * ctx, struct ggml_tensor 
                 GGML_ABORT("fatal error"); // not supported
             }
         case GGML_OP_SSM_CONV:
+        case GGML_OP_INKLING2_CONV:
         case GGML_OP_SSM_SCAN:
             {
                 GGML_ABORT("fatal error"); // TODO: not implemented
@@ -30912,6 +31012,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SSM_CONV:
+        case GGML_OP_INKLING2_CONV:
         case GGML_OP_SSM_SCAN:
             {
                 n_tasks = n_threads;

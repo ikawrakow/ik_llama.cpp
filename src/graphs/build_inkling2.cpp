@@ -82,13 +82,25 @@ static ggml_tensor * inkling_conv(llm_build_context & llm, ggml_cgraph * gf, int
         return ggml_view_2d(ctx, state, history, channels, history * sizeof(float),
                 seq * state->nb[1] + (size_t) channel_offset * history * sizeof(float));
     };
+    const int sequences = batch.n_seq_id ? batch.n_seq_id[0] : 1;
+    const int seq_id0   = batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id;
+    if (sequences == 1 && seq_id0 == 0 && tokens == 1 && llm.kv_self.ckpt.conv_offset < 0 && delta == nullptr) {
+        bool first_token = batch.pos && batch.pos[0] == 0;
+        if (!first_token) {
+            auto sview = state_view(seq_id0);
+            auto result = ggml_ssm_conv_ink2(ctx, sview, x, weight, delta, 1.0f / std::sqrt(float((delta ? 2 : 1) * kernel + 1)));
+            return result;
+        }
+        //printf("In here: weight = %s, %ld x %ld x %ld, sview: %ld x %ld x %ld, x: %ld x %ld x %ld", weight->name, weight->ne[0], weight->ne[1], weight->ne[2], sview->ne[0], sview->ne[1], sview->ne[2], x->ne[0], x->ne[1], x->ne[2]);
+        //if (delta) printf(" delta: %s; %ld x %ld x %ld\n", delta->name, delta->ne[0], delta->ne[1], delta->ne[2]);
+        //else printf("\n");
+    }
     auto past = state_view(batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id);
     if (batch.pos && batch.pos[0] == 0) {
         past = ggml_fill(ctx, past, 0.0f);
     }
     auto window = llm.build_conv_window(gf, past, x, il, channel_offset);
     auto tail = ggml_view_2d(ctx, window, history, channels, window->nb[1], tokens * window->nb[0]);
-    const int sequences = batch.n_seq_id ? batch.n_seq_id[0] : 1;
     for (int i = 0; i < sequences; ++i) {
         const llama_seq_id seq = batch.seq_id ? batch.seq_id[0][i] : batch.all_seq_id;
         ggml_build_forward_expand(gf, ggml_cpy(ctx, tail, state_view(seq)));
