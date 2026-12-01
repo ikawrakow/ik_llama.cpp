@@ -10290,6 +10290,10 @@ void QuantizerIQKT<block_size, group_size, num_bits, is_abs, is_int>::find_best_
                     auto d1 = vsubq_f32(vld1q_f32(q + 8*i + 4), vx.val[1]);
                     tl[i] = vmulq_f32(vw.val[0], vmulq_f32(d0, d0));
                     th[i] = vmulq_f32(vw.val[1], vmulq_f32(d1, d1));
+#if defined(__GNUC__) && !defined(__clang__)
+                    // GCC would fuse this multiply into the first add of iqk_kt_hsum_8x8; the AVX2 search does not fuse it
+                    asm("" : "+w"(tl[i]), "+w"(th[i]));
+#endif
                 }
                 return iqk_kt_hsum_8x8(tl, th);
             };
