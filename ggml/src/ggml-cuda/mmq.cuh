@@ -24,6 +24,15 @@ typedef void (*load_tiles_mmq_t)(const char * __restrict__ x, int * x_tile, cons
 typedef void (*vec_dot_mmq_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int & k00);
 typedef void (*mmq_write_back_t)(const float * __restrict__ sum, float * __restrict__ dst, const int & stride, const int & i_max, const int & j_max);
 
+struct mmq_aec {
+    const float   * x    = nullptr;
+    const int32_t * cols = nullptr;
+    const char    * vals = nullptr;
+    int64_t x_nb1 = 0, vals_nb1 = 0;
+    int k = 0, bf16 = 0;
+};
+constexpr int kMmqAecMax = 4;
+
 enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_D4,
     MMQ_Q8_1_DS_LAYOUT_DS4,
@@ -97,6 +106,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_IQ3_KS:
         case GGML_TYPE_IQ3_K_R4:
         case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_NT:
         case GGML_TYPE_IQ4_KS:
         case GGML_TYPE_IQ4_KS_R4:
         case GGML_TYPE_IQ4_KS_R16:
@@ -233,6 +243,7 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_IQ3_KS  : return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ3_KS_R16: return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ4_KSS : return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_IQ4_NT  : return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ4_KS  : return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ4_KS_R4  : return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ4_KS_R16 : return MMQ_DP4A_TXS_Q8_0;
@@ -307,6 +318,7 @@ static constexpr __host__ __device__ int mmq_get_mma_tile_x_k(ggml_type type) {
         case GGML_TYPE_IQ3_KS  : return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ3_KS_R16: return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ4_KSS : return MMQ_MMA_TILE_X_K_Q8_0;
+        case GGML_TYPE_IQ4_NT  : return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ4_KS  : return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ4_KS_R4  : return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ4_KS_R16 : return MMQ_MMA_TILE_X_K_Q8_0;
@@ -4327,6 +4339,66 @@ static __device__ __forceinline__ void mmq_write_back_mma(
     }
 }
 
+template<int mmq_x, int mmq_y, int nwarps>
+static __device__ __forceinline__ void mmq_aec_stage(float * __restrict__ s_v, float * __restrict__ s_x, const mmq_aec & aec,
+        int row0, int col0, int nrows, int ncols) {
+    const int tid = threadIdx.y*WARP_SIZE + threadIdx.x;
+    for (int l = tid; l < kMmqAecMax*mmq_y; l += nwarps*WARP_SIZE) {
+        const int kk = l / mmq_y, i = l % mmq_y, row = row0 + i;
+        float v = 0.0f;
+        if (kk < aec.k && row < nrows) {
+            const char * vk = aec.vals + kk*aec.vals_nb1;
+            v = aec.bf16 ? __bfloat162float(((const nv_bfloat16 *)vk)[row]) : ((const float *)vk)[row];
+        }
+        s_v[l] = v;
+    }
+    for (int l = tid; l < mmq_x*kMmqAecMax; l += nwarps*WARP_SIZE) {
+        const int j = l / kMmqAecMax, kk = l % kMmqAecMax, col = col0 + j;
+        s_x[l] = kk < aec.k && col < ncols ? ((const float *)((const char *)aec.x + (int64_t)col*aec.x_nb1))[aec.cols[kk]] : 0.0f;
+    }
+    __syncthreads();
+}
+static __device__ __forceinline__ float mmq_aec_dot(const float * __restrict__ s_v, const float * __restrict__ s_x, int mmq_y, int i, int j) {
+    float s = 0.0f;
+#pragma unroll
+    for (int kk = 0; kk < kMmqAecMax; ++kk) s += s_v[kk*mmq_y + i] * s_x[j*kMmqAecMax + kk];
+    return s;
+}
+
+template<int mmq_x, int mmq_y, int nwarps>
+static __device__ __forceinline__ void mmq_aec_add_dp4a(float * __restrict__ sum, const float * __restrict__ s_v, const float * __restrict__ s_x) {
+#pragma unroll
+    for (int j0 = 0; j0 < mmq_x; j0 += nwarps) {
+        const int j = j0 + threadIdx.y;
+#pragma unroll
+        for (int i0 = 0; i0 < mmq_y; i0 += WARP_SIZE) {
+            const int i = i0 + threadIdx.x;
+            sum[(j0/nwarps) * (mmq_y/WARP_SIZE) + i0/WARP_SIZE] += mmq_aec_dot(s_v, s_x, mmq_y, i, j);
+        }
+    }
+}
+
+template<int mmq_x, int mmq_y, int nwarps>
+static __device__ __forceinline__ void mmq_aec_add_mma(float * __restrict__ sum, const float * __restrict__ s_v, const float * __restrict__ s_x) {
+    typedef mma_int_C_I16J8 mma_C;
+    constexpr int granularity = mmq_get_granularity_device(mmq_x);
+    constexpr int rows_per_warp = 2 * granularity;
+    constexpr int ntx = rows_per_warp/mma_C::I;
+    const int i0 = (threadIdx.y / ntx) * (ntx*mma_C::I);
+#pragma unroll
+    for (int j0 = 0; j0 < mmq_x; j0 += ntx*mma_C::J) {
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+            for (int l = 0; l < mma_C::ne; ++l) {
+                const int j = j0 + (threadIdx.y % ntx) * mma_C::J + mma_C::get_j(l);
+                const int i = i0 + n*mma_C::I + mma_C::get_i(l);
+                sum[(j0/mma_C::J + n)*mma_C::ne + l] += mmq_aec_dot(s_v, s_x, mmq_y, i, j);
+            }
+        }
+    }
+}
+
 // -------------------------------------------------------------------------------------------------------------------------------------
 
 template <int mmq_x, int mmq_y, int nwarps, bool need_check, ggml_type type>
@@ -4671,7 +4743,7 @@ template <ggml_type type, int mmq_x, int nwarps, bool need_check, bool fixup, bo
 static __device__ void mul_mat_q_process_tile(
     const char * __restrict__ x, const char * __restrict__ yc, float * __restrict__ dst, float * __restrict__ tmp_fixup,
     const int & ne00, const int & ne01, const int & stride01, const int & ne10, const int & ne11, const int & stride11, const int & ne0,
-    const int & it, const int & jt, const int & kb0_start, const int & kb0_stop) {
+    const int & it, const int & jt, const int & kb0_start, const int & kb0_stop, const mmq_aec & aec) {
 
     constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
     constexpr int              mmq_y      = get_mmq_y_device();
@@ -4765,6 +4837,19 @@ static __device__ void mul_mat_q_process_tile(
     if (fixup) {
         write_back(sum, tmp_fixup + blockIdx.x*(mmq_x*mmq_y), mmq_y, mmq_y, mmq_x);
     } else {
+        if constexpr (type == GGML_TYPE_IQ4_NT) {
+            if (aec.x) {
+                float * s_v = (float *) data_mul_mat_q;
+                float * s_x = s_v + kMmqAecMax*mmq_y;
+                mmq_aec_stage<mmq_x, mmq_y, nwarps>(s_v, s_x, aec, it*mmq_y, jt*mmq_x, ne01, ne11);
+#ifdef INT8_MMA_AVAILABLE
+                mmq_aec_add_mma<mmq_x, mmq_y, nwarps>(sum, s_v, s_x);
+#else
+                mmq_aec_add_dp4a<mmq_x, mmq_y, nwarps>(sum, s_v, s_x);
+#endif
+                __syncthreads();
+            }
+        }
         write_back(sum, dst + jt*mmq_x*ne0 + it*mmq_y, ne0, tile_x_max_i, tile_y_max_j);
     }
 }
@@ -4786,7 +4871,7 @@ template <ggml_type type, int mmq_x, int nwarps, bool need_check, bool has_tail>
 #endif // defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)
 static __global__ void mul_mat_q(
     const char * __restrict__ x, const char * __restrict__ yc, float * __restrict__ dst, float * __restrict__ tmp_fixup,
-    const int ne00, const int ne01, const int stride01, const int ne10, const int ne11, const int stride11, const int ne0) {
+    const int ne00, const int ne01, const int stride01, const int ne10, const int ne11, const int stride11, const int ne0, const mmq_aec aec) {
 
     // Skip unused template specializations for faster compilation:
     if (mmq_x > get_mmq_x_max_device() || mmq_x % mmq_get_granularity_device(mmq_x) != 0) {
@@ -4803,7 +4888,7 @@ static __global__ void mul_mat_q(
         constexpr bool fixup = false;
         mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup, has_tail>
             (x, yc, dst, tmp_fixup, ne00, ne01, stride01, ne10, ne11, stride11, ne0,
-                blockIdx.x, blockIdx.y, 0, (ne00 + qk - 1)/qk);
+                blockIdx.x, blockIdx.y, 0, (ne00 + qk - 1)/qk, aec);
         return;
     }
 #endif // (defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)) || __CUDA_ARCH__ < CC_VOLTA
@@ -4831,7 +4916,7 @@ static __global__ void mul_mat_q(
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup, has_tail>
             (x, yc, dst, tmp_fixup, ne00, ne01, stride01, ne10, ne11, stride11, ne0,
-             it, jt, kb0_start, kb0_stop);
+             it, jt, kb0_start, kb0_stop, aec);
 
         kbc += blocks_per_ne00;
         kbc -= kbc % blocks_per_ne00;
@@ -4850,7 +4935,7 @@ static __global__ void mul_mat_q(
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup, has_tail>
         (x, yc, dst, tmp_fixup, ne00, ne01, stride01, ne10, ne11, stride11, ne0,
-            it, jt, kb0_start, kb0_stop);
+            it, jt, kb0_start, kb0_stop, mmq_aec{});
 }
 
 
@@ -4946,6 +5031,7 @@ struct mmq_args {
     int64_t ne00; int64_t ne01; int64_t stride01;
     int64_t ne10; int64_t ne11; int64_t stride11;
     int64_t ne0;
+    mmq_aec aec = {};
 };
 
 template<ggml_type type>
@@ -4986,11 +5072,11 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
         if (args.ne01 % mmq_y == 0) {
             constexpr bool need_check = false;
             mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail><<<block_nums_xy_tiling, block_dims, shmem, stream>>>
-                (args.x, args.y, args.dst, nullptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0);
+                (args.x, args.y, args.dst, nullptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0, args.aec);
         } else {
             constexpr bool need_check = true;
             mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail><<<block_nums_xy_tiling, block_dims, shmem, stream>>>
-                (args.x, args.y, args.dst, nullptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0);
+                (args.x, args.y, args.dst, nullptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0, args.aec);
         }
         return;
     }
@@ -5004,7 +5090,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
         constexpr bool need_check = false;
 
         mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail><<<block_nums_mmq, block_dims, shmem, stream>>>
-            (args.x, args.y, args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0);
+            (args.x, args.y, args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0, args.aec);
 
         mul_mat_q_stream_k_fixup<type, mmq_x, MMQ_NWARPS, need_check><<<block_nums_xy_tiling, block_dims, 0, stream>>>
             (args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.ne11, args.ne0, block_nums_mmq.x);
@@ -5013,7 +5099,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
         constexpr bool need_check = true;
 
         mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail><<<block_nums_mmq, block_dims, shmem, stream>>>
-            (args.x, args.y, args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0);
+            (args.x, args.y, args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0, args.aec);
 
         mul_mat_q_stream_k_fixup<type, mmq_x, MMQ_NWARPS, need_check><<<block_nums_xy_tiling, block_dims, 0, stream>>>
             (args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.ne11, args.ne0, block_nums_mmq.x);
@@ -5151,6 +5237,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_IQ2_KL);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ3_KS);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ3_KS_R16);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ4_KSS);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ4_NT);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ4_KS);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ4_KS_R4);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ5_KS_R4);

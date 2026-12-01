@@ -154,6 +154,7 @@ static void ggml_cuda_op_mul_mat_vec_q_impl(ggml_backend_cuda_context & ctx, ggm
         case GGML_TYPE_IQ4_KS:
         case GGML_TYPE_NVFP4_KS:
         case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_NT:
         case GGML_TYPE_IQ1_KT:
         case GGML_TYPE_IQ2_KT:
         case GGML_TYPE_IQ3_KT:
@@ -344,6 +345,38 @@ void ggml_cuda_op_fused_mul_mat_vec_q_id(ggml_backend_cuda_context & ctx,
 }
 
 
+bool ggml_cuda_op_mul_mat_vec_nt_dual(const ggml_tensor * src0_u, const ggml_tensor * src0_g, const ggml_tensor * src1,
+        const char * src1_ddq, float * dst_u, float * dst_g, int64_t src1_padded_row_size, cudaStream_t stream) {
+    if (src0_u->type != src0_g->type || src0_u->type != GGML_TYPE_IQ4_NT) return false;
+    if (src0_u->ne[0] != src0_g->ne[0] || src0_u->ne[1] != src0_g->ne[1] || src1->ne[1] > MMVQ_MAX_BATCH_SIZE || src1->ne[1] < 1) return false;
+    mmvq_args args{ src0_u->data,
+                    src0_g->data,
+                    nullptr,
+                    nullptr,
+                    src1_ddq,
+                    dst_u,
+                    nullptr,
+                    int(src0_u->ne[0]),
+                    int(src0_u->ne[1]),
+                    int(src1_padded_row_size),
+                    int(src1->ne[1]),
+                    int(src0_u->ne[1]),
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    GGML_UNARY_OP_COUNT,
+                    INFINITY,
+                    0.0f,
+                    0.0f,
+                    dst_g
+    };
+    iqk_mul_mat_vec_q(src0_u->type, args, stream);
+    return true;
+}
+
 bool ggml_cuda_mmvq_type_supported(ggml_type src0_type) {
     switch (src0_type) {
         case GGML_TYPE_Q4_0:
@@ -379,6 +412,7 @@ bool ggml_cuda_mmvq_type_supported(ggml_type src0_type) {
         case GGML_TYPE_IQ4_K:
         case GGML_TYPE_IQ4_KS:
         case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_NT:
         case GGML_TYPE_IQ2_KS:
         case GGML_TYPE_IQ5_K:
         case GGML_TYPE_IQ5_KS:
