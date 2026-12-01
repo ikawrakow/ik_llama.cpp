@@ -6,6 +6,7 @@
 #include <cmath>
 #include <map>
 #include <vector>
+#include <unordered_map>
 
 // Saved sources, each RMS-normalized once: keys [n_embd, n, n_tokens]; values, their transpose, for the loop bank.
 struct inkling_stack {
@@ -275,6 +276,7 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
     if (batch.token) {
         x = ggml_fused_rms_norm(ctx0, x, model.tok_norm, norm_rms_eps);
     }
+    std::unordered_map<int, ggml_tensor *> ffn_down_map, ffn_up_gate_map;
     inkling_stack blocks, pre_blocks, bank;
     ggml_tensor * pre = nullptr;
     inkling_shared shared;
@@ -334,12 +336,29 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
             residual = ggml_add(ctx0, x, residual);
         }
 
+        auto make_tensor = [ctx0 = this->ctx0] (ggml_tensor * t, int ip) {
+            auto tnew = ggml_view_3d(ctx0, t, t->ne[0], t->ne[1], t->ne[2], t->nb[1], t->nb[2], 0);
+            tnew->buffer = t->buffer;
+            ggml_format_name(tnew, (std::string{t->name} + "_%d").c_str(), ip);
+            return tnew;
+        };
+
+        auto pair = n_layer*ip + il;
+        auto & ffn_down_exps = ffn_down_map[pair];
+        if (!ffn_down_exps) {
+            ffn_down_exps = make_tensor(layer.ffn_down_exps, ip);
+        }
+        auto & ffn_up_gate_exps = ffn_up_gate_map[pair];
+        if (!ffn_up_gate_exps) {
+            ffn_up_gate_exps = make_tensor(layer.ffn_up_gate_exps, ip);
+        }
+
         auto ffn_input = inkling_row(ctx0, inkling_mix(ctx0, blocks, residual, layer.ffn_res_query), 0);
         ffn_input = ggml_fused_rms_norm(ctx0, blend(ffn_input, 3), layer.ffn_norm, norm_rms_eps);
         auto ffn = llm_build_moe_ffn(ctx0, lctx, ffn_input, layer.ffn_gate_inp,
-                nullptr, nullptr, layer.ffn_down_exps, layer.ffn_exp_probs_b,
+                nullptr, nullptr, ffn_down_exps, layer.ffn_exp_probs_b,
                 n_expert, n_expert_used < n_expert ? hparams.n_expert_used_layer(il) : n_expert_used, LLM_FFN_SITU, true, true, hparams.expert_weights_scale,
-                LLM_EXPERT_GATING_FUNC_SIGMOID, cb, il, gf, false, layer.ffn_up_gate_exps);
+                LLM_EXPERT_GATING_FUNC_SIGMOID, cb, il, gf, false, ffn_up_gate_exps);
         const int offset = (hparams.n_embd_k_gqa(il) + hparams.n_embd_v_gqa(il) + hparams.n_embd);
         x = ggml_add(ctx0, residual, inkling_conv(*this, gf, il, ffn, offset, layer.ffn_post_conv));
         x = lctx.cvec.apply_to(ctx0, x, il);
