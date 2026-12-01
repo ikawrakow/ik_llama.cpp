@@ -2208,7 +2208,9 @@ llm_expert_gating_func_type   gating_op,
             ggml_tensor * w_up = gpu ? cached_up : up_exps;
             ggml_tensor * w_gate = gpu ? cached_gate : gate_exps;
             const bool have_bias = up_gate_exps_b || up_exps_b || gate_exps_b;
-            const bool use_fused = gpu && can_use_fmoe && !have_bias && (up_gate_exps ||
+            // The CPU side may use the fused up/gate op as well: the CPU kernels skip ids < 0,
+            // which is exactly how the share map marks experts that run on the GPU.
+            const bool use_fused = can_use_fmoe && !have_bias && (up_gate_exps ||
                     (lctx.cparams.fused_moe_up_gate && up_exps->type == gate_exps->type)) &&
                     (type_op != LLM_FFN_SITU || share_situ_use_fused);
             if (use_fused) {
