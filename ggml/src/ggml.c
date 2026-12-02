@@ -2405,6 +2405,7 @@ static inline int ggml_packed_rows(enum ggml_type type) {
     case GGML_TYPE_Q8_K_R8:
         return 8;
     default:
+        // tag: intercept_in_ggml_packed_rows_if_r_ne_4
         if ((GGML_TYPE_Q4_0_R8 < type) && (type < GGML_TYPE_Q8_K_R8)) return 4;
         return 1;
     }
