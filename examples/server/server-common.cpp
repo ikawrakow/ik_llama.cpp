@@ -1386,6 +1386,22 @@ const std::vector<llama_token>& server_tokens::get_text_tokens() const {
     return tokens;
 }
 
+// Text history for self-speculation (ngram-*/suffix) with mtmd: media positions (LLAMA_TOKEN_NULL)
+// are dropped, these drafters only need the text sequence, not positions.
+const std::vector<llama_token>& server_tokens::get_text_tokens_for_spec(std::vector<llama_token> & scratch) const {
+    if (!has_mtmd) {
+        return tokens;
+    }
+    scratch.clear();
+    scratch.reserve(tokens.size());
+    for (llama_token t : tokens) {
+        if (t != LLAMA_TOKEN_NULL) {
+            scratch.push_back(t);
+        }
+    }
+    return scratch;
+}
+
 // for compatibility with speculative decoding
 void server_tokens::set_token(llama_pos pos, llama_token id) {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled

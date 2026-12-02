@@ -19,6 +19,9 @@
 #include <exception>
 #include <unordered_map>
 
+// scratch buffer for the text history without media positions (the main loop is single-threaded)
+static std::vector<llama_token> spec_text_scratch;
+
 // DFlash/DSpark (draft model family) and MTP stages work with multimodal
 static bool server_speculative_multimodal_supported(const common_params_speculative & params) {
     const auto stages = params.get_resolved_stages();
@@ -26,8 +29,16 @@ static bool server_speculative_multimodal_supported(const common_params_speculat
         return true;
     }
     for (const auto & stage : stages) {
+        // self-speculation (ngram-*/suffix) only works on text tokens -> allowed with mtmd,
+        // the history is passed without media positions (server_tokens::get_text_tokens_for_spec)
         if (stage.type != COMMON_SPECULATIVE_TYPE_MTP &&
-                !common_speculative_type_is_dflash_family(stage.type)) {
+                !common_speculative_type_is_dflash_family(stage.type) &&
+                stage.type != COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE &&
+                stage.type != COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K &&
+                stage.type != COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V &&
+                stage.type != COMMON_SPECULATIVE_TYPE_NGRAM_MOD &&
+                stage.type != COMMON_SPECULATIVE_TYPE_NGRAM_CACHE &&
+                stage.type != COMMON_SPECULATIVE_TYPE_SUFFIX) {
             return false;
         }
     }
@@ -3808,7 +3819,7 @@ void server_context::add_sampled_tokens() {
                 ? empty_prompt
                 : slot.uses_mtp() && !slot.params.speculative.has_composite_stage_chain()
                     ? empty_prompt
-                    : slot.cache_tokens.get_text_tokens();
+                    : slot.cache_tokens.get_text_tokens_for_spec(spec_text_scratch);
 
             auto & params_spec = slot.params.speculative;
             const llama_pos draft_base_pos = slot.uses_mtp() ? (llama_pos)system_tokens.size() + slot.cache_tokens.pos_next() : -1;
@@ -5334,7 +5345,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                     ? empty_prompt
                     : slot.uses_mtp() && !slot.params.speculative.has_composite_stage_chain()
                         ? empty_prompt
-                        : slot.cache_tokens.get_text_tokens();
+                        : slot.cache_tokens.get_text_tokens_for_spec(spec_text_scratch);
                 common_speculative_begin(slot.spec, spec_prompt);
             }
 
