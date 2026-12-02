@@ -3201,156 +3201,6 @@ static inline void __lsx_f16x4_store(ggml_fp16_t * x, __m128 y) {
 #define GGML_F16_ARR (GGML_F16_STEP/GGML_F16_EPR)
 #endif
 
-////
-////========================================== Hierarchical barrier
-////
-//static inline void cpu_relax(void) {
-//#if defined(__x86_64__) || defined(_M_X64)
-//    _mm_pause();
-//#elif defined(__aarch64__) || defined(_M_ARM64)
-//#if defined(__APPLE__)
-//    __asm__ __volatile__("isb\n" ::: "memory");
-//#else
-//    __asm__ __volatile__("yield" ::: "memory");
-//#endif
-//#else
-//    //sched_yield();
-//    __asm__ __volatile__("" ::: "memory");
-//#endif
-//}
-//
-//static size_t choose_barrier_group_size(size_t num_threads, int batch_size) {
-//    if (num_threads <= 8) {
-//        return num_threads;
-//    }
-//    size_t target = (num_threads <= 32 || batch_size > 32) ? 4 : 8;
-//    if (target > num_threads) {
-//        target = num_threads;
-//    }
-//    size_t rem = num_threads % target;
-//    if (rem == 1 && target > 2) {
-//        --target;
-//    }
-//    return target > 0 ? target : 1;
-//}
-//
-//typedef struct {
-//    size_t size;
-//    _Alignas(CACHE_LINE_SIZE) _Atomic size_t count;
-//    _Alignas(CACHE_LINE_SIZE) _Atomic bool   sense;
-//} barrier_group_node_t;
-//
-//typedef struct {
-//    size_t num_threads;
-//    size_t group_size;
-//    size_t num_groups;
-//    uint64_t instance_id;
-//    int spin_iters;
-//    barrier_group_node_t* groups;
-//    _Alignas(CACHE_LINE_SIZE) _Atomic size_t root_count;
-//    _Alignas(CACHE_LINE_SIZE) _Atomic bool   root_sense;
-//} hierarchical_barrier_t;
-//
-//static int hierarchical_barrier_init(hierarchical_barrier_t * b, size_t num_threads, int batch_size,
-//                             size_t group_size, int spin_iters) {
-//    static _Atomic uint64_t counter = 1;
-//    if (!b || num_threads == 0) {
-//        return -1;
-//    }
-//    if (group_size == 0) {
-//        group_size = choose_barrier_group_size(num_threads, batch_size);
-//    }
-//    if (spin_iters <= 0) {
-//        spin_iters = batch_size > 32 ? 1 << 17 : 1 << 15;
-//    }
-//
-//    size_t num_groups = (num_threads + group_size - 1) / group_size;
-//    barrier_group_node_t* groups = NULL;
-//    if (posix_memalign((void**)&groups, CACHE_LINE_SIZE, num_groups * sizeof(barrier_group_node_t)) != 0) {
-//        return -1;
-//    }
-//
-//    b->num_threads = num_threads;
-//    b->group_size  = group_size;
-//    b->num_groups  = num_groups;
-//    b->instance_id = atomic_fetch_add_explicit(&counter, 1, memory_order_relaxed);
-//    b->spin_iters  = spin_iters;
-//    b->groups      = groups;
-//
-//    for (size_t g = 0; g < num_groups; ++g) {
-//        size_t start = g * group_size;
-//        size_t count_in_group = num_threads - start;
-//        if (count_in_group > group_size) {
-//            count_in_group = group_size;
-//        }
-//        groups[g].size = count_in_group;
-//        atomic_init(&groups[g].count, count_in_group);
-//        atomic_init(&groups[g].sense, false);
-//    }
-//
-//    atomic_init(&b->root_count, num_groups);
-//    atomic_init(&b->root_sense, false);
-//    return 0;
-//}
-//
-//static void hierarchical_barrier_destroy(hierarchical_barrier_t * b) {
-//    if (!b) {
-//        return;
-//    }
-//    free(b->groups);
-//    b->groups = NULL;
-//}
-//
-//static void barrier_wait_for_sense(_Atomic bool * sense, bool expected, int spin_iters) {
-//    for (int i = 0; i < spin_iters; ++i) {
-//        if (atomic_load_explicit(sense, memory_order_acquire) == expected) {
-//            return;
-//        }
-//        cpu_relax();
-//    }
-//    while (atomic_load_explicit(sense, memory_order_acquire) != expected) {
-//        sched_yield();
-//        cpu_relax();
-//    }
-//}
-//
-//static void hierarchical_barrier_arrive_and_wait(hierarchical_barrier_t * b, size_t tid) {
-//    //GGML_ASSERT(b);
-//    //GGML_ASSERT(tid >= 0 && tid < b->num_threads);
-//    static _Thread_local const hierarchical_barrier_t * last_b = NULL;
-//    static _Thread_local uint64_t last_instance_id = 0;
-//    static _Thread_local bool local_sense = false;
-//
-//    if (last_b != b || last_instance_id != b->instance_id) {
-//        last_b = b;
-//        last_instance_id = b->instance_id;
-//        local_sense = false;
-//    }
-//
-//    local_sense = !local_sense;
-//
-//    size_t g = tid / b->group_size;
-//    barrier_group_node_t * group = &b->groups[g];
-//
-//    size_t prev = atomic_fetch_sub_explicit(&group->count, 1, memory_order_acq_rel);
-//    if (prev == 1) {
-//        atomic_store_explicit(&group->count, group->size, memory_order_relaxed);
-//
-//        size_t root_prev = atomic_fetch_sub_explicit(&b->root_count, 1, memory_order_acq_rel);
-//        if (root_prev == 1) {
-//            atomic_store_explicit(&b->root_count, b->num_groups, memory_order_relaxed);
-//            atomic_store_explicit(&b->root_sense, local_sense, memory_order_release);
-//        } else {
-//            barrier_wait_for_sense(&b->root_sense, local_sense, b->spin_iters);
-//        }
-//
-//        atomic_store_explicit(&group->sense, local_sense, memory_order_release);
-//    } else {
-//        barrier_wait_for_sense(&group->sense, local_sense, b->spin_iters);
-//    }
-//}
-//// ====================================== end Hierarchical barrier
-
 //
 // ggml context
 //
@@ -31433,7 +31283,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
 #endif
 
-    char hierarchical_barrier[GGML_BARRIER_SIZE];
+    char barrier_data[GGML_BARRIER_SIZE];
 
     struct ggml_compute_state_shared state_shared = {
         /*.cgraph                  =*/ cgraph,
@@ -31463,11 +31313,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             {
                 // update the number of threads from the actual number of threads that we got from OpenMP
                 n_threads = omp_get_num_threads();
-                //if (hierarchical_barrier_init(&hbt, n_threads, cgraph->n_batch, 0, -1)) {
-                //    GGML_ABORT("Fatal error");
-                //}
-                ggml_barrier_init(hierarchical_barrier, n_threads, cgraph->n_batch);
-                state_shared.hbt = hierarchical_barrier;
+                ggml_barrier_init(barrier_data, n_threads, cgraph->n_batch);
+                state_shared.hbt = barrier_data;
                 state_shared.n_threads = n_threads;
             }
 
@@ -31502,12 +31349,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         };
     }
     if (n_threads > 1) {
-        //if (hierarchical_barrier_init(&hbt, n_threads, cgraph->n_batch, 0, -1)) {
-        //    GGML_ABORT("Fatal error");
-        //}
-        //state_shared.hbt = &hbt;
-        ggml_barrier_init(hierarchical_barrier, n_threads, cgraph->n_batch);
-        state_shared.hbt = hierarchical_barrier;
+        ggml_barrier_init(barrier_data, n_threads, cgraph->n_batch);
+        state_shared.hbt = barrier_data;
     }
 
     // create thread pool
@@ -31531,7 +31374,6 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #endif
 
     if (n_threads > 1) {
-        //hierarchical_barrier_destroy(state_shared.hbt);
         ggml_barrier_destroy(state_shared.hbt);
     }
 
