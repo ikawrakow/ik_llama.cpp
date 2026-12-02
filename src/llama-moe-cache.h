@@ -5,15 +5,53 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
 
 struct llama_model;
+struct llama_context;
+struct ggml_context;
 struct ggml_tensor;
 struct ggml_cgraph;
 struct ggml_backend;
 struct ggml_backend_buffer_type;
+
+namespace llama_moe_cache_graph_detail {
+
+struct lookup_result {
+    ggml_tensor * cache_ids = nullptr;
+    ggml_tensor * cached_up_gate = nullptr;
+    ggml_tensor * cached_up = nullptr;
+    ggml_tensor * cached_gate = nullptr;
+    ggml_tensor * cached_down = nullptr;
+    ggml_tensor * share_gpu_ids = nullptr;
+    ggml_tensor * share_cpu_ids = nullptr;
+    ggml_tensor * share_gpu_bias_ids = nullptr;
+    ggml_tensor * share_cpu_bias_ids = nullptr;
+    bool share_ids_ready = false;
+};
+
+lookup_result lookup(
+        ggml_context * ctx, llama_context & lctx,
+        const std::function<void(ggml_tensor *, const char *, int)> & cb, int il,
+        int64_t n_tokens, int64_t n_expert_used, ggml_tensor * selected_experts,
+        ggml_tensor * up_gate_exps, ggml_tensor * up_exps, ggml_tensor * gate_exps,
+        ggml_tensor * down_exps);
+
+struct placement {
+    ggml_backend_sched_t sched;
+    std::vector<ggml_tensor *> gpu_ops;
+    std::vector<ggml_tensor *> cpu_ops;
+
+    explicit placement(ggml_backend_sched_t sched);
+
+    bool force_op(ggml_backend_t backend, ggml_tensor * op, std::vector<ggml_tensor *> & ops);
+    bool supports_all(ggml_backend_t gpu_backend, ggml_backend_t cpu_backend) const;
+};
+
+} // namespace llama_moe_cache_graph_detail
 
 class llama_moe_cache {
 public:
