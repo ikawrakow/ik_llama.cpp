@@ -478,7 +478,6 @@ extern "C" {
         GGML_TYPE_F8_E4M3_KS = 169,
         GGML_TYPE_F8_E4M3_B128 = 170,
 
-        // <intercept_in_ggml_packed_rows_if_r_ne_4>
         GGML_TYPE_Q4_0_R8    = 202,
         GGML_TYPE_Q5_0_R4    = 206,
         GGML_TYPE_Q8_0_R8    = 208,
@@ -514,8 +513,6 @@ extern "C" {
         GGML_TYPE_Q8_K_R16   = 397,
         GGML_TYPE_Q8_KV_R8   = 398,
         GGML_TYPE_Q8_K_R8    = 399,
-        // </intercept_in_ggml_packed_rows_if_r_ne_4>
-
         GGML_TYPE_COUNT,
     };
 
