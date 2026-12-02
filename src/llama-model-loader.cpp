@@ -1787,8 +1787,9 @@ bool llama_model_loader::load_all_data(
 
 
 #if defined(__linux__)
-    // O_DIRECT path (see load_tensor). LLAMA_LOAD_DIRECT=0 turns it off.
-    const bool direct_io = !(getenv("LLAMA_LOAD_DIRECT") && atoi(getenv("LLAMA_LOAD_DIRECT")) == 0);
+    // O_DIRECT path (see load_tensor). Opt-in: LLAMA_LOAD_DIRECT=1 turns it on. It bypasses the page
+    // cache, so repeated loads of the same model always read from disk (bad for slow drives).
+    const bool direct_io = getenv("LLAMA_LOAD_DIRECT") && atoi(getenv("LLAMA_LOAD_DIRECT")) != 0;
     std::atomic<size_t> n_direct_bytes{0};
     // Reads n_size bytes at file offset offs into dst through a 64 MiB bounce buffer (dst and offs rarely
     // share the 512-byte alignment O_DIRECT needs). Returns false if the file cannot be opened with
