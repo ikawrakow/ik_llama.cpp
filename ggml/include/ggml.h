@@ -477,6 +477,8 @@ extern "C" {
         GGML_TYPE_NVFP4_KS   = 168,
         GGML_TYPE_F8_E4M3_KS = 169,
         GGML_TYPE_F8_E4M3_B128 = 170,
+        GGML_TYPE_IQ4_NT     = 171,
+        GGML_TYPE_IQ3_NT     = 172,
 
         GGML_TYPE_Q4_0_R8    = 202,
         GGML_TYPE_Q5_0_R4    = 206,
@@ -513,6 +515,7 @@ extern "C" {
         GGML_TYPE_Q8_K_R16   = 397,
         GGML_TYPE_Q8_KV_R8   = 398,
         GGML_TYPE_Q8_K_R8    = 399,
+        GGML_TYPE_Q8_K128_R16 = 400,
         GGML_TYPE_COUNT,
     };
 
@@ -587,6 +590,8 @@ extern "C" {
         GGML_FTYPE_MOSTLY_TQP6    = 154, // except 1d tensors (trellis, group-128)
         GGML_FTYPE_MOSTLY_TQP7    = 155, // except 1d tensors (trellis, group-128)
         GGML_FTYPE_MOSTLY_NVFP4_KS = 156,
+        GGML_FTYPE_MOSTLY_IQ4_NT  = 157,
+        GGML_FTYPE_MOSTLY_IQ3_NT  = 158,
                                          //
         GGML_FTYPE_MOSTLY_Q4_0_R8   = 202, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q8_0_R8   = 207, // except 1d tensors
@@ -754,6 +759,7 @@ extern "C" {
         GGML_OP_MULTI_ADD_UNARY,
         GGML_OP_INKLING2_CLIP,
         GGML_OP_INKLING2_MIX,
+        GGML_OP_ADD_EXACT_COLS,
 
         GGML_OP_COUNT,
     };
@@ -979,6 +985,8 @@ extern "C" {
 
     GGML_API void ggml_set_input_scale(struct ggml_tensor * tensor, float scale);
     GGML_API float ggml_get_input_scale(const struct ggml_tensor * tensor);
+
+    GGML_API bool ggml_cpu_has_matmul_kernels(enum ggml_type type);
     GGML_API bool  ggml_mxfp4_to_nvfp4_ks(const void * src, void * dst, int n_per_row);
 
     GGML_API GGML_CALL int64_t ggml_nelements   (const struct ggml_tensor * tensor);
@@ -1515,6 +1523,13 @@ extern "C" {
             struct ggml_tensor  * v,
             struct ggml_tensor  * qk,
             float                 kq_scales);
+    GGML_API struct ggml_tensor * ggml_add_exact_cols(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * res,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * cols,
+            struct ggml_tensor  * vals,
+            struct ggml_tensor  * ids);
 
     //
     // *** from mainline begin ***
@@ -1777,6 +1792,13 @@ extern "C" {
             struct ggml_tensor  * a_up_b,
             struct ggml_tensor  * a_gate_b,
             enum ggml_unary_op    op);
+
+    GGML_API void ggml_moe_up_gate_set_exact_cols(
+            struct ggml_tensor  * op,
+            struct ggml_tensor  * cols_up,
+            struct ggml_tensor  * vals_up,
+            struct ggml_tensor  * cols_gate,
+            struct ggml_tensor  * vals_gate);
 
     GGML_API struct ggml_tensor * ggml_fused_up_gate(
             struct ggml_context * ctx,

@@ -1175,6 +1175,9 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
         }
     }
     struct ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+    if (auto ex = lctx.model.nt_exact_cols(w); ex != nullptr) {
+        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex->cols, ex->vals, nullptr);
+    }
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
         if (lora == nullptr) {
@@ -1336,6 +1339,10 @@ ggml_tensor * llm_build_context::llm_build_lora_mm_id(
         }
     }
     struct ggml_tensor * res = ggml_mul_mat_id(ctx0, cache_w ? cache_w : w, cur_mm, cache_ids ? cache_ids : ids);
+    if (auto ex = lctx.model.nt_exact_cols(w); ex != nullptr) {
+        GGML_ASSERT(!cache_w && !cache_ids && "NT exact columns are not supported with the expert cache");
+        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex->cols, ex->vals, ids);
+    }
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
         if (lora == nullptr) {
@@ -1506,6 +1513,8 @@ ggml_tensor * llm_build_context::llm_build_ffn(
 
     auto can_fuse_up_gate = [type_op] (const ggml_tensor * u, const ggml_tensor * g) {
         if (u->type == GGML_TYPE_F8_E4M3_KS || u->type == GGML_TYPE_F8_E4M3_B128) return false;
+        if ((u->type == GGML_TYPE_IQ4_NT || g->type == GGML_TYPE_IQ4_NT) && !ggml_cpu_has_matmul_kernels(GGML_TYPE_IQ4_NT)) return false;
+        if ((u->type == GGML_TYPE_IQ3_NT || g->type == GGML_TYPE_IQ3_NT) && !ggml_cpu_has_matmul_kernels(GGML_TYPE_IQ3_NT)) return false;
         if (type_op != LLM_FFN_SWIGLU_OAI && type_op != LLM_FFN_SITU) return true;
         return ggml_is_quantized(u->type) && u->type == g->type;
     };
@@ -1605,7 +1614,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
 
     // the fused up/gate op consumes the activation as-is; Hadamard-folded (Prism) weights need
     // their activation transform, which is only applied by llm_build_lora_mm -> keep them separate
-    if (lctx.cparams.fused_up_gate &&
+    if (lctx.cparams.fused_up_gate && !lctx.model.nt_exact_cols(up) && !lctx.model.nt_exact_cols(gate) &&
         up && gate && can_fuse_up_gate(up, gate) && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
         up->type != GGML_TYPE_PTQ1_0 && up->type != GGML_TYPE_PTQ1_0_R8 &&
         !up_b && !up_s && !gate_b && !gate_s && type_gate == LLM_FFN_PAR &&
@@ -2019,6 +2028,24 @@ llm_expert_gating_func_type   gating_op,
             op->op_params[11] = lctx.model.default_layer_device[il] + 1;
         }
     };
+    const bool nt_experts = lctx.model.nt_exact_cols(up_exps) || lctx.model.nt_exact_cols(gate_exps) || lctx.model.nt_exact_cols(up_gate_exps);
+    if (nt_experts) {
+        const bool nt_pair = up_gate_exps ? lctx.model.nt_exact_cols(up_gate_exps) != nullptr :
+            up_exps && gate_exps && lctx.model.nt_exact_cols(up_exps) && lctx.model.nt_exact_cols(gate_exps) &&
+            up_exps->type == gate_exps->type && ggml_are_same_shape(up_exps, gate_exps);
+        can_use_fmoe = can_use_fmoe && nt_pair && type_op != LLM_FFN_SWIGLU_OAI && !share_ids_ready && lctx.lora_adapters.empty() &&
+            !up_gate_exps_b && !up_exps_b && !gate_exps_b;
+    }
+    auto nt_attach_exact_cols = [&](ggml_tensor * op) {
+        if (!nt_experts) return;
+        if (up_gate_exps) {
+            auto ex = lctx.model.nt_exact_cols(up_gate_exps);
+            ggml_moe_up_gate_set_exact_cols(op, ex->cols, ex->vals, nullptr, nullptr);
+        } else {
+            auto exu = lctx.model.nt_exact_cols(up_exps), exg = lctx.model.nt_exact_cols(gate_exps);
+            ggml_moe_up_gate_set_exact_cols(op, exu->cols, exu->vals, exg->cols, exg->vals);
+        }
+    };
 
     bool share_offload_eligible = false;
     bool share_situ_use_fused = false;
@@ -2298,6 +2325,7 @@ llm_expert_gating_func_type   gating_op,
         if (lctx.cparams.force_experts_offload_device) {
             par->op_params[11] = lctx.model.default_layer_device[il]+1;
         }
+        nt_attach_exact_cols(par);
     } else {
     if (up_gate_exps) {
         GGML_ASSERT(!cache_ids || cached_up_gate);
@@ -2398,6 +2426,7 @@ llm_expert_gating_func_type   gating_op,
             if (lctx.cparams.force_experts_offload_device) {
                 par->op_params[11] = lctx.model.default_layer_device[il]+1;
             }
+            nt_attach_exact_cols(par);
             up_gate_done = true;
         }
     }

@@ -27,6 +27,7 @@
 #include "iqk_gemm_floats.h"
 #include "iqk_gemm_kquants.h"
 #include "iqk_gemm_ktquants.h"
+#include "iqk_gemm_nt.h"
 #include "iqk_gemm_iquants.h"
 #include "iqk_gemm_iqk_quants.h"
 #include "iqk_gemm_1bit.h"
@@ -141,7 +142,8 @@ struct MulMat {
     inline void mul_mat_up_gate_NxM(int n, const void * vx_up, const void * vx_gate, size_t bx,
             const float * up_b, const float * gate_b,
             DataInfo& info, int nrc_x, int nrc_y, int unary_op, float limit,
-            float situ_beta, float situ_beta_linear) {
+            float situ_beta, float situ_beta_linear,
+            const iqk_exact_cols * aec_up = nullptr, const iqk_exact_cols * aec_gate = nullptr, int row_base = 0) {
 #ifdef __aarch64__
         constexpr int k_x_step = 64; //8192; // Tiling does not seem to help on my M2 Max (but difference to tiling is small)
 #else
@@ -149,8 +151,11 @@ struct MulMat {
 #endif
         auto op = ggml_unary_op(unary_op);
         float tmp[k_x_step*16];
-        auto process = [&tmp, n, op, vx_gate, vx_up, gate_b, up_b, bx, xstep = k_x_step, limit, situ_beta, situ_beta_linear] (mul_mat_t func, const DataInfo& this_info, int ix, int this_nrc_x, int ny) {
-            func(n, (const void *)((const char *)vx_gate + ix*bx), bx, this_info, this_nrc_x);
+        auto with_aec = [row_base] (const DataInfo & info, const iqk_exact_cols * aec, int ix) {
+            DataInfo r = info; if (aec) { r.aec = aec; r.row0 = row_base + ix; } return r;
+        };
+        auto process = [&tmp, &with_aec, n, op, vx_gate, vx_up, gate_b, up_b, bx, xstep = k_x_step, limit, situ_beta, situ_beta_linear, aec_up, aec_gate] (mul_mat_t func, const DataInfo& this_info, int ix, int this_nrc_x, int ny) {
+            func(n, (const void *)((const char *)vx_gate + ix*bx), bx, with_aec(this_info, aec_gate, ix), this_nrc_x);
             for (int ky = 0; ky < ny; ++ky) {
                 if (gate_b) {
                     auto b = gate_b + ix;
@@ -166,7 +171,7 @@ struct MulMat {
                     for (int j = 0; j < this_nrc_x; ++j) tmp[ky*xstep + j] = std::min(tmp[ky*xstep + j], limit);
                 }
             }
-            func(n, (const void *)((const char *)vx_up + ix*bx), bx, this_info, this_nrc_x);
+            func(n, (const void *)((const char *)vx_up + ix*bx), bx, with_aec(this_info, aec_up, ix), this_nrc_x);
             for (int ky = 0; ky < ny; ++ky) {
                 auto result = this_info.dst_row(ky);
                 if (up_b) {
@@ -300,6 +305,8 @@ struct MulMat {
             case GGML_TYPE_IQ4_KS_R16: return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ5_KS_R16: return nrc_y >= 32 ? q8_k_type : type;
 #endif
+            case GGML_TYPE_IQ4_NT : return nrc_y >= k_min_nrc_y ? GGML_TYPE_Q8_K128_R16 : type;
+            case GGML_TYPE_IQ3_NT : return nrc_y >= k_min_nrc_y ? GGML_TYPE_Q8_K128_R16 : type;
             case GGML_TYPE_IQ4_KSS: return nrc_y >= k_min_nrc_y ? q8_k_type : type;
             case GGML_TYPE_IQ4_K  : return nrc_y >= k_min_nrc_y ? q8_k_type : type;
             case GGML_TYPE_IQ4_K_R4: return nrc_y >= 32 ? q8_k_type : type;
@@ -433,6 +440,7 @@ struct MulMat {
             case GGML_TYPE_Q8_1:
             case GGML_TYPE_Q8_0_R16:
             case GGML_TYPE_Q8_K_R16:
+            case GGML_TYPE_Q8_K128_R16:
             case GGML_TYPE_MXFP4_R8:
             case GGML_TYPE_IQ4_KS_R16:
             case GGML_TYPE_IQ5_KS_R16:
@@ -483,6 +491,7 @@ struct MulMat {
             case GGML_TYPE_IQ4_KS_R16:
             case GGML_TYPE_IQ5_KS_R16:
             case GGML_TYPE_IQ3_KS_R16:
+            case GGML_TYPE_Q8_K128_R16:
             case GGML_TYPE_BF16_R16: return 16;
             default: return 1;
         }
@@ -516,6 +525,10 @@ bool iqk_convert_repack(int typeA, int n, const void * vx, size_t bx, void * vy,
 
 
     switch (typeA) {
+        case GGML_TYPE_IQ4_NT:
+            return iqk_convert_nt_q8_k128_r16(n, vx, bx, vy, nrc_x);
+        case GGML_TYPE_IQ3_NT:
+            return iqk_convert_nt3_q8_k128_r16(n, vx, bx, vy, nrc_x);
         //case GGML_TYPE_F16:
         //case GGML_TYPE_F32:
         //case GGML_TYPE_BF16:
@@ -617,6 +630,11 @@ extern "C" IQK_API int iqk_dequant_type(int type, int Ny) {
     return MulMat::is_dequant_better(ggml_type(type), Ny);
 }
 
+extern "C" IQK_API bool iqk_has_kernels(int typeA, int typeB, int ne00) {
+    MulMat mm;
+    return MulMat::prepare(typeA, typeB, ne00, mm, 1);
+}
+
 template <typename Work>
 static void split_units_and_columns(int nunit, int nrow, int Ny, int max_units, bool split_y, int ith, int nth, const Work& work) {
     constexpr int k_y_blk = 8;
@@ -675,10 +693,27 @@ static void convert_f8_q80(ggml_type type, int typeA, int n, const void * vx, si
     }
 }
 
+static thread_local const iqk_exact_cols * iqk_tl_exact_cols = nullptr;
+
+extern "C" IQK_API void iqk_set_exact_cols(const iqk_exact_cols * ec) {
+    iqk_tl_exact_cols = ec;
+}
+
+static thread_local const iqk_exact_cols * iqk_tl_moe_exact_cols_up   = nullptr;
+static thread_local const iqk_exact_cols * iqk_tl_moe_exact_cols_gate = nullptr;
+
+extern "C" IQK_API void iqk_set_moe_exact_cols(const iqk_exact_cols * up, const iqk_exact_cols * gate) {
+    iqk_tl_moe_exact_cols_up   = up;
+    iqk_tl_moe_exact_cols_gate = gate;
+}
+
 extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
         float * C, long stride_C, int ith, int nth) {
+
+    const iqk_exact_cols * aec = typeA == GGML_TYPE_IQ4_NT || typeA == GGML_TYPE_IQ3_NT ? iqk_tl_exact_cols : nullptr;
+    auto with_aec = [aec] (DataInfo info, int row0, int col0) { info.aec = aec; info.row0 = row0; info.col0 = col0; return info; };
 
     constexpr int k_min_step = 32;
 
@@ -714,7 +749,7 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
                     }
                     converted_ix = ix;
                 }
-                DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0};
+                DataInfo info = with_aec(DataInfo{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0}, ix, 0);
                 if (typeA == GGML_TYPE_F8_E4M3_KS) {
                     mul_mat_f8_ks_repacked(mm, ne00, f.data(), row_size_dq,
                             (const char *)A + ix*strideA, strideA, info, nrc_x, iy + nrc_y);
@@ -735,7 +770,7 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
             if (first < nunit) {
                 int nrc_x = num_rows*std::min(nper, nunit - first);
                 first *= num_rows;
-                DataInfo info{C + first, (const char *)B, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0};
+                DataInfo info = with_aec(DataInfo{C + first, (const char *)B, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0}, first, 0);
                 mm.mul_mat_NxM(ne00, (const char *)A + first*row_size_qx, row_size_qx, info, nrc_x, Ny);
             }
             return true;
@@ -765,7 +800,7 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
             int ix = (itile % ntile_x) * min_step;
             int nrc_x = std::min<int>(min_step, Nx - ix);
             int nrc_y = std::min<int>(min_step, Ny - iy);
-            DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0};
+            DataInfo info = with_aec(DataInfo{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0}, ix, 0);
             mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
         }
         return true;
@@ -795,7 +830,7 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
             } else if (!iqk_convert_repack(typeA, ne00, (const char *)A + ix*strideA, strideA, f.data(), ne00, nrc_x)) {
                 GGML_ABORT("Fatal error");
             }
-            DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, first_y, 1, nullptr, 0};
+            DataInfo info = with_aec(DataInfo{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, first_y, 1, nullptr, 0}, ix, 0);
             if (typeA == GGML_TYPE_F8_E4M3_KS && !f8_q80) {
                 mul_mat_f8_ks_repacked(mm, ne00, f.data(), row_size_qx,
                         (const char *)A + ix*strideA, strideA, info, nrc_x, last_y);
@@ -826,13 +861,13 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
         if (ith < nth_new) {
             auto first_x = ith*nrc_x;
             nrc_x = std::min(nrc_x, Nx - first_x);
-            DataInfo info{C + first_x, (const char *)B, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0};
+            DataInfo info = with_aec(DataInfo{C + first_x, (const char *)B, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0}, first_x, 0);
             mm.mul_mat_NxM(ne00, (const char *)A + row_size_qx*first_x, row_size_qx, info, nrc_x, Ny/2);
         } else {
             ith -= nth_new;
             auto first_x = ith*nrc_x;
             nrc_x = std::min(nrc_x, Nx - first_x);
-            DataInfo info{C + first_x + (Ny/2)*stride_C, (const char *)B + (Ny/2)*row_size_qy, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0};
+            DataInfo info = with_aec(DataInfo{C + first_x + (Ny/2)*stride_C, (const char *)B + (Ny/2)*row_size_qy, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0}, first_x, Ny/2);
             mm.mul_mat_NxM(ne00, (const char *)A + row_size_qx*first_x, row_size_qx, info, nrc_x, Ny/2);
         }
         return true;
@@ -842,7 +877,7 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
     auto first_x = ith*nrc_x;
     if (first_x + nrc_x > Nx/num_rows) nrc_x = Nx/num_rows - first_x;
 
-    DataInfo info{C + first_x*num_rows, (const char *)B, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0};
+    DataInfo info = with_aec(DataInfo{C + first_x*num_rows, (const char *)B, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0}, first_x*num_rows, 0);
 
     mm.mul_mat_NxM(ne00, (const char *)A + row_size_qx*first_x*num_rows, row_size_qx, info, nrc_x*num_rows, Ny);
 
@@ -1038,6 +1073,10 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
 
     MulMat mm;
 
+    const bool is_nt = typeA == GGML_TYPE_IQ4_NT || typeA == GGML_TYPE_IQ3_NT;
+    const iqk_exact_cols * aec_up   = is_nt ? iqk_tl_moe_exact_cols_up   : nullptr;
+    const iqk_exact_cols * aec_gate = is_nt ? iqk_tl_moe_exact_cols_gate : nullptr;
+
     auto etypeA = ggml_type(typeA);
     const bool f8_q80 = is_f8_q80(typeA, typeB);
     if (auto dequant_type = f8_q80 ? f8_q80_type(Nx, Ny) : typeA == GGML_TYPE_F8_E4M3_KS ? etypeA : MulMat::is_dequant_better(etypeA, Ny); dequant_type != etypeA) {
@@ -1071,7 +1110,8 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
                 auto up_b   = up_b_c   ? (const float *)up_b_c + ix : nullptr;
                 auto gate_b = gate_b_c ? (const float *)gate_b_c + ix : nullptr;
                 DataInfo info{C + ix, (const char *)B, nb1/sizeof(float), row_size_qy, first_y, ne11, row_mapping, nb2/sizeof(float)};
-                mm.mul_mat_up_gate_NxM(ne00, Xu, Xg, row_size_qx, up_b, gate_b, info, nrc_x, last_y, unary_op, limit, situ_beta, situ_beta_linear);
+                mm.mul_mat_up_gate_NxM(ne00, Xu, Xg, row_size_qx, up_b, gate_b, info, nrc_x, last_y, unary_op, limit, situ_beta, situ_beta_linear,
+                        aec_up, aec_gate, ix);
             });
 
             return true;
@@ -1094,7 +1134,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
     auto up_b   = up_b_c   ? (const float *)up_b_c + first_x : nullptr;
     auto gate_b = gate_b_c ? (const float *)gate_b_c + first_x : nullptr;
     mm.mul_mat_up_gate_NxM(ne00, (const char *)Aup + row_size_qx*first_x, (const char *)Agate + row_size_qx*first_x, row_size_qx,
-            up_b, gate_b, info, nrc_x, Ny, unary_op, limit, situ_beta, situ_beta_linear);
+            up_b, gate_b, info, nrc_x, Ny, unary_op, limit, situ_beta, situ_beta_linear, aec_up, aec_gate, (int)first_x);
     return true;
 }
 
@@ -1172,6 +1212,10 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
         //case GGML_TYPE_TQP6:
         //case GGML_TYPE_TQP7:
             return iqk_set_kernels_ktquants(ne00, typeA, typeB, mm.funcs, mm.func16);
+        case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
+        case GGML_TYPE_Q8_K128_R16:
+            return iqk_set_kernels_nt(ne00, typeA, typeB, mm.funcs, mm.func16);
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q2_0_R8:
         case GGML_TYPE_Q4_0:
@@ -2897,6 +2941,16 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long /*Nx*/, long /*Ny*/, long /*ne00*/,
         float * /*C*/, long /*stride_C*/, int /*ith*/, int /*nth*/) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
+}
+
+extern "C" IQK_API bool iqk_has_kernels(int, int, int) {
+    return false;
+}
+
+extern "C" IQK_API void iqk_set_moe_exact_cols(const iqk_exact_cols *, const iqk_exact_cols *) {
+}
+
+extern "C" IQK_API void iqk_set_exact_cols(const iqk_exact_cols *) {
 }
 
 extern "C" IQK_API bool iqk_mul_mat_moe(long, long, long, int, int, const void *, long, int, const void *, long, float *, long, long,
