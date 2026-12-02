@@ -336,21 +336,21 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
             residual = ggml_add(ctx0, x, residual);
         }
 
-        auto make_tensor = [ctx0 = this->ctx0] (ggml_tensor * t, int ip) {
+        auto make_tensor = [ctx0 = this->ctx0] (ggml_tensor * t) {
             auto tnew = ggml_view_3d(ctx0, t, t->ne[0], t->ne[1], t->ne[2], t->nb[1], t->nb[2], 0);
             tnew->buffer = t->buffer;
-            ggml_format_name(tnew, (std::string{t->name} + "_%d").c_str(), ip);
+            ggml_set_name(tnew, t->name); // LoRA and imatrix find the weight by its name
             return tnew;
         };
 
         auto pair = n_layer*ip + il;
         auto & ffn_down_exps = ffn_down_map[pair];
         if (!ffn_down_exps) {
-            ffn_down_exps = make_tensor(layer.ffn_down_exps, ip);
+            ffn_down_exps = make_tensor(layer.ffn_down_exps);
         }
         auto & ffn_up_gate_exps = ffn_up_gate_map[pair];
         if (!ffn_up_gate_exps) {
-            ffn_up_gate_exps = make_tensor(layer.ffn_up_gate_exps, ip);
+            ffn_up_gate_exps = make_tensor(layer.ffn_up_gate_exps);
         }
 
         auto ffn_input = inkling_row(ctx0, inkling_mix(ctx0, blocks, residual, layer.ffn_res_query), 0);
