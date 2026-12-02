@@ -2225,8 +2225,13 @@ llm_expert_gating_func_type   gating_op,
             supported &= placement.force_op(gpu_backend, gpu_down, gpu_ops);
             supported &= placement.force_op(cpu_backend, cpu_down, cpu_ops);
         }
-        // Visit CPU first so planning precedes GPU consumption of the paired map.
-        ggml_tensor * experts = ggml_add(ctx, cpu_down, gpu_down);
+        // Visit CPU first so planning precedes GPU consumption of the paired map. With overlap the GPU
+        // side is visited first instead and starts a new split; the lookups are expanded ahead of it
+        // (below, once the mixed path is supported), so the scheduler can copy the CPU inputs early
+        // and the CPU experts run while the GPU computes the cached ones.
+        const bool overlap = cache_lookup.overlap && graph && !gpu_ops.empty();
+        if (overlap) llm_moe_cache_detail::mark_share_lookup_boundary_any(gpu_ops.front());
+        ggml_tensor * experts = overlap ? ggml_add(ctx, gpu_down, cpu_down) : ggml_add(ctx, cpu_down, gpu_down);
         supported &= placement.force_op(gpu_backend, experts, gpu_ops);
 
         if (down_exps_s && !lctx.cparams.fused_mmad) {
@@ -2260,6 +2265,13 @@ llm_expert_gating_func_type   gating_op,
         supported &= placement.force_op(gpu_backend, result, gpu_ops);
         supported &= placement.supports_all(gpu_backend, cpu_backend);
         if (supported) {
+            if (overlap) {
+                // CPU map first = split boundary
+                ggml_build_forward_expand(graph, share_cpu_ids);
+                ggml_build_forward_expand(graph, share_gpu_ids);
+                ggml_build_forward_expand(graph, share_cpu_bias_ids);
+                ggml_build_forward_expand(graph, share_gpu_bias_ids);
+            }
             cb(gpu_par, "ffn_moe_gate_par_gpu", il);
             cb(cpu_par, "ffn_moe_gate_par_cpu", il);
             cb(gpu_down, "ffn_moe_down_gpu", il);
