@@ -640,11 +640,10 @@ bool server_slot::uses_mtp() const {
 }
 
 bool server_slot::has_budget(gpt_params& global_params) {
+    n_remaining = -1;
     if (params.n_predict == -1 && global_params.n_predict == -1) {
         return true; // limitless
     }
-
-    n_remaining = -1;
 
     if (params.n_predict != -1) {
         n_remaining = params.n_predict - n_decoded;
@@ -5359,6 +5358,15 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             }
 
             slot.n_decoded += 1;
+            result.tok = id;
+            if (slot.n_decoded == 1 && slot.can_speculate() && has_next_token(result, slot)) {
+                const int32_t n_draft_max = slot.get_n_draft_max();
+                if (n_draft_max > 0) {
+                    common_speculative_prepare_dflash_prefill(
+                            slot.spec, slot.params.speculative, n_draft_max);
+                }
+            }
+
             const int64_t t_current = ggml_time_us();
 
             if (slot.n_decoded == 1) {
@@ -5388,7 +5396,6 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
 
             slot.t_token_generation = std::max<int64_t>(1, t_current - slot.t_start_generation) / 1e3;
 
-            result.tok = id;
             result.prob = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
             result.text_to_send = common_token_to_piece(ctx, result.tok, accept_special_token(slot, result.tok));
             if (slot.sparams.n_probs > 0) {
