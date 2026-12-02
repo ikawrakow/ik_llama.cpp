@@ -25523,11 +25523,13 @@ static void ggml_compute_forward_inkling2_conv_f32(
     memcpy(&scale, dst->op_params, sizeof(scale));
 
     int head_size = 0;
+    size_t nba = 0;
     if (src3) {
         GGML_ASSERT(src3->ne[0] % nc == 0);
         int n_head = src3->ne[0] / nc;
         GGML_ASSERT(nr % n_head == 0);
         head_size = nr / n_head;
+        nba = src3->nb[1] / sizeof(float);
     }
 
     GGML_ASSERT(nr % 16 == 0);
@@ -25546,78 +25548,6 @@ static void ggml_compute_forward_inkling2_conv_f32(
         float * y = (float *)((char *)dst->data + ir*dst->nb[0]);
         float * s = (float *)((char *)src0->data + ir*src0->nb[1]);
         for (int j = 1; j < nc; ++j) aux[j] = s[j-1];
-        //if (src3) {
-        //    int ia = ir / head_size;
-        //    const float * a = (const float *)src3->data + ia * nc;
-        //    for (int j = 0; j < nc; ++j) cl[j] = c[j] + a[nc-1-j];
-        //} else {
-        //    for (int j = 0; j < nc; ++j) cl[j] = c[j];
-        //}
-        //for (int it = 0; it < n_t; ++it) {
-        //    float sum = cl[nc-1]*x[0];
-        //    for (int j = 0; j < nc-1; ++j) {
-        //        aux[j] = aux[j+1];
-        //        sum += aux[j]*cl[j];
-        //    }
-        //    aux[nc-1] = x[0];
-        //    y[0] = scale*(sum + x[0]);
-        //    y += dst->nb[1]/sizeof(float);
-        //    x += src1->nb[1]/sizeof(float);
-        //}
-        //
-        //int nf = MIN(nc, n_t);
-        //if (src3) {
-        //    int ia = ir / head_size;
-        //    const float * a = (const float *)src3->data + ia * nc;
-        //    for (int it = 0; it < nf; ++it) {
-        //        float sum = (c[nc-1] + a[0])*x[0];
-        //        for (int j = 0; j < nc-1; ++j) {
-        //            aux[j] = aux[j+1];
-        //            sum += aux[j]*(c[j] + a[nc - 1 - j]);
-        //        }
-        //        aux[nc-1] = x[0];
-        //        y[0] = scale*(sum + x[0]);
-        //        y += nby;
-        //        x += nbx;
-        //    }
-        //    //x = (const float *)((const char *)src1->data + src1->nb[0]*ir);
-        //    for (int it = nf; it < n_t; ++it) {
-        //        float sum = 0;
-        //        for (int j = 0; j < nc; ++j) {
-        //            sum += (c[j] + a[nc-1-j])*x[nbx*j];
-        //        }
-        //        y[0] = scale*(sum + x[0]);
-        //        y += nby;
-        //        x += nbx;
-        //    }
-        //} else {
-        //    for (int it = 0; it < nf; ++it) {
-        //        float sum = c[nc-1]*x[0];
-        //        for (int j = 0; j < nc-1; ++j) {
-        //            aux[j] = aux[j+1];
-        //            sum += aux[j]*c[j];
-        //        }
-        //        aux[nc-1] = x[0];
-        //        y[0] = scale*(sum + x[0]);
-        //        y += nby;
-        //        x += nbx;
-        //    }
-        //    for (int it = nf; it < n_t; ++it) {
-        //        float sum = 0;
-        //        for (int j = 0; j < nc; ++j) {
-        //            sum += c[j]*x[nbx*j];
-        //        }
-        //        y[0] = scale*(sum + x[0]);
-        //        y += nby;
-        //        x += nbx;
-        //    }
-        //}
-        //if (n_t <= nc) {
-        //    for (int j = 1; j < nc; ++j) s[j-1] = aux[j];
-        //} else {
-        //    x = (const float *)((const char *)src1->data + src1->nb[0]*ir) + (n_t - nc + 1)*nbx;
-        //    for (int j = 0; j < nc-1; ++j) s[j] = x[j*nbx];
-        //}
         if (src3) {
             int ia = ir / head_size;
             const float * a = (const float *)src3->data + ia * nc;
@@ -25631,6 +25561,7 @@ static void ggml_compute_forward_inkling2_conv_f32(
                 y[0] = scale*(sum + x[0]);
                 y += nby;
                 x += nbx;
+                a += nba;
             }
         } else {
             for (int it = 0; it < n_t; ++it) {
