@@ -84,7 +84,7 @@ static ggml_tensor * inkling_conv(llm_build_context & llm, ggml_cgraph * gf, int
     };
     const int sequences = batch.n_seq_id ? batch.n_seq_id[0] : 1;
     const int seq_id0   = batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id;
-    if (sequences == 1 && seq_id0 == 0 && tokens == 1 && llm.kv_self.ckpt.conv_offset < 0) { // && delta == nullptr) {
+    if (sequences == 1 && seq_id0 == 0 && llm.kv_self.ckpt.conv_offset < 0) { // && delta == nullptr) {
         bool first_token = batch.pos && batch.pos[0] == 0;
         if (!first_token) {
             auto sview = state_view(seq_id0);
