@@ -271,12 +271,18 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
         lctx.inp_rel_pos_swa = compact ? input(swa_mask->ne[0], n_tokens, "inp_rel_pos_swa") : nullptr;
     }
 
+    auto make_tensor = [ctx0 = this->ctx0] (ggml_tensor * t) {
+        auto tnew = ggml_view_3d(ctx0, t, t->ne[0], t->ne[1], t->ne[2], t->nb[1], t->nb[2], 0);
+        tnew->buffer = t->buffer;
+        ggml_set_name(tnew, t->name); // LoRA and imatrix find the weight by its name
+        return tnew;
+    };
+
     auto inp_out_ids = n_tokens > 1 ? build_inp_out_ids() : nullptr;
     auto x = llm_build_inp_embd(ctx0, lctx, hparams, batch, model.tok_embd, cb);
     if (batch.token) {
         x = ggml_fused_rms_norm(ctx0, x, model.tok_norm, norm_rms_eps);
     }
-    std::unordered_map<int, ggml_tensor *> ffn_down_map, ffn_up_gate_map;
     inkling_stack blocks, pre_blocks, bank;
     ggml_tensor * pre = nullptr;
     inkling_shared shared;
@@ -336,21 +342,15 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
             residual = ggml_add(ctx0, x, residual);
         }
 
-        auto make_tensor = [ctx0 = this->ctx0] (ggml_tensor * t) {
-            auto tnew = ggml_view_3d(ctx0, t, t->ne[0], t->ne[1], t->ne[2], t->nb[1], t->nb[2], 0);
-            tnew->buffer = t->buffer;
-            ggml_set_name(tnew, t->name); // LoRA and imatrix find the weight by its name
-            return tnew;
-        };
-
-        auto pair = n_layer*ip + il;
-        auto & ffn_down_exps = ffn_down_map[pair];
-        if (!ffn_down_exps) {
-            ffn_down_exps = make_tensor(layer.ffn_down_exps);
-        }
-        auto & ffn_up_gate_exps = ffn_up_gate_map[pair];
-        if (!ffn_up_gate_exps) {
-            ffn_up_gate_exps = make_tensor(layer.ffn_up_gate_exps);
+        auto ffn_up_gate_exps = layer.ffn_up_gate_exps;
+        auto ffn_down_exps    = layer.ffn_down_exps;
+        if (ip >= hparams.loop_start && ip < hparams.loop_end && ip != il) {
+            if (ggml_backend_buffer_is_host(ffn_up_gate_exps->buffer)) {
+                ffn_up_gate_exps = make_tensor(ffn_up_gate_exps);
+            }
+            if (ggml_backend_buffer_is_host(ffn_down_exps->buffer)) {
+                ffn_down_exps = make_tensor(ffn_down_exps);
+            }
         }
 
         auto ffn_input = inkling_row(ctx0, inkling_mix(ctx0, blocks, residual, layer.ffn_res_query), 0);
