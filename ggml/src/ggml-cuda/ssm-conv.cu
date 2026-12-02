@@ -833,10 +833,10 @@ static __global__ void k_inling2_conv_n_large_biased(int n, int ntok, int d_inne
         size_t nbs, size_t nbc, size_t nbx, size_t nby,
         const float * __restrict__ s, const float * __restrict__ x, const float * __restrict__ c, const float * __restrict__ a, float * y) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) {
+    int it0 = blockIdx.y * n_block;
+    if (i >= n || it0 >= ntok) {
         return;
     }
-    int it0 = blockIdx.y * n_block;
     s += i*nbs;
     c += i*nbc;
     float aux[d_conv-1];
@@ -877,10 +877,10 @@ static __global__ void k_inling2_conv_n_large_biased(int n, int ntok, int d_conv
         size_t nbs, size_t nbc, size_t nbx, size_t nby,
         const float * __restrict__ s, const float * __restrict__ x, const float * __restrict__ c, const float * __restrict__ a, float * y) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) {
+    int it0 = blockIdx.y * n_block;
+    if (i >= n || it0 >= ntok) {
         return;
     }
-    int it0 = blockIdx.y * n_block;
     s += i*nbs;
     c += i*nbc;
     float cl[8], aux[8];
@@ -952,7 +952,6 @@ void ggml_cuda_op_inkling2_conv(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
     float scale;
     memcpy(&scale, dst->op_params, sizeof(scale));
-
 
     int n = d_inner;
     if (n_tok == 1) {
