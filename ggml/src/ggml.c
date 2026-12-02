@@ -8774,6 +8774,13 @@ struct ggml_tensor * ggml_moe_up_gate(
     return result;
 }
 
+enum { GGML_MOE_UP_GATE_NO_WRITE_EMPTY = 4 };
+
+void ggml_moe_up_gate_set_no_write_empty(struct ggml_tensor * dst) {
+    GGML_ASSERT(dst->op == GGML_OP_MOE_FUSED_UP_GATE);
+    ggml_set_op_params_i32(dst, GGML_MOE_UP_GATE_NO_WRITE_EMPTY, 1);
+}
+
 struct ggml_tensor * ggml_moe_up_gate_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * as_up,
@@ -19361,7 +19368,8 @@ static bool ggml_compute_forward_moe_clear_empty(
               struct ggml_tensor * dst,
         const int64_t n_as,
         const int ith,
-        const int nth) {
+        const int nth,
+        const bool clear_output) {
     bool has_active_ids = false;
     for (int64_t iid1 = 0; iid1 < ids->ne[1] && !has_active_ids; ++iid1) {
         for (int id = 0; id < ids->ne[0]; ++id) {
@@ -19374,6 +19382,10 @@ static bool ggml_compute_forward_moe_clear_empty(
     }
     if (has_active_ids) {
         return false;
+    }
+
+    if (!clear_output) {
+        return true;
     }
 
     for (int64_t iid1 = ith; iid1 < ids->ne[1]; iid1 += nth) {
@@ -19430,7 +19442,7 @@ static void ggml_compute_forward_mul_mat_id(
 
     GGML_ASSERT(ids->ne[1] == dst->ne[2]);
 
-    if (ggml_compute_forward_moe_clear_empty(ids, dst, n_as, ith, nth)) {
+    if (ggml_compute_forward_moe_clear_empty(ids, dst, n_as, ith, nth, true)) {
         return;
     }
 
@@ -19764,7 +19776,8 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     }
 
     GGML_ASSERT(ids->ne[1] == dst->ne[2]);
-    if (ggml_compute_forward_moe_clear_empty(ids, dst, n_as, ith, nth)) {
+    if (ggml_compute_forward_moe_clear_empty(ids, dst, n_as, ith, nth,
+            dst->op_params[GGML_MOE_UP_GATE_NO_WRITE_EMPTY] == 0)) {
         return;
     }
 

@@ -1778,6 +1778,9 @@ extern "C" {
             struct ggml_tensor  * a_gate_b,
             enum ggml_unary_op    op);
 
+    // Leave all-inactive CPU results unwritten. Consumers must ignore them
+    GGML_API void ggml_moe_up_gate_set_no_write_empty(struct ggml_tensor * dst);
+
     GGML_API struct ggml_tensor * ggml_fused_up_gate(
             struct ggml_context * ctx,
             struct ggml_tensor  * up,
