@@ -13625,6 +13625,57 @@ static void ggml_compute_forward_dup_f32(
     }
 }
 
+static void ggml_compute_forward_dup_i32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+
+    GGML_ASSERT(ggml_nelements(dst) == ggml_nelements(src0));
+    GGML_ASSERT(src0->type == GGML_TYPE_I32);
+
+    if (src0->type == dst->type) {
+        struct ggml_tensor local_src = *src0;
+        struct ggml_tensor local_dst = *dst;
+        local_src.type = GGML_TYPE_F32;
+        local_dst.type = GGML_TYPE_F32;
+        local_dst.src[0] = &local_src;
+        ggml_compute_forward_dup_f32(params, &local_dst);
+        return;
+    }
+
+    if (dst->type != GGML_TYPE_F32) {
+        GGML_ABORT("Fatal error");
+    }
+
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(dst)) {
+        GGML_ABORT("Fatal error");
+    }
+
+    int ith = params->ith;
+    int nth = params->nth;
+
+    int64_t nelem = ggml_nelements(src0);
+    int64_t nblock = (nelem + 255)/256;
+    int npt = (nblock + nth - 1)/nth;
+    int ib0 = ith*npt;
+    int ib1 = MIN(ib0 + npt, nblock);
+    size_t first = (size_t)ib0*256;
+    const int * x = (const int *)src0->data + first;
+    float * y = (float *)dst->data + first;
+    for (int ib = ib0; ib < ib1; ++ib) {
+        if (ib0 < nblock - 1) {
+            for (int j = 0; j < 256; ++j) y[j] = (float)x[j];
+        } else {
+            int n = MIN(256, nelem - first);
+            for (int j = 0; j < n; ++j) y[j] = (float)x[j];
+        }
+        x += 256;
+        y += 256;
+        first += 256;
+    }
+}
+
 static void ggml_compute_forward_dup_bytes(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -13929,6 +13980,10 @@ static void ggml_compute_forward_dup(
         case GGML_TYPE_F32:
             {
                 ggml_compute_forward_dup_f32(params, dst);
+            } break;
+        case GGML_TYPE_I32:
+            {
+                ggml_compute_forward_dup_i32(params, dst);
             } break;
         default:
             {
