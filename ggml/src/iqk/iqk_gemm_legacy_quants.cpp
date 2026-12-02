@@ -3552,10 +3552,9 @@ static void mul_mat_iq3ks_r16_q8_0_x4_avx2(int n, const void * vx, size_t bx, co
                     vB[p] = _mm256_shuffle_epi8(values, iB);
                 }
                 for (int iy = 0; iy < nrc_y; ++iy) {
-                    const block_q8_0_x4 * y4 = (const block_q8_0_x4 *)q8.y[iy] + ib/4;
-                    const int g = ib & 3;
-                    const int8_t * yqs = y4->qs + 32*g;
-                    const float yd = GGML_FP16_TO_FP32(y4->d[g]);
+                    const block_q8_0 * y = (const block_q8_0 *)q8.y[iy];
+                    const int8_t * yqs = y[ib].qs;
+                    const float yd = GGML_FP16_TO_FP32(y[ib].d);
                     __m256i sum = _mm256_setzero_si256();
                     for (int p = 0; p < 4; ++p) {
                         const __m256i yS = _mm256_set1_epi32(*(const int32_t *)(yqs + 4*p));
