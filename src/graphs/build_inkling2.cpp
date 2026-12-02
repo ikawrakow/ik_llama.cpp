@@ -86,11 +86,11 @@ static ggml_tensor * inkling_conv(llm_build_context & llm, ggml_cgraph * gf, int
     const int seq_id0   = batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id;
     if (sequences == 1 && seq_id0 == 0 && llm.kv_self.ckpt.conv_offset < 0) { // && delta == nullptr) {
         bool first_token = batch.pos && batch.pos[0] == 0;
-        if (!first_token) {
-            auto sview = state_view(seq_id0);
-            auto result = ggml_ssm_conv_ink2(ctx, sview, x, weight, delta, 1.0f / std::sqrt(float((delta ? 2 : 1) * kernel + 1)));
-            return result;
-        }
+        auto sview = state_view(seq_id0);
+        auto result = ggml_ssm_conv_ink2(ctx, sview, x, weight, delta, 1.0f / std::sqrt(float((delta ? 2 : 1) * kernel + 1)));
+        llm.cb(result, "conv", il);
+        if (first_token) result->op_params[1] = 1;
+        return result;
     }
     auto past = state_view(batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id);
     if (batch.pos && batch.pos[0] == 0) {

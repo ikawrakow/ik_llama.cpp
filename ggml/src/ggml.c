@@ -25532,6 +25532,8 @@ static void ggml_compute_forward_inkling2_conv_f32(
         nba = src3->nb[1] / sizeof(float);
     }
 
+    int zeros = dst->op_params[1];
+
     GGML_ASSERT(nr % 16 == 0);
     GGML_ASSERT(nc <= 16);
     int nr16 = nr/16;
@@ -25541,13 +25543,17 @@ static void ggml_compute_forward_inkling2_conv_f32(
     size_t nby = dst->nb[1]/sizeof(float);
     size_t nbx = src1->nb[1]/sizeof(float);
 
-    float aux[16]; //, cl[16];
+    float aux[16];
     for (int ir = first; ir < last; ++ir) {
         const float * x = (const float *)((const char *)src1->data + src1->nb[0]*ir);
         const float * c = (const float *)((const char *)src2->data + src2->nb[1]*ir);
         float * y = (float *)((char *)dst->data + ir*dst->nb[0]);
         float * s = (float *)((char *)src0->data + ir*src0->nb[1]);
-        for (int j = 1; j < nc; ++j) aux[j] = s[j-1];
+        if (zeros) {
+            for (int j = 1; j < nc; ++j) aux[j] = 0.0f;
+        } else {
+            for (int j = 1; j < nc; ++j) aux[j] = s[j-1];
+        }
         if (src3) {
             int ia = ir / head_size;
             const float * a = (const float *)src3->data + ia * nc;
