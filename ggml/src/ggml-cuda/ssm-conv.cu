@@ -781,7 +781,7 @@ static __global__ void k_inling2_conv_n_small(int n, int nt, int d_conv, int d_i
 
 template <int d_conv>
 static __global__ void k_inling2_conv_n_small_biased(int n, int nt, int d_inner, int head_size, float scale,
-        size_t nbs, size_t nbc, size_t nbx, size_t nby,
+        size_t nbs, size_t nbc, size_t nbx, size_t nby, size_t nba,
         float * __restrict__ s, const float * __restrict__ x, const float * __restrict__ c, const float * __restrict__ a, float * y) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) {
@@ -803,12 +803,13 @@ static __global__ void k_inling2_conv_n_small_biased(int n, int nt, int d_inner,
         y[i] = scale*(sum + x[i]);
         x += nbx;
         y += nby;
+        a += nba;
     }
     #pragma unroll
     for (int j = 0; j < d_conv-1; ++j) s[j] = aux[j];
 }
 static __global__ void k_inling2_conv_n_small_biased(int n, int nt, int d_conv, int d_inner, int head_size, float scale,
-        size_t nbs, size_t nbc, size_t nbx, size_t nby,
+        size_t nbs, size_t nbc, size_t nbx, size_t nby, size_t nba,
         float * __restrict__ s, const float * __restrict__ x, const float * __restrict__ c, const float * __restrict__ a, float * y) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) {
@@ -825,12 +826,13 @@ static __global__ void k_inling2_conv_n_small_biased(int n, int nt, int d_conv, 
         y[i] = scale*(sum + x[i]);
         x += nbx;
         y += nby;
+        a += nba;
     }
 }
 
 template <int d_conv, int n_block>
 static __global__ void k_inling2_conv_n_large_biased(int n, int ntok, int d_inner, int head_size, float scale,
-        size_t nbs, size_t nbc, size_t nbx, size_t nby,
+        size_t nbs, size_t nbc, size_t nbx, size_t nby, size_t nba,
         const float * __restrict__ s, const float * __restrict__ x, const float * __restrict__ c, const float * __restrict__ a, float * y) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int it0 = blockIdx.y * n_block;
@@ -840,12 +842,8 @@ static __global__ void k_inling2_conv_n_large_biased(int n, int ntok, int d_inne
     s += i*nbs;
     c += i*nbc;
     float aux[d_conv-1];
-    float cl[d_conv];
     if (head_size > 0) {
-        a += (i/head_size)*d_conv;
-        for (int j = 0; j < d_conv; ++j) cl[j] = c[j] + a[d_conv-1-j];
-    } else {
-        for (int j = 0; j < d_conv; ++j) cl[j] = c[j];
+        a += (i/head_size)*d_conv + it0*nba;
     }
     if (blockIdx.y == 0) {
 #pragma unroll
@@ -859,22 +857,38 @@ static __global__ void k_inling2_conv_n_large_biased(int n, int ntok, int d_inne
     }
     y += it0*nby;
     int nt = it0 + n_block <= ntok ? n_block : ntok - it0;
+    if (head_size > 0) {
 #pragma unroll
-    for (int it = 0; it < nt; ++it) {
-        float sum = x[i]*cl[d_conv-1];
+        for (int it = 0; it < nt; ++it) {
+            float sum = x[i]*(c[d_conv-1] + a[0]);
 #pragma unroll
-        for (int j = 0; j < d_conv-1; ++j) sum += cl[j]*aux[j];
+            for (int j = 0; j < d_conv-1; ++j) sum += (c[j] + a[d_conv-1-j])*aux[j];
 #pragma unroll
-        for (int j = 1; j < d_conv-1; ++j) aux[j-1] = aux[j];
-        aux[d_conv-2] = x[i];
-        y[i] = scale*(sum + x[i]);
-        x += nbx;
-        y += nby;
+            for (int j = 1; j < d_conv-1; ++j) aux[j-1] = aux[j];
+            aux[d_conv-2] = x[i];
+            y[i] = scale*(sum + x[i]);
+            x += nbx;
+            y += nby;
+            a += nba;
+        }
+    } else {
+#pragma unroll
+        for (int it = 0; it < nt; ++it) {
+            float sum = x[i]*c[d_conv-1];
+#pragma unroll
+            for (int j = 0; j < d_conv-1; ++j) sum += c[j]*aux[j];
+#pragma unroll
+            for (int j = 1; j < d_conv-1; ++j) aux[j-1] = aux[j];
+            aux[d_conv-2] = x[i];
+            y[i] = scale*(sum + x[i]);
+            x += nbx;
+            y += nby;
+        }
     }
 }
 template <int n_block>
 static __global__ void k_inling2_conv_n_large_biased(int n, int ntok, int d_conv, int d_inner, int head_size, float scale,
-        size_t nbs, size_t nbc, size_t nbx, size_t nby,
+        size_t nbs, size_t nbc, size_t nbx, size_t nby, size_t nba,
         const float * __restrict__ s, const float * __restrict__ x, const float * __restrict__ c, const float * __restrict__ a, float * y) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int it0 = blockIdx.y * n_block;
@@ -883,12 +897,9 @@ static __global__ void k_inling2_conv_n_large_biased(int n, int ntok, int d_conv
     }
     s += i*nbs;
     c += i*nbc;
-    float cl[8], aux[8];
+    float aux[8];
     if (head_size > 0) {
-        a += (i/head_size)*d_conv;
-        for (int j = 0; j < d_conv; ++j) cl[j] = c[j] + a[d_conv-1-j];
-    } else {
-        for (int j = 0; j < d_conv; ++j) cl[j] = c[j];
+        a += (i/head_size)*d_conv + it0*nba;
     }
     if (blockIdx.y == 0) {
 #pragma unroll
@@ -902,14 +913,26 @@ static __global__ void k_inling2_conv_n_large_biased(int n, int ntok, int d_conv
     }
     y += it0*nby;
     int nt = it0 + n_block <= ntok ? n_block : ntok - it0;
-    for (int it = 0; it < nt; ++it) {
-        float sum = x[i]*cl[d_conv-1];
-        for (int j = 0; j < d_conv-1; ++j) sum += cl[j]*aux[j];
-        for (int j = 1; j < d_conv-1; ++j) aux[j-1] = aux[j];
-        aux[d_conv-2] = x[i];
-        y[i] = scale*(sum + x[i]);
-        x += nbx;
-        y += nby;
+    if (head_size > 0) {
+        for (int it = 0; it < nt; ++it) {
+            float sum = x[i]*(c[d_conv-1] + a[0]);
+            for (int j = 0; j < d_conv-1; ++j) sum += (c[j] + a[d_conv-1-j])*aux[j];
+            for (int j = 1; j < d_conv-1; ++j) aux[j-1] = aux[j];
+            aux[d_conv-2] = x[i];
+            y[i] = scale*(sum + x[i]);
+            x += nbx;
+            y += nby;
+        }
+    } else {
+        for (int it = 0; it < nt; ++it) {
+            float sum = x[i]*c[d_conv-1];
+            for (int j = 0; j < d_conv-1; ++j) sum += c[j]*aux[j];
+            for (int j = 1; j < d_conv-1; ++j) aux[j-1] = aux[j];
+            aux[d_conv-2] = x[i];
+            y[i] = scale*(sum + x[i]);
+            x += nbx;
+            y += nby;
+        }
     }
 }
 
@@ -981,11 +1004,11 @@ void ggml_cuda_op_inkling2_conv(ggml_backend_cuda_context & ctx, ggml_tensor * d
         if (src3) {
             if (d_conv == 4) {
                 k_inling2_conv_n_small_biased<4><<<nblock, k_block_size, 0, ctx.stream()>>>(n, n_tok, d_inner, head_size, scale,
-                        src0->nb[1]/sizeof(float), src2->nb[1]/sizeof(float), src1->nb[1]/sizeof(float), dst->nb[1]/sizeof(float),
+                        src0->nb[1]/sizeof(float), src2->nb[1]/sizeof(float), src1->nb[1]/sizeof(float), dst->nb[1]/sizeof(float), src3->nb[1]/sizeof(float),
                         (float *)src0->data, (const float *)src1->data, (const float *)src2->data, (const float *)src3->data, (float *)dst->data);
             } else {
                 k_inling2_conv_n_small_biased<<<nblock, k_block_size, 0, ctx.stream()>>>(n, n_tok, d_inner, d_conv, head_size, scale,
-                        src0->nb[1]/sizeof(float), src2->nb[1]/sizeof(float), src1->nb[1]/sizeof(float), dst->nb[1]/sizeof(float),
+                        src0->nb[1]/sizeof(float), src2->nb[1]/sizeof(float), src1->nb[1]/sizeof(float), dst->nb[1]/sizeof(float), src3->nb[1]/sizeof(float),
                         (float *)src0->data, (const float *)src1->data, (const float *)src2->data, (const float *)src3->data, (float *)dst->data);
             }
         } else {
@@ -1006,11 +1029,11 @@ void ggml_cuda_op_inkling2_conv(ggml_backend_cuda_context & ctx, ggml_tensor * d
         dim3 grid(nblock, nbt, 1);
         if (d_conv == 4) {
             k_inling2_conv_n_large_biased<4, 32><<<grid, k_block_size, 0, ctx.stream()>>>(n, n_tok, d_inner, head_size, scale,
-                    src0->nb[1]/sizeof(float), src2->nb[1]/sizeof(float), src1->nb[1]/sizeof(float), dst->nb[1]/sizeof(float),
+                    src0->nb[1]/sizeof(float), src2->nb[1]/sizeof(float), src1->nb[1]/sizeof(float), dst->nb[1]/sizeof(float), src3 ? src3->nb[1]/sizeof(float) : 0,
                     (const float *)src0->data, (const float *)src1->data, (const float *)src2->data, src3 ? (const float *)src3->data : nullptr, (float *)dst->data);
         } else {
             k_inling2_conv_n_large_biased<32><<<grid, k_block_size, 0, ctx.stream()>>>(n, n_tok, d_inner, d_conv, head_size, scale,
-                    src0->nb[1]/sizeof(float), src2->nb[1]/sizeof(float), src1->nb[1]/sizeof(float), dst->nb[1]/sizeof(float),
+                    src0->nb[1]/sizeof(float), src2->nb[1]/sizeof(float), src1->nb[1]/sizeof(float), dst->nb[1]/sizeof(float), src3 ? src3->nb[1]/sizeof(float) : 0,
                     (const float *)src0->data, (const float *)src1->data, (const float *)src2->data, src3 ? (const float *)src3->data : nullptr, (float *)dst->data);
         }
         k_inling2_conv_store_state<<<nblock, k_block_size, 0, ctx.stream()>>>(n, d_conv, src1->nb[1]/sizeof(float), src0->nb[1]/sizeof(float),
