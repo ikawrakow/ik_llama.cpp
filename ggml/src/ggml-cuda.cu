@@ -4276,6 +4276,32 @@ static inline bool ops_are_same_device(const ggml_cgraph * cgraph, int first, in
     return true;
 }
 
+// DeepSeek-V4 router: UNARY(sqrt_softplus) -> RESHAPE -> ADD(bias) -> ARGSORT -> VIEW -> GET_ROWS -> RESHAPE -> SUM_ROWS -> DIV
+static bool ggml_cuda_can_fuse_topk_moe_sqrtsp(const ggml_cgraph * cgraph, int i) {
+    static const bool disabled = [] {
+        const char * env = getenv("GGML_CUDA_NO_SQRTSP_TOPK");
+        return env && atoi(env) != 0;
+    }();
+    if (disabled || i + 8 >= cgraph->n_nodes) return false;
+    auto n = cgraph->nodes + i;
+    if (n[1]->op != GGML_OP_RESHAPE  || n[2]->op != GGML_OP_ADD      || n[3]->op != GGML_OP_ARGSORT ||
+        n[4]->op != GGML_OP_VIEW     || n[5]->op != GGML_OP_GET_ROWS || n[6]->op != GGML_OP_RESHAPE ||
+        n[7]->op != GGML_OP_SUM_ROWS || n[8]->op != GGML_OP_DIV) {
+        return false;
+    }
+    const ggml_tensor * probs = n[0];
+    const ggml_tensor * bias  = n[2]->src[1];
+    if (probs->type != GGML_TYPE_F32 || !ggml_is_contiguous(probs->src[0]) || probs->src[0]->type != GGML_TYPE_F32) return false;
+    if (n[1]->src[0] != probs || n[2]->src[0] != probs || n[3]->src[0] != n[2] || n[4]->src[0] != n[3]) return false;
+    if (n[5]->src[0] != n[1] || n[5]->src[1] != n[4] || n[6]->src[0] != n[5]) return false;
+    if (n[7]->src[0] != n[6] || n[8]->src[0] != n[6] || n[8]->src[1] != n[7]) return false;
+    if (!bias || bias->type != GGML_TYPE_F32 || ggml_nrows(bias) != 1 || bias->ne[0] != probs->ne[0] || !ggml_is_contiguous(bias)) return false;
+    if (n[3]->type != GGML_TYPE_I32 || n[4]->nb[0] != sizeof(int32_t) || n[4]->ne[1] != ggml_nrows(probs)) return false;
+    if (n[8]->type != GGML_TYPE_F32 || n[8]->nb[0] != sizeof(float) || n[8]->ne[0] != n[4]->ne[0] || ggml_nrows(n[8]) != ggml_nrows(probs)) return false;
+    if (!ggml_cuda_topk_moe_sqrtsp_supported(probs->ne[0], n[4]->ne[0])) return false;
+    return ops_are_same_device(cgraph, i, i + 8);
+}
+
 static __global__ void k_softmax_gemm_f32(int ne00, int ne01, int ne11, int nelem,
         size_t nb01, size_t nb02, size_t nb11, size_t nb12,
         const float * __restrict__ x0, const float * __restrict__ x1, float * __restrict__ y, float scale) {
@@ -4344,7 +4370,41 @@ static bool ggml_cuda_op_fused_softmax_small_gemm_f32(ggml_backend_cuda_context 
     return true;
 }
 
+static bool sqrtsp_check_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_SQRTSP_CHECK");
+        return env && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+struct sqrtsp_pending_check {
+    bool active = false;
+    const ggml_cgraph * cgraph = nullptr;
+    int div_index = -1, n_rows = 0, n_used = 0;
+    const ggml_tensor * ids = nullptr;
+    const ggml_tensor * weights = nullptr;
+    std::unique_ptr<ggml_cuda_pool_alloc<float>>   w;
+    std::unique_ptr<ggml_cuda_pool_alloc<int32_t>> id;
+};
+
+static sqrtsp_pending_check & sqrtsp_pending() {
+    static sqrtsp_pending_check pc;
+    return pc;
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst, const ggml_cgraph * cgraph, int & i) {
+    if (sqrtsp_check_enabled()) {
+        auto & pc = sqrtsp_pending();
+        if (pc.active && (pc.cgraph != cgraph || i > pc.div_index)) {
+            if (pc.cgraph == cgraph) {
+                ggml_cuda_topk_moe_sqrtsp_compare(ctx, pc.ids, pc.weights, pc.w->get(), pc.id->get(), pc.n_rows, pc.n_used, "");
+            }
+            pc.active = false;
+            pc.id.reset();
+            pc.w.reset();
+        }
+    }
 
 #if IK_PRINT_TIMING
     int64_t tim1 = ggml_time_us();
@@ -4603,7 +4663,22 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     ggml_cuda_op_softplus(ctx, dst);
                     break;
                 case GGML_UNARY_OP_SQRT_SOFTPLUS:
-                    ggml_cuda_op_sqrt_softplus(ctx, dst);
+                    if (fusion && sqrtsp_check_enabled() && ggml_cuda_can_fuse_topk_moe_sqrtsp(cgraph, i)) {
+                        // debug: compute the fused result into scratch, run the unfused ops, compare after the DIV
+                        auto & pc = sqrtsp_pending();
+                        const int n_rows = ggml_nrows(dst), n_used = cgraph->nodes[i+4]->ne[0];
+                        pc.w.reset(new ggml_cuda_pool_alloc<float>(ctx.pool(), (size_t) n_rows*n_used));
+                        pc.id.reset(new ggml_cuda_pool_alloc<int32_t>(ctx.pool(), (size_t) n_rows*n_used));
+                        ggml_cuda_op_topk_moe_sqrtsp(ctx, dst, cgraph->nodes[i+2]->src[1], cgraph->nodes[i+4], cgraph->nodes[i+8], pc.w->get(), pc.id->get());
+                        pc.cgraph = cgraph; pc.div_index = i + 8; pc.ids = cgraph->nodes[i+4]; pc.weights = cgraph->nodes[i+8];
+                        pc.n_rows = n_rows; pc.n_used = n_used; pc.active = true;
+                        ggml_cuda_op_sqrt_softplus(ctx, dst);
+                    } else if (fusion && ggml_cuda_can_fuse_topk_moe_sqrtsp(cgraph, i)) {
+                        ggml_cuda_op_topk_moe_sqrtsp(ctx, dst, cgraph->nodes[i+2]->src[1], cgraph->nodes[i+4], cgraph->nodes[i+8]);
+                        i += 8;
+                    } else {
+                        ggml_cuda_op_sqrt_softplus(ctx, dst);
+                    }
                     break;
                 default:
                     return -1;
