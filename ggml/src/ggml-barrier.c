@@ -102,11 +102,26 @@ static inline void hb_thread_yield(void) {
 }
 
 static int hb_aligned_alloc_groups(void ** ptr, size_t alignment, size_t size) {
+#if defined(_WIN32)
+// Needed for mingw/clang windows build
+    void * p = _aligned_malloc(size, alignment);
+    if (!p) {
+        return -1;
+    }
+    *ptr = p;
+    return 0;
+#else
     return posix_memalign(ptr, alignment, size);
+#endif
 }
 
 static void hb_aligned_free_groups(void * ptr) {
+#if defined(_WIN32)
+// Needed for mingw/clang windows build
+    _aligned_free(ptr);
+#else
     free(ptr);
+#endif
 }
 #endif
 
