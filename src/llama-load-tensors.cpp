@@ -305,18 +305,37 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
 
     if (ml.ncmoe > 0) {
         auto buft = llama_default_buffer_type_cpu(true);
+        int last_layer = n_layer - model.hparams.nextn_predict_layers;
         if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH || ml.ncmoe >= n_layer || model.devices.size() < 2) {
             const auto tn = LLM_TN(model.arch);
-            int last_layer = n_layer - model.hparams.nextn_predict_layers;
             int ndone = 0;
-            for (int i = last_layer-1; i >= 0; --i) {
+            auto make_override = [&] (int i) {
                 auto d_name = tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i);
                 auto d_meta = ml.get_tensor_meta(d_name.c_str());
                 if (d_meta) {
                     std::string pattern = "blk\\." + std::to_string(i) + "\\.ffn_(up|down|gate|gate_up)_exps\\.(weight|scale)";
                     this->overrides.emplace_back(std::make_pair(std::regex(pattern), buft));
-                    if (++ndone == ml.ncmoe) break;
+                    return true;
                 }
+                return false;
+            };
+            if (model.hparams.n_loops > 1) {
+                for (int i = last_layer - 1; i >= model.hparams.loop_end && ndone < ml.ncmoe; --i) {
+                    if (make_override(i)) ++ndone;
+                }
+                for (int i = model.hparams.loop_start-1; i >= 0 && ndone < ml.ncmoe; --i) {
+                    if (make_override(i)) ++ndone;
+                }
+                for (int i = model.hparams.loop_end-1; i >= model.hparams.loop_start && ndone < ml.ncmoe; --i) {
+                    if (make_override(i)) ++ndone;
+                }
+            } else {
+                for (int i = last_layer-1; i >= 0 && ndone < ml.ncmoe; --i) {
+                    if (make_override(i)) ++ndone;
+                }
+            }
+            for (int i = last_layer; i < n_layer && ndone < ml.ncmoe; ++i) {
+                if (make_override(i)) ++ndone;
             }
         }
         else if (model.split_mode == LLAMA_SPLIT_MODE_LAYER) {
@@ -390,7 +409,7 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
             // it is better to go backwards to avoid (or at least reduce) issues when there are layers without MoE tensors
             int ndone = 0;
             if (model.hparams.n_loops > 1) {
-                for (int i = n_layer - 1; i >= model.hparams.loop_end && ndone < ml.ncmoe; --i) {
+                for (int i = last_layer - 1; i >= model.hparams.loop_end && ndone < ml.ncmoe; --i) {
                     if (make_override(i)) ++ndone;
                 }
                 for (int i = model.hparams.loop_start-1; i >= 0 && ndone < ml.ncmoe; --i) {
@@ -400,9 +419,12 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
                     if (make_override(i)) ++ndone;
                 }
             } else {
-                for (int i = n_layer-1; i >= 0 && ndone < ml.ncmoe; --i) {
+                for (int i = last_layer-1; i >= 0 && ndone < ml.ncmoe; --i) {
                     if (make_override(i)) ++ndone;
                 }
+            }
+            for (int i = last_layer; i < n_layer && ndone < ml.ncmoe; ++i) {
+                if (make_override(i)) ++ndone;
             }
         }
     }
