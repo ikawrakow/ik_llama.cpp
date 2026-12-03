@@ -37,6 +37,29 @@ inline bool overlap_enabled() {
     return on;
 }
 
+// Shared expert of a share-split layer inside the overlap window: queued in the GPU expert split, so it runs on
+// the GPU while the CPU computes its experts. On by default (only acts when the overlap is active);
+// LLAMA_MOE_SHEXP_EARLY=0 keeps the shared expert after the merge as before.
+inline bool shexp_early_enabled() {
+    static const bool on = [] { const char * e = getenv("LLAMA_MOE_SHEXP_EARLY"); return !(e && atoi(e) == 0); }();
+    return on;
+}
+
+// Independent GPU work (the shared expert) that a model builder hands to llm_build_moe_ffn. The overlap
+// path expands it right after the cached GPU experts and clears it; every other path ignores it and the
+// builder expands it as before. Graph building is single threaded per context.
+inline ggml_tensor *& overlap_extra() {
+    static thread_local ggml_tensor * t = nullptr;
+    return t;
+}
+
+struct overlap_extra_scope {
+    explicit overlap_extra_scope(ggml_tensor * t) { overlap_extra() = t; }
+    ~overlap_extra_scope() { overlap_extra() = nullptr; }
+    overlap_extra_scope(const overlap_extra_scope &) = delete;
+    overlap_extra_scope & operator=(const overlap_extra_scope &) = delete;
+};
+
 inline bool share_ops_eligible(ggml_backend_t gpu_backend, ggml_backend_t cpu_backend,
         const std::vector<ggml_tensor *> & host_ops, const std::vector<ggml_tensor *> & cached_ops) {
     if (!gpu_backend || !cpu_backend) return false;
