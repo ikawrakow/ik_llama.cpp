@@ -225,6 +225,9 @@ target_include_directories(test-quant-scale PRIVATE ${PROJECT_SOURCE_DIR}/ggml/s
 llama_target_and_test(test-model-load-cancel.cpp  LABEL "model")
 llama_target_and_test(test-autorelease.cpp        LABEL "model")
 
+# compares every backend against the CPU backend (needs a GPU build to test anything)
+llama_target_and_test(test-backend-ops.cpp)
+
 
 # dummy executable - not installed
 get_filename_component(TEST_TARGET test-c.c NAME_WE)
