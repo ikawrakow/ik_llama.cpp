@@ -2761,9 +2761,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_sched_split * hot = &splits[i+1];
             ggml_backend_sched_split * cpu = &splits[i+2];
             ggml_backend_t cpu_backend = sched->backends[cpu->backend_id];
-            bool ok = hot->backend_id == split_backend_id && hot->graph.n_nodes > 0 &&
-                    hot->graph.nodes[0]->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == 0xff &&
-                    (hot->graph.nodes[0]->op == GGML_OP_MOE_FUSED_UP_GATE || hot->graph.nodes[0]->op == GGML_OP_MUL_MAT_ID) &&
+            // The expert split opens with the expert op itself, or (LLAMA_MOE_DIRECT_IDS) with the marked GPU
+            // map lookup directly followed by the expert op.
+            auto is_expert_op = [](const ggml_tensor * t) {
+                return t->op == GGML_OP_MOE_FUSED_UP_GATE || t->op == GGML_OP_MUL_MAT_ID;
+            };
+            auto hot_opens_experts = [&]() {
+                if (hot->graph.n_nodes <= 0) return false;
+                const ggml_tensor * first = hot->graph.nodes[0];
+                if (first->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] != 0xff) return false;
+                if (is_expert_op(first)) return true;
+                if (first->op != GGML_OP_GET_ROWS) return false;
+                for (int n = 1; n < hot->graph.n_nodes; ++n) {
+                    const ggml_tensor * node = hot->graph.nodes[n];
+                    if (ggml_is_view_op(node->op)) continue;
+                    return is_expert_op(node);
+                }
+                return false;
+            };
+            bool ok = hot->backend_id == split_backend_id && hot_opens_experts() &&
                     ggml_backend_is_cpu(cpu_backend) && cpu->n_inputs > 0 && split_backend->iface.get_tensor_async;
             for (int j = 0; ok && j < cpu->n_inputs; ++j) {
                 ggml_tensor * in = cpu->inputs[j];

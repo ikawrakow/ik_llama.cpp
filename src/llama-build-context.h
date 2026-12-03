@@ -44,6 +44,14 @@ inline bool skip_bias_maps_enabled() {
     return on;
 }
 
+// LLAMA_MOE_DIRECT_IDS=1: no separate map-lookup splits in the overlap path. The GPU map lookup opens the
+// cached-expert split (planning + fills run in its input copy, after the CPU inputs were pre-copied), the
+// CPU map lookup runs on the CPU in the CPU expert split. Only for layers without expert biases. Default off.
+inline bool direct_ids_enabled() {
+    static const bool on = [] { const char * e = getenv("LLAMA_MOE_DIRECT_IDS"); return e && atoi(e) != 0; }();
+    return on;
+}
+
 inline bool share_ops_eligible(ggml_backend_t gpu_backend, ggml_backend_t cpu_backend,
         const std::vector<ggml_tensor *> & host_ops, const std::vector<ggml_tensor *> & cached_ops) {
     if (!gpu_backend || !cpu_backend) return false;

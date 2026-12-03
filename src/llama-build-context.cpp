@@ -1976,7 +1976,8 @@ llm_expert_gating_func_type   gating_op,
     }
 
     auto cache_lookup = llama_moe_cache_graph_detail::lookup(ctx, lctx, cb, il, n_tokens,
-            n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps);
+            n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps,
+            /*allow_direct=*/ !(up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b));
     ggml_tensor * cache_ids = cache_lookup.cache_ids;
     ggml_tensor * cached_up_gate = cache_lookup.cached_up_gate;
     ggml_tensor * cached_up = cache_lookup.cached_up;
@@ -2230,8 +2231,12 @@ llm_expert_gating_func_type   gating_op,
         // (below, once the mixed path is supported), so the scheduler can copy the CPU inputs early
         // and the CPU experts run while the GPU computes the cached ones.
         const bool overlap = cache_lookup.overlap && graph && !gpu_ops.empty();
-        if (overlap) llm_moe_cache_detail::mark_share_split_start(gpu_ops.front());
-        ggml_tensor * experts = overlap ? ggml_add(ctx, gpu_down, cpu_down) : ggml_add(ctx, cpu_down, gpu_down);
+        // Direct ids: the marked GPU lookup already opens the cached-expert split; marking its first op
+        // would split it off again. The GPU side must come first in any case, since the CPU lookup reads a
+        // host map that the GPU lookup's copy writes.
+        const bool direct = cache_lookup.direct;
+        if (overlap && !direct) llm_moe_cache_detail::mark_share_split_start(gpu_ops.front());
+        ggml_tensor * experts = (overlap || direct) ? ggml_add(ctx, gpu_down, cpu_down) : ggml_add(ctx, cpu_down, gpu_down);
         supported &= placement.force_op(gpu_backend, experts, gpu_ops);
 
         if (down_exps_s && !lctx.cparams.fused_mmad) {
@@ -2265,7 +2270,7 @@ llm_expert_gating_func_type   gating_op,
         supported &= placement.force_op(gpu_backend, result, gpu_ops);
         supported &= placement.supports_all(gpu_backend, cpu_backend);
         if (supported) {
-            if (overlap) {
+            if (overlap && !direct) {
                 // CPU map first = split boundary
                 ggml_build_forward_expand(graph, share_cpu_ids);
                 ggml_build_forward_expand(graph, share_gpu_ids);
