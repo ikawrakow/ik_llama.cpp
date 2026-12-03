@@ -13664,7 +13664,7 @@ static void ggml_compute_forward_dup_i32(
     const int * x = (const int *)src0->data + first;
     float * y = (float *)dst->data + first;
     for (int ib = ib0; ib < ib1; ++ib) {
-        if (ib0 < nblock - 1) {
+        if (ib < nblock - 1) {
             for (int j = 0; j < 256; ++j) y[j] = (float)x[j];
         } else {
             int n = MIN(256, nelem - first);
