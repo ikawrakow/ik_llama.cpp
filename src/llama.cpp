@@ -941,7 +941,7 @@ llama_context::~llama_context() {
 bool llama_context::sched_copy_moe_cache(ggml_backend_t backend, const ggml_tensor * src,
         ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_copy_phase phase, void * user_data) {
     auto * ctx = static_cast<llama_context *>(user_data);
-    return ctx->moe_cache && ctx->moe_cache->copy(backend, src, dst, graph, phase);
+    return ctx->moe_cache && ctx->moe_cache->copy(backend, src, dst, graph, phase, ctx->sched);
 }
 
 size_t llama_context::sched_copy_moe_cache_expert_range(ggml_backend_t backend, const ggml_tensor * src,

@@ -14,6 +14,7 @@
 #include <vector>
 #include <set>
 #include <atomic>
+#include <mutex>
 #include <map>
 #include <array>
 #include <chrono>
@@ -2404,7 +2405,50 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
     return false;
 }
 
+// LLAMA_MOE_LAZY (DMA mode "phase"): > 0 while a CPU split computes. Read by the MoE cache upload worker to keep
+// expert uploads out of the CPU phases. Not in ggml-backend.h on purpose (experimental); the reader declares it.
+// Activity counter (> 0 while any CPU split of any scheduler computes) plus the wall time of the union of these
+// phases: overlapping CPU splits (several schedulers/contexts) count once. Transitions 0->1 / 1->0 and the time
+// snapshot are taken under one mutex, so a reader sees a consistent value including a still open phase.
+static std::atomic<int> g_sched_cpu_busy{0};
+static std::mutex       g_sched_cpu_phase_mu;
+static int              g_sched_cpu_phase_active = 0;   // guarded by g_sched_cpu_phase_mu
+static int64_t          g_sched_cpu_phase_open_us = 0;  // start of the open union interval
+static int64_t          g_sched_cpu_phase_total_us = 0; // closed union intervals
+GGML_API int ggml_backend_sched_cpu_busy(void);
+GGML_API int64_t ggml_backend_sched_cpu_busy_us(void);
+int ggml_backend_sched_cpu_busy(void) { return g_sched_cpu_busy.load(std::memory_order_acquire) > 0; }
+int64_t ggml_backend_sched_cpu_busy_us(void) {
+    std::lock_guard<std::mutex> lk(g_sched_cpu_phase_mu);
+    return g_sched_cpu_phase_total_us + (g_sched_cpu_phase_active > 0 ? ggml_time_us() - g_sched_cpu_phase_open_us : 0);
+}
+
+namespace {
+// The CPU backend computes synchronously (ggml_backend_cpu_graph_compute -> ggml_graph_compute blocks), so the
+// guard around ggml_backend_sched_eval covers the whole CPU work of the split.
+struct sched_cpu_phase_guard {
+    bool on;
+    explicit sched_cpu_phase_guard(bool on) : on(on) {
+        if (!on) return;
+        std::lock_guard<std::mutex> lk(g_sched_cpu_phase_mu);
+        if (g_sched_cpu_phase_active++ == 0) g_sched_cpu_phase_open_us = ggml_time_us();
+        g_sched_cpu_busy.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~sched_cpu_phase_guard() {
+        if (!on) return;
+        std::lock_guard<std::mutex> lk(g_sched_cpu_phase_mu);
+        g_sched_cpu_busy.fetch_sub(1, std::memory_order_acq_rel);
+        if (--g_sched_cpu_phase_active == 0) g_sched_cpu_phase_total_us += ggml_time_us() - g_sched_cpu_phase_open_us;
+    }
+    sched_cpu_phase_guard(const sched_cpu_phase_guard &) = delete;
+    sched_cpu_phase_guard & operator=(const sched_cpu_phase_guard &) = delete;
+};
+}
+
 static ggml_status ggml_backend_sched_eval(ggml_backend_sched_t sched, ggml_backend_t split_backend, ggml_backend_sched_split * split) {
+    // only tracked while the MoE cache lazy upload (its only reader) is enabled
+    static const bool track_cpu_phase = [] { const char * e = getenv("LLAMA_MOE_LAZY"); return e && atoi(e) != 0; }();
+    sched_cpu_phase_guard cpu_phase(track_cpu_phase && ggml_backend_is_cpu(split_backend));
     // the CPU writes its split outputs into memory a deferred host->device copy may still read
     if (ggml_backend_is_cpu(split_backend)) ggml_backend_sched_wait_join(sched);
     if (!sched->callback_eval) {
