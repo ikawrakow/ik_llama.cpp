@@ -136,6 +136,7 @@ struct llama_hparams {
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_dt_rank_f = 0; // low-rank gate projection width (Raon-1: 128, while n_v_heads = 40)
     uint32_t ssm_n_group = 0;
+    bool     ssm_output_gate_silu = false;
     bool     kda_safe_gate = false;
     float    kda_gate_lower_bound = 0.0f;
 

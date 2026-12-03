@@ -3124,7 +3124,9 @@ class SenseNovaLoopModel(Qwen3_5TextModel):
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
 
-@Model.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+@Model.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
+                "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM",
+                "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
 class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN4EXP
 
@@ -3151,6 +3153,11 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
 
         self.gguf_writer.add_hyper_connection_count(hp["hc_count"])
         self.gguf_writer.add_hyper_connection_low_rank(hp["hc_lowrank"])
+        gate = hp.get("output_gate_type") or hp.get("hidden_act")
+        if gate == "silu":
+            self.gguf_writer.add_ssm_output_gate_silu(True)
+        elif gate != "sigmoid":
+            raise ValueError(f"linear attention output gate {gate!r} is not supported")
 
         n_layer = hp["num_hidden_layers"]
         self.gguf_writer.add_attention_indexer_head_count(hp["indexer_n_heads"])
@@ -3160,11 +3167,11 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
         layer_types = hp["layer_types"]
 
         self.gguf_writer.add_attention_compress_ratios(
-            [ratio if layer_types[i] == "full_attention" else 0 for i in range(n_layer)]
+            [0 if layer_types[i] == "linear_attention" else ratio for i in range(n_layer)]
             + [ratio] * (self.block_count - n_layer)
         )
 
-        ple_layers = [i - 1 for i in hp["ple_layer_ids"]]
+        ple_layers = [i - 1 for i in hp.get("ple_layer_ids") or []]
         if not ple_layers or self.mtp_only:
             return
         self.gguf_writer.add_ple_layers(ple_layers)
@@ -3186,6 +3193,23 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
         self.gguf_writer.add_ple_head_vocab_sizes(
             self._read_hash_constants("ple_embedding.ngram_heads_vocab_sizes"))
 
+    def set_vocab(self):
+        compat = self.dir_model / "tokenizer-compat"
+        if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
+            super().set_vocab()
+            return
+        dir_model, self.dir_model = self.dir_model, compat
+        try:
+            super().set_vocab()
+        finally:
+            self.dir_model = dir_model
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        res = super().get_vocab_base_pre(tokenizer)
+        if res == "qwen35" and json.loads(tokenizer.backend_tokenizer.to_str())["model"].get("ignore_merges"):
+            res = "qwen4"
+        return res
+
     def _image_token_id(self) -> int | None:
         img = self.hparams.get("image_token_id")
         return None if img is None else int(img)
@@ -3206,6 +3230,15 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
         if name.endswith("ple_embedding.ngram_heads_offsets"):
             return
         if name.endswith("ple_embedding.ngram_heads_vocab_sizes"):
+            return
+
+        if name.endswith(".mlp.experts.gate_up_proj"):
+            n_ff_exp = self.hparams["moe_intermediate_size"]
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_EXP, bid), data_torch[:, :n_ff_exp])
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_UP_EXP, bid), data_torch[:, n_ff_exp:])
+            return
+        if name.endswith(".mlp.experts.down_proj"):
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_DOWN_EXP, bid), data_torch)
             return
 
         if name.endswith(self._mtp_fc_halves):

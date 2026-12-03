@@ -330,6 +330,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_SSM_STATE_SIZE,                "%s.ssm.state_size"     },
     { LLM_KV_SSM_TIME_STEP_RANK,            "%s.ssm.time_step_rank" },
     { LLM_KV_SSM_GROUP_COUNT,               "%s.ssm.group_count"    },
+    { LLM_KV_SSM_OUTPUT_GATE_SILU,          "%s.ssm.output_gate_silu" },
     { LLM_KV_KDA_HEAD_DIM,                  "%s.kda.head_dim"       },
     { LLM_KV_KDA_SAFE_GATE,                 "%s.kda.safe_gate"      },
     { LLM_KV_KDA_GATE_LOWER_BOUND,          "%s.kda.gate_lower_bound" },
