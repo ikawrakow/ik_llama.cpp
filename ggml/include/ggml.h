@@ -754,6 +754,7 @@ extern "C" {
         GGML_OP_MULTI_ADD_UNARY,
         GGML_OP_INKLING2_CLIP,
         GGML_OP_INKLING2_MIX,
+        GGML_OP_INKLING2_CONV,
 
         GGML_OP_COUNT,
     };
@@ -2707,6 +2708,14 @@ extern "C" {
             struct ggml_tensor  * c,
             struct ggml_tensor  * sq,
             struct ggml_tensor  * saved_steps);
+
+   GGML_API struct ggml_tensor * ggml_ssm_conv_ink2(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * delta,
+            float                 scale);
 
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,

@@ -5002,6 +5002,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 ggml_cuda_op_ssm_conv(ctx, dst);
             }
             break;
+        case GGML_OP_INKLING2_CONV:
+            ggml_cuda_op_inkling2_conv(ctx, dst);
+            break;
         case GGML_OP_SSM_SCAN:
             ggml_cuda_op_ssm_scan(ctx, dst);
             break;
@@ -5981,6 +5984,8 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                    op->src[0]->ne[1] == op->src[1]->ne[1] &&
                    op->src[0]->ne[2] == op->src[1]->ne[2] &&
                    op->src[0]->ne[3] == op->src[1]->ne[3];
+        case GGML_OP_INKLING2_CONV:
+            return true;
         case GGML_OP_SSM_CONV:
             if (op->src[3] == nullptr) {
                 // Mamba-2 layout: sx = conv_x {d_conv - 1 + n_t, d_inner, n_s}, c = conv1d.weight.
