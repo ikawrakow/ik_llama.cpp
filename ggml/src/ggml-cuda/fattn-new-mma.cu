@@ -37,7 +37,7 @@ typedef void (* fattn_new_mma_kernel_t)(
         const int nb11, const int nb12, const int nb13,
         const int nb21, const int nb22, const int nb23,
         const int ne0, const int ne1, const int ne2, const int ne3,
-        const fattn_rel_bias rel_bias);
+        const fattn_rel_bias rel_bias, const int kq_stride);
 
 
 typedef tile< 8,  8, half2> tile_B;
@@ -410,6 +410,16 @@ struct fattn_mma_f16_config<512, 512> {
     }
 };
 
+// The 512/512 MLA-style instantiation (K == V, only used by the tuned D512 decode path, see
+// fattn_d512_decode_tuned) processes 64 KV rows per softmax step with the 16-column tile: 4 warps per CTA
+// instead of 2. All other kernels, including the regular 512/512 ones, keep their config, so turning the
+// tuned path off gives bitwise the previous results.
+struct fattn_mma_f16_config_512_dec : fattn_mma_f16_config<512, 512> {
+    static constexpr int nbatch_fa = 64;
+};
+template <int DKQ, int DV, int ncols, bool use_sparse, bool mla> struct fattn_cfg_sel { typedef fattn_mma_f16_config<DKQ, DV> type; };
+template <> struct fattn_cfg_sel<512, 512, 16, false, true> { typedef fattn_mma_f16_config_512_dec type; };
+
 template <>
 struct fattn_mma_f16_config<576, 512> {
     static constexpr int  nbatch_fa      = 32;
@@ -671,7 +681,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const fattn_rel_bias rel_bias,
         const int rel_bias_heads, const fattn_rel_bias_head & bias_head, const float * bias_tail, float * bias_tile) {
 #ifdef INT8_MMA_AVAILABLE
-    typedef fattn_mma_f16_config<DKQ, DV> c;
+    typedef typename fattn_cfg_sel<DKQ, DV, ncols1*ncols2, use_sparse, mla>::type c;
 
 #ifdef CP_ASYNC_AVAILABLE
     constexpr int nstages = use_sparse ? 1 : c::nstages_target;
@@ -1122,7 +1132,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #ifdef INT8_MMA_AVAILABLE
     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
-    typedef fattn_mma_f16_config<DKQ, DV> c;
+    typedef typename fattn_cfg_sel<DKQ, DV, ncols1*ncols2, use_sparse, mla>::type c;
 
 #ifdef CP_ASYNC_AVAILABLE
     constexpr int nstages = use_sparse ? 1 : c::nstages_target;
@@ -1630,7 +1640,7 @@ static __global__ void flash_attn_ext_f16(
         const int nb11, const int nb12, const int nb13,
         const int nb21, const int nb22, const int nb23,
         const int ne0, const int ne1, const int ne2, const int ne3,
-        const fattn_rel_bias rel_bias) {
+        const fattn_rel_bias rel_bias, const int kq_stride) {
 #if defined(INT8_MMA_AVAILABLE)
 
     // Skip unused kernel variants for faster compilation:
@@ -1647,9 +1657,9 @@ static __global__ void flash_attn_ext_f16(
 
     static_assert(!mla || DKQ >= DV, "MLA needs DKQ >= DV");
 
-    typedef fattn_mma_f16_config<DKQ, DV> c;
+    typedef typename fattn_cfg_sel<DKQ, DV, ncols1*ncols2, use_sparse, mla>::type c;
 
-    static_assert(FATTN_KQ_STRIDE % fattn_mma_f16_config<DKQ, DV>::nbatch_fa == 0, "bad nbatch_fa");
+    static_assert(FATTN_KQ_STRIDE % c::nbatch_fa == 0, "bad nbatch_fa");
 
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
 
@@ -1660,11 +1670,11 @@ static __global__ void flash_attn_ext_f16(
 
     const int stride_V = mla ? stride_K : type_KV == GGML_TYPE_F16 ? nb21 / sizeof(half2) : nb21;
 
-    const int iter_k = ne11 / FATTN_KQ_STRIDE;
+    const int iter_k = ne11 / kq_stride;
     const int iter_j = (ne01 + (ncols1 - 1)) / ncols1;
     const int iter_z = (gqa_ratio + (ncols2 - 1)) / ncols2;
 
-    constexpr int kb_niter = FATTN_KQ_STRIDE / c::nbatch_fa; // Number of kernel iterations per assigned KQ slice.
+    const int kb_niter = kq_stride / c::nbatch_fa; // Number of kernel iterations per assigned KQ slice.
 
     // kbc == k block continuous, current index in continuous ijk space.
     int       kbc      = (int64_t(blockIdx.x + 0)*iter_k*iter_j*iter_z*ne12*ne03) / gridDim.x;
@@ -1770,7 +1780,7 @@ static __global__ void flash_attn_ext_f16(
     GGML_UNUSED(nb31); GGML_UNUSED(nb01); GGML_UNUSED(nb02); GGML_UNUSED(nb03);
     GGML_UNUSED(nb11); GGML_UNUSED(nb12); GGML_UNUSED(nb13); GGML_UNUSED(nb21);
     GGML_UNUSED(nb22); GGML_UNUSED(nb23); GGML_UNUSED(ne0); GGML_UNUSED(ne1);
-    GGML_UNUSED(ne2); GGML_UNUSED(ne3); GGML_UNUSED(rel_bias);
+    GGML_UNUSED(ne2); GGML_UNUSED(ne3); GGML_UNUSED(rel_bias); GGML_UNUSED(kq_stride);
     NO_DEVICE_CODE;
 #endif // defined(INT8_MMA_AVAILABLE)
 }
@@ -1780,26 +1790,38 @@ template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup(
         float * __restrict__ dst, const float2 * __restrict__ dst_fixup, const int ne01, const int ne02,
-        const int ne11, const int ne12) {
+        const int ne11, const int ne12, const int kq_stride, const int main_blocks, const bool compact) {
     constexpr int ncols = ncols1*ncols2;
     constexpr int ne03  = 1;
 
-    const int bidx0 = blockIdx.x;
     const int j     = blockIdx.y;
     const int c     = blockIdx.z;
     const int jc    = j*ncols2 + c;
     const int tid   = threadIdx.x;
 
-    const float * dst_fixup_data = ((const float *) dst_fixup) + gridDim.x*(2*2*ncols);
+    const float * dst_fixup_data = ((const float *) dst_fixup) + main_blocks*(2*2*ncols);
 
     const int gqa_ratio = ne02/ne12;
 
-    const int iter_k = ne11 / FATTN_KQ_STRIDE; // In our implementation ne11 is always a multiple of FATTN_KQ_STRIDE
+    const int iter_k = ne11 / kq_stride; // host checks divisibility
     const int iter_j = (ne01 + (ncols1 - 1)) / ncols1;
     const int iter_z = (gqa_ratio + (ncols2 - 1)) / ncols2;
 
-    const int kbc0      = (int64_t(bidx0 + 0)*iter_k*iter_j*iter_z*ne12*ne03) / gridDim.x;
-    const int kbc0_stop = (int64_t(bidx0 + 1)*iter_k*iter_j*iter_z*ne12*ne03) / gridDim.x;
+    // Compact launch: one candidate CTA per output tile/head, not per main CTA/head.
+    // Last main CTA containing a unit of this tile. If that CTA starts at/before
+    // the tile start, the entire tile was computed by one CTA; no merge.
+    const int64_t total_units = int64_t(iter_k)*iter_j*iter_z*ne12*ne03;
+    int bidx0 = blockIdx.x;
+    if (compact) {
+        const int64_t tile_begin = int64_t(blockIdx.x)*iter_k;
+        const int64_t tile_end = tile_begin + iter_k;
+        bidx0 = int((tile_end*main_blocks + total_units - 1)/total_units - 1);
+        const int64_t begin = int64_t(bidx0)*total_units/main_blocks;
+        if (begin <= tile_begin) return;
+    }
+
+    const int kbc0      = (int64_t(bidx0 + 0)*iter_k*iter_j*iter_z*ne12*ne03) / main_blocks;
+    const int kbc0_stop = (int64_t(bidx0 + 1)*iter_k*iter_j*iter_z*ne12*ne03) / main_blocks;
 
     const bool did_not_have_any_data   = kbc0 == kbc0_stop;
     const bool wrote_beginning_of_tile = kbc0 % iter_k == 0;
@@ -1838,7 +1860,7 @@ static __global__ void flash_attn_stream_k_fixup(
     int bidx = bidx0 - 1;
     int kbc_stop = kbc0;
     while(true) {
-        const int kbc = int64_t(bidx)*(iter_k*iter_j*iter_z*ne12*ne03) / gridDim.x;
+        const int kbc = int64_t(bidx)*(iter_k*iter_j*iter_z*ne12*ne03) / main_blocks;
         if (kbc == kbc_stop) { // Did not have any data.
             bidx--;
             kbc_stop = kbc;
@@ -1847,7 +1869,7 @@ static __global__ void flash_attn_stream_k_fixup(
 
         const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
 
-        const float2 tmp = dst_fixup[(gridDim.x + bidx)*ncols + jc];
+        const float2 tmp = dst_fixup[(main_blocks + bidx)*ncols + jc];
 
         // Scale the current and new value accumulators depending on the max. values.
         const float max_val_new = fmaxf(max_val, tmp.x);
@@ -1995,6 +2017,16 @@ static __global__ void flash_attn_kv_idx_to_KV_max(
     }
 }
 
+// D512 single-token decode with one KV head for 16+ Q heads (DeepSeek-V4: 64 Q heads, K and V often the same
+// tensor), tuned on consumer Blackwell (sm_120). GGML_CUDA_FA_D512_DECODE=0 restores the generic settings.
+static bool fattn_d512_decode_tuned(int cc, const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V) {
+    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_FA_D512_DECODE"); return !e || atoi(e) != 0; }();
+    return enabled && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 1200 &&
+        Q->ne[0] == 512 && K->ne[0] == 512 && V->ne[0] == 512 &&
+        Q->ne[1] == 1 && Q->ne[2] == 64 && K->ne[2] == 1 && V->ne[2] == 1 &&
+        Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1;
+}
+
 template <int DV, int ncols1, int ncols2, bool is_mla = false, bool use_sparse = false>
 static void launch_fattn_new_mma(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_new_mma_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
@@ -2035,6 +2067,14 @@ static void launch_fattn_new_mma(
 
     if (Q->ne[1] ==  1 && n_kv <= 4096 && nsm > 32) nsm /= 2;
     if (Q->ne[1] >= 32 && n_kv >= 4096) nsm *= 2;
+
+    // D512 decode (see fattn_d512_decode_tuned): stream-k over 64-row KV slices instead of FATTN_KQ_STRIDE,
+    // a grid without empty CTAs and a fixup launched per output tile instead of per CTA. A short KV cache
+    // (n_kv <= 4096) leaves too few FATTN_KQ_STRIDE slices to spread 64 heads over all SMs.
+    const bool d512_decode = stream_k && !use_sparse && ncols1 == 1 && ncols2 == 16 && mask &&
+        n_kv > 0 && n_kv <= 4096 && n_kv % 64 == 0 && fattn_d512_decode_tuned(cc, Q, K, V);
+    const int  kq_stride = d512_decode ? 64 : FATTN_KQ_STRIDE;
+    const bool compact   = d512_decode;
 
     ggml_cuda_pool_alloc<half>   K_f16(pool);
     ggml_cuda_pool_alloc<half>   V_f16(pool);
@@ -2137,7 +2177,13 @@ static void launch_fattn_new_mma(
         const int tiles_nwaves = (ntiles_total + max_blocks - 1) / max_blocks;
         const int tiles_efficiency_percent = 100 * ntiles_total / (max_blocks*tiles_nwaves);
 
-        const int nblocks_stream_k = max_blocks;
+        int nblocks_stream_k = max_blocks;
+        if (d512_decode) {
+            // no CTAs without work, and the same number of KV slices for every head group
+            const int units = ntiles_total * (n_kv / kq_stride);
+            nblocks_stream_k = std::min(units, max_blocks);
+            nblocks_stream_k = std::max(ntiles_total, (nblocks_stream_k/ntiles_total)*ntiles_total);
+        }
 
         const bool use_stream_k = cc >= CC_ADA_LOVELACE || tiles_efficiency_percent < 75;
 
@@ -2222,18 +2268,18 @@ static void launch_fattn_new_mma(
         nb11, nb12, nb13,
         nb21, nb22, nb23,
         KQV->ne[0], KQV->ne[1], KQV->ne[2], KQV->ne[3],
-        get_fattn_rel_bias(dst)
+        get_fattn_rel_bias(dst), kq_stride
     );
     CUDA_CHECK(cudaGetLastError());
 
     if (stream_k) {
         if (ntiles_total % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
             const dim3 block_dim_combine(DV, 1, 1);
-            const dim3 blocks_num_combine = {blocks_num.x, ncols1, ncols2};
+            const dim3 blocks_num_combine = {compact ? (unsigned) ntiles_total : blocks_num.x, ncols1, ncols2};
 
             flash_attn_stream_k_fixup<DV, ncols1, ncols2>
                 <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
-                ((float *) KQV->data, dst_tmp_meta.ptr, Q->ne[1], Q->ne[2], n_kv, K->ne[2]);
+                ((float *) KQV->data, dst_tmp_meta.ptr, Q->ne[1], Q->ne[2], n_kv, K->ne[2], kq_stride, blocks_num.x, compact);
         }
     } else if (parallel_blocks > 1) {
         const dim3 block_dim_combine(DV, 1, 1);
@@ -2254,7 +2300,7 @@ static void launch_fattn_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tens
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
 
-    typedef fattn_mma_f16_config<DKQ, DV> c;
+    typedef typename fattn_cfg_sel<DKQ, DV, ncols1*ncols2, use_sparse, is_mla>::type c;
 
     const int nstages = cp_async_available(cc) ? (use_sparse ? 1 : c::nstages_target) : 0;
 
@@ -2318,10 +2364,10 @@ static bool fattn_mma_can_copy_rows(const ggml_tensor * kv) {
     return row_bytes % 16 ? kv->nb[1] == row_bytes : kv->nb[1] % 16 == 0;
 }
 
-static bool fattn_mma_inplace_ok(const ggml_tensor * dst, bool is_mla) {
+static bool fattn_mma_inplace_ok(const ggml_tensor * dst, bool is_mla, int64_t min_rows = 2048) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    return ggml_nrows(K) >= 2048 && K->type == V->type &&
+    return ggml_nrows(K) >= min_rows && K->type == V->type &&
            (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
            fattn_mma_can_copy_rows(K) && (is_mla || fattn_mma_can_copy_rows(V)) &&
            cp_async_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
@@ -2332,6 +2378,18 @@ template <int DKQ, int DV, int ncols1, int ncols2, bool use_sparse = false,
 static void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    // DeepSeek-V4 passes the same tensor as K and V (512/512). The MLA kernel re-uses the K tile in shared memory
+    // for V instead of loading (and converting) V a second time.
+    if constexpr (DKQ == 512 && DV == 512 && ncols1 == 1 && ncols2 == 16 && !use_sparse && !is_mla) {
+        const ggml_tensor * K = dst->src[1];
+        const ggml_tensor * V = dst->src[2];
+        if (logit_softcap == 0.0f && K->data == V->data && K->type == V->type && K->ne[1] == V->ne[1] &&
+                K->nb[1] == V->nb[1] && K->nb[2] == V->nb[2] && K->nb[3] == V->nb[3] &&
+                fattn_d512_decode_tuned(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst->src[0], K, V)) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, ncols1, ncols2, false, true>(ctx, dst);
+            return;
+        }
+    }
     if (logit_softcap != 0.0f) {
         launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, true>(ctx, dst);
         return;
@@ -2341,9 +2399,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ct
             ((ncols1 == 1 && DKQ == 256 && DV == 256 && ncols2 == 8 && !is_mla) ||
              (ncols1 == 1 && DKQ == 128 && DV == 128 && ncols2 == 16) ||
              (DKQ == 512 && DV == 512 && !is_mla && ((ncols1*ncols2 == 16 && ncols2 >= 4) || (ncols1*ncols2 == 32 && ncols2 >= 8))) ||
+             (ncols1 == 1 && DKQ == 512 && DV == 512 && ncols2 == 16 && is_mla) ||
              (ncols1 == 1 && DKQ == 576 && DV == 512 && ncols2 == 16 && is_mla))) {
         const ggml_tensor * K = dst->src[1];
-        if (dst->src[0]->ne[1] <= (is_mla ? 1 : 32) && fattn_mma_inplace_ok(dst, is_mla)) {
+        // D512 decode: reading q8_0 in place pays off from 256 KV rows on (no f16 conversion pass)
+        const int min_rows = DKQ == 512 && K->type == GGML_TYPE_Q8_0 &&
+            fattn_d512_decode_tuned(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst->src[0], K, dst->src[2]) ? 256 : 2048;
+        if (dst->src[0]->ne[1] <= (is_mla ? 1 : 32) && fattn_mma_inplace_ok(dst, is_mla, min_rows)) {
             if (K->type == GGML_TYPE_Q8_0) {
                 launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, false, is_mla, false, GGML_TYPE_Q8_0>(ctx, dst);
             } else {
