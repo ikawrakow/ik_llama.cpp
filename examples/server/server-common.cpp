@@ -852,11 +852,11 @@ json oaicompat_chat_params_parse(
         throw std::runtime_error("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
-    // Top-level reasoning_effort also sets model steering; "none" also closes thinking.
+    // Top-level reasoning_effort also sets model steering; "none" or "off" also closes thinking.
     const std::string reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
     if (!reasoning_effort.empty() && reasoning_effort != "default") {
         inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
-        if (reasoning_effort == "none") {
+        if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
         }
     }
