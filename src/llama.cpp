@@ -1908,8 +1908,10 @@ static bool llama_kv_cache_find_slot(
     }
     // otherwise, one cell per token.
 
-    if (n_tokens > cache.size) {
-        LLAMA_LOG_ERROR("%s: n_tokens=%d > cache.size=%d\n", __func__, n_tokens, cache.size);
+    const uint32_t size = cache.size - cache.n_reserved;
+
+    if (n_tokens > size) {
+        LLAMA_LOG_ERROR("%s: n_tokens=%d > usable cache.size=%d\n", __func__, n_tokens, size);
         return false;
     }
 
@@ -1921,8 +1923,8 @@ static bool llama_kv_cache_find_slot(
     uint32_t n_tested = 0;
 
     while (true) {
-        if (cache.head + n_tokens > cache.size) {
-            n_tested += cache.size - cache.head;
+        if (cache.head + n_tokens > size) {
+            n_tested += size - cache.head;
             cache.head = 0;
             continue;
         }
@@ -1941,7 +1943,7 @@ static bool llama_kv_cache_find_slot(
             break;
         }
 
-        if (n_tested >= cache.size) {
+        if (n_tested >= size) {
             //LLAMA_LOG_ERROR("%s: failed to find a slot for %d tokens\n", __func__, n_tokens);
             return false;
         }
@@ -4544,6 +4546,16 @@ struct expert_tensors {
     ggml_tensor * down = nullptr;
 };
 
+static uint32_t llama_qsa_spare(const llama_model & model, uint32_t n_ctx, int32_t dsa_top_k) {
+    const auto & hp = model.hparams;
+    if (model.arch != LLM_ARCH_QWEN4EXP || hp.indexer_head_size == 0) {
+        return 0;
+    }
+    const uint32_t budget = dsa_top_k > 0 ? dsa_top_k : hp.indexer_top_k;
+    const uint32_t r = *std::max_element(hp.dsv4_compress_ratios.begin(), hp.dsv4_compress_ratios.begin() + hp.n_layer);
+    return n_ctx > budget && r > 1 ? r - 1 : 0;
+}
+
 static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_loader & ml, const llama_model & model,
         ggml_type cache_type_k, ggml_type cache_type_v, ggml_type idx_type_k, uint32_t max_ctx_size, int mla_attn, int n_seq_max, int n_ubatch,
         int amb, int worst_case_tokens, bool flash_attn, bool swa_compress,
@@ -4799,11 +4811,12 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
     }
     if (!ow_size) ow_size = embd_size;
     result[n_layer] = ow_size + output_misc_size + mtp_size;
+    const uint32_t n_reserved = GGML_PAD(llama_qsa_spare(model, max_ctx_size, -1), llama_kv_cache::get_padding(flash_attn));
     LLAMA_LOG_INFO("------------------- Layer sizes:\n");
     double tot_model = 0, tot_cache = 0, max_compute = 0;
     for (int il = 0; il < n_layer; ++il) {
         const double kv_visits = model.arch == LLM_ARCH_INKLING2_LOOP ? inkling_visits[il] : kv_loops;
-        auto kv_size = kv_visits * model.cache_size(il, cache_type_k, cache_type_v, idx_type_k, max_ctx_size, mla_attn, n_seq_max, flash_attn,
+        auto kv_size = kv_visits * model.cache_size(il, cache_type_k, cache_type_v, idx_type_k, max_ctx_size + n_reserved, mla_attn, n_seq_max, flash_attn,
                                         swa_compress, (uint32_t) n_ubatch);
         LLAMA_LOG_INFO("Layer %2d: %9.2f, %9.2f, %9.2f   %9.2f  MiB\n", il, result[il]/1024./1024., kv_size/1024./1024., (result[il] + kv_size)/1024./1024., compute[il]/1024./1024.);
         max_compute = std::max(max_compute, compute[il]);
@@ -6421,8 +6434,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             dst_cell_blk[j] = blk_of[j] < 0 ? 0 : blk_of[j];
         }
 
-        // KQ_mask already carries causality, so this holds only the per-block part: -inf for an
-        // unpoolable block, a boost for the incomplete block the query sits in
+        // the whole cut: -inf for a cell the query cannot see or an unpoolable block, a boost for the
+        // incomplete block the query sits in and for the hidden cells that fill the top-k slots it leaves free
         const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
         const ggml_half h_inf   = ggml_fp32_to_fp16(-INFINITY);
         const ggml_half h_zero  = ggml_fp32_to_fp16(0.0f);
@@ -6430,27 +6443,36 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         for (int32_t j = 0; j < n_kv; ++j) {
             base_bias[j] = blk_of[j] < 0 ? h_inf : h_zero;
         }
+        const llama_seq_id seq0 = batch.n_tokens > 0 ? batch.seq_id[0][0] : 0;
+        std::vector<uint8_t> in_seq0(n_kv);
+        for (int32_t j = 0; j < n_kv; ++j) {
+            in_seq0[j] = kv_self.cells[j].has_seq_id(seq0);
+        }
         auto fill_bias = [&](int32_t i0, int32_t i1) {
             for (int32_t i = i0; i < i1; ++i) {
                 // n_kv times n_tokens reaches 2^31 at the model's full context, so index wide
                 ggml_half * cur_bias = dst_bias + (size_t) i*n_kv;
 
-                if (i >= batch.n_tokens) {
-                    std::fill(cur_bias, cur_bias + n_kv, h_zero);
-                    continue;
-                }
-
-                const llama_pos q          = batch.pos[i];
-                const llama_pos tail_start = (q + 1)/r*r;
+                const llama_pos    q          = batch.pos[i];
+                const llama_seq_id seq        = batch.seq_id[i][0];
+                const llama_pos    tail_start = (q + 1)/r*r;
 
                 const llama_pos * pos_j  = cell_pos.data();
                 const ggml_half * base_j = base_bias.data();
+                auto visible = [&](int32_t j) {
+                    return pos_j[j] >= 0 && pos_j[j] <= q && (seq == seq0 ? in_seq0[j] : kv_self.cells[j].has_seq_id(seq));
+                };
                 for (int32_t j = 0; j < n_kv; ++j) {
-                    const llama_pos p = pos_j[j];
-
-                    // finite, so it can never meet a -inf and produce a nan
-                    cur_bias[j] = (p >= tail_start && p <= q) ? h_boost // max. fp16 value in case math is done with fp16 precision
+                    cur_bias[j] = !visible(j) ? h_inf
+                                : pos_j[j] >= tail_start ? h_boost // max. fp16 value in case math is done with fp16 precision
                                 : base_j[j];
+                }
+                int32_t n_spare = r - 1 - (q + 1 - tail_start);
+                for (int32_t j = n_kv - 1; j >= 0 && n_spare > 0; --j) {
+                    if (!visible(j)) {
+                        cur_bias[j] = h_boost;
+                        --n_spare;
+                    }
                 }
             }
         };
@@ -8102,7 +8124,7 @@ static int llama_decode_internal(
                 // if we start defragmenting the cache, the benefit from this will be more important
                 const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
                 auto max_cell = llama_kv_cache_used_max(kv_self);
-                kv_self.n = std::min(kv_self.size, std::max(pad, GGML_PAD(max_cell, pad)));
+                kv_self.n = std::min(kv_self.size, std::max(pad, GGML_PAD(max_cell + kv_self.qsa_spare, pad)));
             }
 
             // must run before can_reuse_graph()
@@ -10201,6 +10223,10 @@ struct llama_context * llama_init_from_model(
         type_v = GGML_TYPE_F32; // required by ggml_ssm_scan for Mamba's ssm_states
     }
 
+    const uint32_t qsa_spare  = llama_qsa_spare(*model, kv_size, cparams.dsa_top_k);
+    const uint32_t n_reserved = GGML_PAD(qsa_spare, llama_kv_cache::get_padding(cparams.flash_attn));
+    kv_size += n_reserved;
+
     GGML_ASSERT(hparams.n_embd_head_k(0) % ggml_blck_size(type_k) == 0);
     GGML_ASSERT(hparams.n_embd_head_v(0) % ggml_blck_size(type_v) == 0);
     if (!hparams.vocab_only) {
@@ -10386,6 +10412,8 @@ struct llama_context * llama_init_from_model(
             llama_free(ctx);
             return nullptr;
         }
+        ctx->kv_self.qsa_spare  = qsa_spare;
+        ctx->kv_self.n_reserved = n_reserved;
 
         if (params.n_seq_max > 1 && ctx->kv_self.any_compacted()) {
             LLAMA_LOG_ERROR("%s: --swa-compress supports a single sequence only (requested n_seq_max = %u); run with -np 1\n",
@@ -12905,7 +12933,7 @@ struct llama_data_read {
         } else {
             // whole KV cache restore
 
-            if (cell_count > kv_self.size) {
+            if (cell_count > kv_self.size - kv_self.n_reserved) {
                 LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
                 return false;
             }
@@ -13106,8 +13134,8 @@ struct llama_data_read {
             LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, hparams.n_layer);
             return false;
         }
-        if (cell_count > kv_self.size) {
-            LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, kv_self.size);
+        if (cell_count > kv_self.size - kv_self.n_reserved) {
+            LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, kv_self.size - kv_self.n_reserved);
             return false;
         }
 
