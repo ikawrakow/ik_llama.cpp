@@ -4344,6 +4344,22 @@ static bool ggml_cuda_op_fused_softmax_small_gemm_f32(ggml_backend_cuda_context 
     return true;
 }
 
+// Do not take the fused_rms_norm away from the norm fusions that start at it (f8 norm chain,
+// rms -> add [-> rms], rms -> view -> rms). Conservative: any of these patterns after the norm
+// disables the mul_multi_add + norm fusion.
+static bool ggml_cuda_hc_norm_fusion_keeps_norm_fusions(const ggml_cgraph * cgraph, int inorm) {
+    const ggml_tensor * norm = cgraph->nodes[inorm];
+    for (int j = inorm + 1; j < cgraph->n_nodes && j <= inorm + 2; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_MUL_MAT && n->src[1] == norm &&
+            (n->src[0]->type == GGML_TYPE_F8_E4M3_KS || n->src[0]->type == GGML_TYPE_F8_E4M3_B128)) return false;
+        if (j == inorm + 1 && n->op == GGML_OP_ADD && n->src[0] == norm) return false;
+        if (j == inorm + 1 && (n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE) && inorm + 2 < cgraph->n_nodes &&
+            cgraph->nodes[inorm+2]->op == GGML_OP_FUSED_RMS_NORM) return false;
+    }
+    return true;
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst, const ggml_cgraph * cgraph, int & i) {
 
 #if IK_PRINT_TIMING
@@ -4465,7 +4481,17 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             }
             break;
         case GGML_OP_MUL_MULTI_ADD:
-            ggml_cuda_op_mul_multi_add(ctx, dst);
+            // mul_multi_add + fused_rms_norm in one kernel (DeepSeek-V4 hyper-connection sum -> attn/ffn norm)
+            if (fusion && ggml_cuda_fuse_hc_norm_enabled() && i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i+1]->op == GGML_OP_FUSED_RMS_NORM &&
+                cgraph->nodes[i+1]->src[0] == dst &&
+                ops_are_same_device(cgraph, i, i+1) &&
+                ggml_cuda_hc_norm_fusion_keeps_norm_fusions(cgraph, i+1) &&
+                ggml_cuda_op_mul_multi_add_rms_norm(ctx, dst, cgraph->nodes[i+1])) {
+                ++i;
+            } else {
+                ggml_cuda_op_mul_multi_add(ctx, dst);
+            }
             break;
         case GGML_OP_ACC:
             ggml_cuda_op_acc(ctx, dst);
