@@ -307,7 +307,10 @@ __launch_bounds__(topk_moe_rows_per_block * WARP_SIZE, 1) __global__ void topk_m
                                                                   const int     n_rows,
                                                                   const int     n_expert_used,
                                                                   const size_t  weights_stride,
-                                                                  const size_t  ids_stride) {
+                                                                  const size_t  ids_stride,
+                                                                  float *       scaled = nullptr,
+                                                                  const float   sc_scale = 1.0f,
+                                                                  const float   sc_bias  = 0.0f) {
     static_assert(n_experts % WARP_SIZE == 0, "n_experts must be a multiple of WARP_SIZE");
     constexpr int ept = n_experts / WARP_SIZE;
 
@@ -376,8 +379,13 @@ __launch_bounds__(topk_moe_rows_per_block * WARP_SIZE, 1) __global__ void topk_m
     const float sel_sum = warp_reduce_sum((int) threadIdx.x < n_expert_used ? my_p : 0.0f);
     const float norm    = sel_sum > 0 ? 1/sel_sum : 0.0f;
     if ((int) threadIdx.x < n_expert_used) {
-        weights[row * weights_stride + threadIdx.x] = my_p * norm;
+        const float w = my_p * norm;
+        weights[row * weights_stride + threadIdx.x] = w;
         ids[row * ids_stride + threadIdx.x]         = my_e;
+        if (scaled) {
+            // the following GGML_OP_SCALE (expert_weights_scale), same expression as scale_f32
+            scaled[row * n_expert_used + threadIdx.x] = sc_scale * w + sc_bias;
+        }
     }
 }
 
@@ -397,7 +405,8 @@ void ggml_cuda_op_topk_moe_sqrtsp(ggml_backend_cuda_context & ctx,
                                   ggml_tensor *               ids,
                                   ggml_tensor *               weights,
                                   float *                     weights_out,
-                                  int32_t *                   ids_out) {
+                                  int32_t *                   ids_out,
+                                  ggml_tensor *               scale_node) {
     const ggml_tensor * logits = probs->src[0];
     GGML_ASSERT(logits->type == GGML_TYPE_F32 && ggml_is_contiguous(logits));
     GGML_ASSERT(bias->type == GGML_TYPE_F32 && bias->ne[0] == logits->ne[0]);
@@ -424,7 +433,7 @@ void ggml_cuda_op_topk_moe_sqrtsp(ggml_backend_cuda_context & ctx,
             const char * d = (const char *) t->data;
             return d < l + nbytes && l < d + ggml_nbytes(t);
         };
-        if (overlaps(weights) || overlaps(ids)) {
+        if (overlaps(weights) || overlaps(ids) || (scale_node && overlaps(scale_node))) {
             CUDA_CHECK(cudaMemcpyAsync(logits_copy.alloc(ggml_nelements(logits)), logits_d, nbytes, cudaMemcpyDeviceToDevice, stream));
             logits_d = logits_copy.get();
         }
@@ -436,7 +445,16 @@ void ggml_cuda_op_topk_moe_sqrtsp(ggml_backend_cuda_context & ctx,
     dim3 grid_dims((n_rows + topk_moe_rows_per_block - 1) / topk_moe_rows_per_block, 1, 1);
     dim3 block_dims(WARP_SIZE, topk_moe_rows_per_block, 1);
 
-#define SQRTSP_CASE(N) case N: topk_moe_sqrtsp_cuda<N><<<grid_dims, block_dims, 0, stream>>>(logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, w_stride, ids_stride); break;
+    float * scaled_d = nullptr;
+    float sc_scale = 1.0f, sc_bias = 0.0f;
+    if (scale_node && !weights_out) {
+        GGML_ASSERT(scale_node->type == GGML_TYPE_F32 && ggml_is_contiguous(scale_node) &&
+                    ggml_nelements(scale_node) == (int64_t) n_rows*n_expert_used);
+        scaled_d = (float *) scale_node->data;
+        memcpy(&sc_scale, (const float *) scale_node->op_params + 0, sizeof(float));
+        memcpy(&sc_bias,  (const float *) scale_node->op_params + 1, sizeof(float));
+    }
+#define SQRTSP_CASE(N) case N: topk_moe_sqrtsp_cuda<N><<<grid_dims, block_dims, 0, stream>>>(logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, w_stride, ids_stride, scaled_d, sc_scale, sc_bias); break;
     switch (n_experts) {
         SQRTSP_CASE(64)
         SQRTSP_CASE(128)

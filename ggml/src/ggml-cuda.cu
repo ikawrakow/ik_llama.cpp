@@ -4302,6 +4302,28 @@ static bool ggml_cuda_can_fuse_topk_moe_sqrtsp(const ggml_cgraph * cgraph, int i
     return ops_are_same_device(cgraph, i, i + 8);
 }
 
+// After the fused sqrt-softplus router (ending in the DIV at idiv) llm_build_moe_ffn applies
+// RESHAPE -> SCALE(expert_weights_scale). Returns the index of that SCALE node if the router kernel can
+// write it as well, else -1. On by default, GGML_CUDA_FUSE_TOPK_SCALE=0 disables it.
+static int ggml_cuda_topk_scale_index(const ggml_cgraph * cgraph, int idiv) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_TOPK_SCALE"); return !e || atoi(e) != 0; }();
+    if (!on) return -1;
+    const ggml_tensor * div = cgraph->nodes[idiv];
+    int j = idiv + 1;
+    const ggml_tensor * src = div;
+    if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_RESHAPE && cgraph->nodes[j]->src[0] == div) {
+        src = cgraph->nodes[j];
+        ++j;
+    }
+    if (j >= cgraph->n_nodes) return -1;
+    const ggml_tensor * sc = cgraph->nodes[j];
+    if (sc->op != GGML_OP_SCALE || sc->src[0] != src || sc->type != GGML_TYPE_F32 || !ggml_is_contiguous(sc)) return -1;
+    if (!ggml_is_contiguous(div) || div->nb[1] != div->ne[0]*sizeof(float)) return -1;
+    if (ggml_nelements(sc) != ggml_nelements(div)) return -1;
+    if (!ops_are_same_device(cgraph, idiv, j)) return -1;
+    return j;
+}
+
 static __global__ void k_softmax_gemm_f32(int ne00, int ne01, int ne11, int nelem,
         size_t nb01, size_t nb02, size_t nb11, size_t nb12,
         const float * __restrict__ x0, const float * __restrict__ x1, float * __restrict__ y, float scale) {
@@ -4674,8 +4696,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                         pc.n_rows = n_rows; pc.n_used = n_used; pc.active = true;
                         ggml_cuda_op_sqrt_softplus(ctx, dst);
                     } else if (fusion && ggml_cuda_can_fuse_topk_moe_sqrtsp(cgraph, i)) {
-                        ggml_cuda_op_topk_moe_sqrtsp(ctx, dst, cgraph->nodes[i+2]->src[1], cgraph->nodes[i+4], cgraph->nodes[i+8]);
-                        i += 8;
+                        if (const int iscale = ggml_cuda_topk_scale_index(cgraph, i + 8); iscale > 0) {
+                            // also write the expert_weights_scale GGML_OP_SCALE
+                            ggml_cuda_op_topk_moe_sqrtsp(ctx, dst, cgraph->nodes[i+2]->src[1], cgraph->nodes[i+4], cgraph->nodes[i+8],
+                                    nullptr, nullptr, cgraph->nodes[iscale]);
+                            i = iscale;
+                        } else {
+                            ggml_cuda_op_topk_moe_sqrtsp(ctx, dst, cgraph->nodes[i+2]->src[1], cgraph->nodes[i+4], cgraph->nodes[i+8]);
+                            i += 8;
+                        }
                     } else {
                         ggml_cuda_op_sqrt_softplus(ctx, dst);
                     }
