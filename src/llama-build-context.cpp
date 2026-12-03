@@ -2230,7 +2230,7 @@ llm_expert_gating_func_type   gating_op,
         // (below, once the mixed path is supported), so the scheduler can copy the CPU inputs early
         // and the CPU experts run while the GPU computes the cached ones.
         const bool overlap = cache_lookup.overlap && graph && !gpu_ops.empty();
-        if (overlap) llm_moe_cache_detail::mark_share_lookup_boundary_any(gpu_ops.front());
+        if (overlap) llm_moe_cache_detail::mark_share_split_start(gpu_ops.front());
         ggml_tensor * experts = overlap ? ggml_add(ctx, gpu_down, cpu_down) : ggml_add(ctx, cpu_down, gpu_down);
         supported &= placement.force_op(gpu_backend, experts, gpu_ops);
 

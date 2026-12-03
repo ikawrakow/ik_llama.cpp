@@ -25,11 +25,9 @@ inline bool mark_share_lookup_boundary(ggml_tensor * lookup) {
     return true;
 }
 
-// Marks any op (not only a lookup) as the start of a new scheduler split.
-inline bool mark_share_lookup_boundary_any(ggml_tensor * t) {
-    if (!t) return false;
+// Marks a (non-null) graph op as the start of a new scheduler split.
+inline void mark_share_split_start(ggml_tensor * t) {
     t->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
-    return true;
 }
 
 // Overlap of the cached GPU experts with the CPU experts of a share-split MoE layer.

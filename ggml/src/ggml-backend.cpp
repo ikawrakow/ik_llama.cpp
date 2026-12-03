@@ -1215,6 +1215,9 @@ struct ggml_backend_sched {
     int n_copies;
     int cur_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
+    // MoE overlap: one event per backend for the CPU-input pre-copy, owned by this scheduler
+    // (created on first use, freed in ggml_backend_sched_free before the backends go away)
+    ggml_backend_event_t ovl_events[GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor * graph_inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_graph_inputs;
 
@@ -2688,7 +2691,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // MoE overlap: inputs of a CPU split copied ahead, see below. Only triggers on splits the MoE cache
     // marked for overlap; LLAMA_MOE_OVERLAP=0 turns it off.
     static const bool ovl_on = [] { const char * e = getenv("LLAMA_MOE_OVERLAP"); return !(e && atoi(e) == 0); }();
-    static std::map<ggml_backend_t, ggml_backend_event_t> ovl_events;
     ggml_backend_event_t ovl_event = nullptr;
     int ovl_precopied = -1;
 
@@ -2778,7 +2780,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
             }
             if (ok) {
-                auto & ev = ovl_events[split_backend];
+                auto & ev = sched->ovl_events[split_backend_id];
                 if (!ev) ev = ggml_backend_event_new(split_backend);
                 ovl_event = ev;
                 ok = ovl_event != nullptr;
@@ -2882,6 +2884,11 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
+        }
+    }
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->ovl_events[b]) {
+            ggml_backend_event_free(sched->ovl_events[b]);
         }
     }
     for (int i = 0; i < sched->n_backends; ++i) {
