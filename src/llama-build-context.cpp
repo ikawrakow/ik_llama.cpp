@@ -2154,6 +2154,10 @@ llm_expert_gating_func_type   gating_op,
                             fused_up_gate_op());
                 }
                 set_fused_up_gate_params(value);
+                // CPU down ignores empty inputs, eval callbacks may still read them.
+                if (!gpu && !lctx.cparams.cb_eval) {
+                    ggml_moe_up_gate_set_no_write_empty(value);
+                }
                 ops.push_back(value);
                 return value;
             }
