@@ -297,6 +297,9 @@ class Model:
         weights: dict[str, Tensor] = {}
         scales: dict[str, Tensor] = {}
         for name, data in self.get_tensors():
+            if isinstance(data, FP8Tensor):
+                yield name, data
+                continue
             if name.endswith(".input_scale"):
                 weight_name = name.removesuffix("input_scale") + "weight"
                 self._fp8_input_scales[weight_name] = data
