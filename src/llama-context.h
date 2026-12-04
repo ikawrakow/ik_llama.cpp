@@ -785,6 +785,8 @@ struct llama_context {
         struct ggml_tensor * win_pos    = nullptr; // I32 [4*n_win]       mrope position of those blocks
         struct ggml_tensor * head_w     = nullptr; // F32 [n_idx_h, n_tokens] all ones; the head sum is unweighted
         struct ggml_tensor * cut_mask   = nullptr;
+        struct ggml_tensor * pool_mask  = nullptr; // F16 [n_blocks, n_tokens], complete blocks visible to each query
+        struct ggml_tensor * tail_cells = nullptr; // I32 bits in F32 [ratio-1, n_tokens], tail or empty sentinel; concat preserves the bits
     };
     std::vector<qsa_input> inp_qsa;
 
