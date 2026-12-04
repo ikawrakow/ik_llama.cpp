@@ -3290,6 +3290,13 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
             del self._merge_parts[(bid, merged)]
             yield (self.format_tensor_name(merged, bid), torch.cat([halves[0], halves[1]], dim=0))
 
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        qtype = super().tensor_force_quant(name, new_name, bid, n_dims)
+        if qtype is False and any(self.match_model_tensor_name(new_name, t, bid) for t in (
+                gguf.MODEL_TENSOR.FFN_GATE_EXP, gguf.MODEL_TENSOR.FFN_UP_EXP, gguf.MODEL_TENSOR.FFN_DOWN_EXP)):
+            return True
+        return qtype
+
     def prepare_tensors(self):
         super().prepare_tensors()
         if self._mtp_fc:
