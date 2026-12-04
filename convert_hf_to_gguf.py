@@ -3666,6 +3666,9 @@ class DFlash2DraftModel(DFlashDraftModel):
 
     model_arch = gguf.MODEL_ARCH.DFLASH2
 
+    def _causal_attention(self) -> bool:
+        return bool(self.hparams.get("is_causal", False))
+
     def _set_vocab_tokenizer_json(self, dir_model: Path, vocab_size: int) -> None:
         tokenizer_path = dir_model / "tokenizer.json"
         with open(tokenizer_path, "r", encoding="utf-8") as f:
