@@ -108,6 +108,10 @@ struct llama_kv_cache {
     uint32_t used = 0; // used cells (i.e. at least one seq_id)
     uint32_t used_max = 0; // no cell at or above this index is used
 
+    // QSA past the budget: hidden cells for the spare top-k slots; the last n_reserved cells never take a token
+    uint32_t qsa_spare  = 0;
+    uint32_t n_reserved = 0;
+
     std::vector<uint32_t> row_count;
 
     bool any_compacted() const { return !row_count.empty(); }

@@ -988,13 +988,18 @@ void llm_load_hparams(
                     throw std::runtime_error("qwen4exp: nextn_predict_layers must be smaller than block_count");
                 }
 
+                ml.get_key(LLM_KV_SSM_OUTPUT_GATE_SILU, hparams.ssm_output_gate_silu, false);
                 {
+                    std::array<int32_t, LLAMA_MAX_LAYERS> recr{};
+                    const bool has_recr = ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, recr, hparams.n_layer, false);
                     uint32_t full_attn_interval = 4;
-                    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
-                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
-                        hparams.recurrent_layer_arr[i] = ((i + 1) % full_attn_interval != 0);
+                    if (!has_recr) {
+                        ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
                     }
-                    // the MTP tail is a full-attention (QSA) layer regardless of the interval pattern
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.recurrent_layer_arr[i] = has_recr ? recr[i] != 0 : ((i + 1) % full_attn_interval != 0);
+                    }
+                    // the MTP tail is a full-attention (QSA) layer regardless of the layer pattern
                     for (uint32_t i = hparams.n_layer - hparams.nextn_predict_layers; i < hparams.n_layer; ++i) {
                         hparams.recurrent_layer_arr[i] = false;
                     }
@@ -1064,6 +1069,7 @@ void llm_load_hparams(
                 }
 
                 switch (hparams.n_layer - hparams.nextn_predict_layers) {
+                    case 40: model.type = hparams.n_expert > 0 ? e_model::MODEL_35B_A3B : e_model::MODEL_UNKNOWN; break;
                     case 48: model.type = e_model::MODEL_125B_A6B; break;
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }

@@ -932,6 +932,17 @@ int main(int argc, char ** argv) {
                             ? empty_speculative_prompt
                             : speculative_tokens;
                     common_speculative_begin(spec, speculative_prompt);
+                    const int n_predict_room = n_remain < 0
+                        ? std::numeric_limits<int>::max()
+                        : n_remain - 2;
+                    const int n_ctx_room = n_ctx - n_past - 2;
+                    const int n_batch_room = (int) llama_n_batch(ctx) - 1;
+                    const int n_draft_max = std::min({
+                        n_predict_room,
+                        n_ctx_room,
+                        n_batch_room,
+                    });
+                    common_speculative_prepare_dflash_prefill(spec, params.speculative, n_draft_max);
                     if (params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP) &&
                         final_prompt_output_index >= 0 &&
                         final_prompt_hidden_pos >= 0 &&

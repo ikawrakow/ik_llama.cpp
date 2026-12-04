@@ -3552,10 +3552,9 @@ static void mul_mat_iq3ks_r16_q8_0_x4_avx2(int n, const void * vx, size_t bx, co
                     vB[p] = _mm256_shuffle_epi8(values, iB);
                 }
                 for (int iy = 0; iy < nrc_y; ++iy) {
-                    const block_q8_0_x4 * y4 = (const block_q8_0_x4 *)q8.y[iy] + ib/4;
-                    const int g = ib & 3;
-                    const int8_t * yqs = y4->qs + 32*g;
-                    const float yd = GGML_FP16_TO_FP32(y4->d[g]);
+                    const block_q8_0 * y = (const block_q8_0 *)q8.y[iy];
+                    const int8_t * yqs = y[ib].qs;
+                    const float yd = GGML_FP16_TO_FP32(y[ib].d);
                     __m256i sum = _mm256_setzero_si256();
                     for (int p = 0; p < 4; ++p) {
                         const __m256i yS = _mm256_set1_epi32(*(const int32_t *)(yqs + 4*p));
@@ -4766,7 +4765,7 @@ void mul_mat_qx_r8_q8_0(int n, const void * vx, size_t bx, const DataInfo& info,
             }
         }
         for (int ib = 4*(nb/4); ib < nb; ++ib) {
-            auto scales = deq.prepare(ib, 0, qx);
+            auto scales = deq.prepare(ib/4, ib%4, qx);
             for (int iy = 0; iy < nrc_y; ++iy) {
                 auto qy = (const block_q8_0 *)q8.y[iy];
                 auto y = vld1q_s8_x2(qy[ib].qs);
@@ -4832,6 +4831,71 @@ struct Q4_0_R8_Dequantizer {
     const uint8x16_t m4 = vdupq_n_u8(0xf0);
     const uint8x16_t m88 = vdupq_n_u8(0x88);
     const float32x4_t norm = vdupq_n_f32(1.f/16);
+};
+
+struct Q2_0_R8_Dequantizer {
+    Q2_0_R8_Dequantizer(const void * vx, size_t bx) : cx((const char *)vx), bx(bx) {}
+    inline void new_row(int ix) { iq2 = (const block_q2_0_r8 *)(cx + ix*bx); }
+    inline int8x16_t unpack(uint8x16_t bits) const {
+        return vsubq_s8(vreinterpretq_s8_u8(vandq_u8(bits, m3)), one);
+    }
+    inline float32x4x2_t prepare(int ib4, int k, int8x16_t * qx) const {
+        int ib = 4*ib4 + k;
+        const auto& x = iq2[ib/2];
+        const uint8_t * qs = x.qs + 64*(ib%2);
+        auto scales16 = vld1q_f16((const float16_t *)x.d);
+        float32x4x2_t scales = { vcvt_f32_f16(vget_low_f16(scales16)), vcvt_f32_f16(vget_high_f16(scales16)) };
+        for (int j = 0; j < 2; ++j) {
+            auto lo = vld1q_u8(qs + 16*j);
+            auto hi = vld1q_u8(qs + 16*j + 32);
+            qx[8*j+0] = unpack(lo);
+            qx[8*j+1] = unpack(hi);
+            qx[8*j+2] = unpack(vshrq_n_u8(lo, 2));
+            qx[8*j+3] = unpack(vshrq_n_u8(hi, 2));
+            qx[8*j+4] = unpack(vshrq_n_u8(lo, 4));
+            qx[8*j+5] = unpack(vshrq_n_u8(hi, 4));
+            qx[8*j+6] = unpack(vshrq_n_u8(lo, 6));
+            qx[8*j+7] = unpack(vshrq_n_u8(hi, 6));
+        }
+        return scales;
+    }
+    inline float32x4_t result(float32x4_t acc) const {
+        return acc;
+    }
+
+    const char * cx;
+    const size_t bx;
+    const block_q2_0_r8 * iq2;
+    const uint8x16_t m3 = vdupq_n_u8(0x03);
+    const int8x16_t one = vdupq_n_s8(1);
+};
+
+struct MXFP4_R8_Dequantizer {
+    MXFP4_R8_Dequantizer(const void * vx, size_t bx) : cx((const char *)vx), bx(bx), values(vld1q_s8(kvalues_mxfp4)) {}
+    inline void new_row(int ix) { iq4 = (const block_mxfp4_r8 *)(cx + ix*bx); }
+    inline float32x4x2_t prepare(int ib4, int k, int8x16_t * qx) const {
+        const auto& x = iq4[4*ib4+k];
+        float aux[8];
+        for (int j = 0; j < 8; ++j) aux[j] = GGML_E8M0_TO_FP32_HALF(x.e[j]);
+        float32x4x2_t scales = { vld1q_f32(aux), vld1q_f32(aux+4) };
+        for (int j = 0; j < 4; ++j) {
+            auto bits = vld1q_u8_x2(x.qs + 32*j);
+            qx[2*j+0] = vqtbl1q_s8(values, vandq_u8(bits.val[0], m4));
+            qx[2*j+1] = vqtbl1q_s8(values, vshrq_n_u8(bits.val[0], 4));
+            qx[2*j+8] = vqtbl1q_s8(values, vandq_u8(bits.val[1], m4));
+            qx[2*j+9] = vqtbl1q_s8(values, vshrq_n_u8(bits.val[1], 4));
+        }
+        return scales;
+    }
+    inline float32x4_t result(float32x4_t acc) const {
+        return acc;
+    }
+
+    const char * cx;
+    const size_t bx;
+    const block_mxfp4_r8 * iq4;
+    const uint8x16_t m4 = vdupq_n_u8(0x0f);
+    const int8x16_t values;
 };
 
 struct Q5_0_R4_Dequantizer {
@@ -5650,6 +5714,27 @@ void iqk_convert_nvfp4_ks_q80_r8(int n, const void * vx, size_t bx, void * vy, i
     }
 }
 
+void iqk_convert_mxfp4_r8_q80_r8(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    const int nb = n/QK_MXFP4;
+    block_q8_0_r8 * y = (block_q8_0_r8 *)vy;
+    const auto m4     = vdupq_n_u8(0xf);
+    const auto values = vld1q_s8(kvalues_mxfp4);
+    for (int ix = 0; ix < nrc_x; ix += 8) {
+        auto x = (const block_mxfp4_r8 *)((const char *)vx + ix*bx);
+        for (int i = 0; i < nb; ++i) {
+            for (int k = 0; k < 8; ++k) {
+                y[i].d[k] = GGML_FP32_TO_FP16(GGML_E8M0_TO_FP32_HALF(x[i].e[k]));
+            }
+            for (int j = 0; j < 8; ++j) {
+                auto v = vld1q_u8(x[i].qs + 16*j);
+                vst1q_s8(y[i].qs + 16*j,       vqtbl1q_s8(values, vandq_u8(v, m4)));
+                vst1q_s8(y[i].qs + 16*j + 128, vqtbl1q_s8(values, vshrq_n_u8(v, 4)));
+            }
+        }
+        y += nb;
+    }
+}
+
 }
 
 bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx, void * vy, int nrc_x) {
@@ -5661,6 +5746,7 @@ bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx
         case GGML_TYPE_Q6_0  : iqk_convert_qX_q80_r8<block_q6_0, DeqQ60>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_IQ4_NL: iqk_convert_qX_q80_r8<block_iq4_nl, DeqIQ4NL>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_MXFP4 : iqk_convert_qX_q80_r8<block_mxfp4, DeqMXFP4>(n, vx, bx, vy, nrc_x); break;
+        case GGML_TYPE_MXFP4_R8: iqk_convert_mxfp4_r8_q80_r8(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_NVFP4_KS: iqk_convert_nvfp4_ks_q80_r8(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q8_0  : iqk_convert_qX_q80_r8<block_q8_0, DeqQ80>(n, vx, bx, vy, nrc_x); break;
         default: return false;
@@ -5711,6 +5797,12 @@ bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mu
             break;
         case GGML_TYPE_Q4_0_R8:
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qx_r8_q8_0, Q4_0_R8_Dequantizer, kernels);
+            break;
+        case GGML_TYPE_MXFP4_R8:
+            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qx_r8_q8_0, MXFP4_R8_Dequantizer, kernels);
+            break;
+        case GGML_TYPE_Q2_0_R8:
+            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qx_r8_q8_0, Q2_0_R8_Dequantizer, kernels);
             break;
         case GGML_TYPE_Q5_0_R4:
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qx_r4_q8_0, Q5_0_R4_Dequantizer, kernels);

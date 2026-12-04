@@ -392,7 +392,7 @@ common_prefix find_common_text_token_prefix(const llama_context* ctx, const llam
     if (a.size() <= start || b.size() <= start) {
         return token_prefix;
     }
-    std::set<char> ignore_set = { ' ', '\n' ,'\r' };
+    std::set<char> ignore_set = { ' ', '\t', '\n' ,'\r' };
 
     llama_tokens a_sub(a.begin() + start, a.end());
     llama_tokens b_sub(b.begin() + start, b.end());
@@ -693,6 +693,12 @@ json oaicompat_chat_params_parse(
         }
     }
 
+    // An empty schema means "any JSON object", but not when tools are active: a response-format
+    // grammar would then take precedence over the tool-call grammar.
+    if (json_schema.is_object() && json_schema.empty() && !(has_tools && tool_choice != "none")) {
+        json_schema["type"] = "object";
+    }
+
     // get input files
     if (!body.contains("messages")) {
         throw std::runtime_error("'messages' is required");
@@ -846,11 +852,11 @@ json oaicompat_chat_params_parse(
         throw std::runtime_error("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
-    // Top-level reasoning_effort also sets model steering; "none" also closes thinking.
+    // Top-level reasoning_effort also sets model steering; "none" or "off" also closes thinking.
     const std::string reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
     if (!reasoning_effort.empty() && reasoning_effort != "default") {
         inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
-        if (reasoning_effort == "none") {
+        if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
         }
     }
@@ -1384,6 +1390,22 @@ llama_tokens server_tokens::tokens_data() {
 const std::vector<llama_token>& server_tokens::get_text_tokens() const {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     return tokens;
+}
+
+// Text history for self-speculation (ngram-*/suffix) with mtmd: media positions (LLAMA_TOKEN_NULL)
+// are dropped, these drafters only need the text sequence, not positions.
+const std::vector<llama_token>& server_tokens::get_text_tokens_for_spec(std::vector<llama_token> & scratch) const {
+    if (!has_mtmd) {
+        return tokens;
+    }
+    scratch.clear();
+    scratch.reserve(tokens.size());
+    for (llama_token t : tokens) {
+        if (t != LLAMA_TOKEN_NULL) {
+            scratch.push_back(t);
+        }
+    }
+    return scratch;
 }
 
 // for compatibility with speculative decoding
