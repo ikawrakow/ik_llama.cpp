@@ -6070,10 +6070,13 @@ static void llama_kv_prev_tokens(const llama_kv_cache & kv, const llama_batch & 
             }
         }
     }
-    // one pass over the cells fills the misses; a decode step misses at most n per sequence
+    // one pass over the cells fills the misses; a decode step misses at most n per sequence.
+    // The predecessors of a decode step were usually written last, so walk down from used_max
+    // (no cell at or above used_max is in use); a (seq, pos) pair lives in at most one cell,
+    // so the scan direction does not change the result.
     if (!missing.empty()) {
-        for (uint32_t c = 0; c < kv.size; ++c) {
-            const auto & cell = kv.cells[c];
+        for (uint32_t c = std::min<uint32_t>(kv.size, std::max<uint32_t>(kv.used_max, kv.head)); c > 0; --c) {
+            const auto & cell = kv.cells[c - 1];
             if (cell.pos < 0 || cell.tok < 0) continue;
             for (const llama_seq_id s : cell.seq_id) {
                 const int64_t k = key(s, cell.pos);
