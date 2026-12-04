@@ -6,7 +6,7 @@
 //
 
 #include "quantize.cuh"
-#include "mmq.cuh"
+#include "mmq_id_common.cuh"
 
 #include <cstdint>
 

@@ -1,5 +1,5 @@
 #include "quantize_id.cuh"
-#include "mmq.cuh"
+#include "mmq_id_common.cuh"
 #include <cstdint>
 
 template <mmq_q8_1_ds_layout ds_layout>
