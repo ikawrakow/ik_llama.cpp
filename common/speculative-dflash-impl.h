@@ -262,7 +262,8 @@ struct common_speculative_state_dflash : public common_speculative_state {
             return;
         }
 
-        if (!llama_set_dflash_capture_layers(ctx_tgt, target_layer_ids.data(), (int32_t) target_layer_ids.size())) {
+        if (!llama_set_dflash_capture_layers(ctx_tgt, target_layer_ids.data(), (int32_t) target_layer_ids.size(),
+                llama_model_dflash_target_attn_input(model_dft, model_tgt))) {
             LOG_ERR("%s: failed to configure DFlash target capture callback\n", __func__);
             return;
         }
@@ -275,9 +276,10 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         llama_set_dflash_visible_cross_ctx(ctx_dft, this->cross_ctx);
         llama_set_dflash_dspark(ctx_dft, is_dspark);
-        LOG_INF("%s: DFlash context ready (n_ctx=%d, block_size=%d, query_capacity=%d, active_width=%d, cross_ctx=%d, n_target_features=%d, n_target_layers=%d, host_ring=%.2f MiB)\n",
+        LOG_INF("%s: DFlash context ready (n_ctx=%d, block_size=%d, query_capacity=%d, active_width=%d, cross_ctx=%d, n_target_features=%d, n_target_layers=%d, target_tap=%s, host_ring=%.2f MiB)\n",
                 __func__, llama_n_ctx(ctx_dft), block_size, query_capacity, active_width, this->cross_ctx,
                 n_target_features, n_target_layers,
+                llama_model_dflash_target_attn_input(model_dft, model_tgt) ? "attn_input" : "output",
                 (double) target_window_ring.size() * sizeof(float) / (1024.0 * 1024.0));
     }
     ~common_speculative_state_dflash() override {
