@@ -4840,6 +4840,17 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
     return std::make_pair(std::move(result), max_compute);
 }
 
+static const llama_mmap * llama_mapping_for_data(const llama_mmaps & mappings, const void * data) {
+    const uintptr_t addr = (uintptr_t) data;
+    for (const auto & mapping : mappings) {
+        const uintptr_t base = (uintptr_t) mapping->addr();
+        if (addr >= base && addr - base < mapping->size()) {
+            return mapping.get();
+        }
+    }
+    return nullptr;
+}
+
 // Returns false if canceled by progress_callback
 static bool llm_load_tensors(
         llama_model_loader & ml,
@@ -5713,16 +5724,7 @@ static bool llm_load_tensors(
                         continue;
                     }
                     // Owned/malloc'd copies are resident; warm file aliases only.
-                    const auto * dp = (const uint8_t *) cur->data;
-                    bool aliased = false;
-                    for (const auto & mapping : ml.mappings) {
-                        const auto * begin = (const uint8_t *) mapping->addr();
-                        if (dp >= begin && dp < begin + mapping->size()) {
-                            aliased = true;
-                            break;
-                        }
-                    }
-                    if (!aliased) {
+                    if (!llama_mapping_for_data(ml.mappings, cur->data)) {
                         continue;
                     }
                     host_ranges.push_back({ weight->idx, first, last });
@@ -5767,17 +5769,7 @@ static bool llm_load_tensors(
 
     // Read-only check against model.mappings (ml.mappings was moved there above).
     auto tensor_is_file_aliased = [&](const struct ggml_tensor * t) -> bool {
-        if (!keep_ple_mapping || t->data == nullptr) {
-            return false;
-        }
-        const auto * p = (const uint8_t *) t->data;
-        for (const auto & mapping : model.mappings) {
-            const auto * begin = (const uint8_t *) mapping->addr();
-            if (p >= begin && p < begin + mapping->size()) {
-                return true;
-            }
-        }
-        return false;
+        return keep_ple_mapping && llama_mapping_for_data(model.mappings, t->data);
     };
 
     if (!ml.use_mmap || keep_ple_mapping) {
@@ -6103,9 +6095,13 @@ static void llama_kv_prev_tokens(const llama_kv_cache & kv, const llama_batch & 
 
 static constexpr llama_token DSV41_IMAGE_TOKEN_ID = 129264;
 
-static void llama_prefetch_rows(const ggml_tensor * w, const int32_t * ids, int n) {
+static void llama_prefetch_rows(const llama_mmaps & mappings, const ggml_tensor * w, const int32_t * ids, int n) {
 #if defined(__linux__) || defined(__APPLE__)
     if (!w || !w->data || !w->buffer || !ggml_backend_buffer_is_host(w->buffer)) {
+        return;
+    }
+    const auto * mapping = llama_mapping_for_data(mappings, w->data);
+    if (!mapping || mapping->is_anonymous()) {
         return;
     }
     const size_t page = (size_t) sysconf(_SC_PAGESIZE);
@@ -6116,6 +6112,7 @@ static void llama_prefetch_rows(const ggml_tensor * w, const int32_t * ids, int 
         posix_madvise((void *) first, last - first, POSIX_MADV_WILLNEED);
     }
 #else
+    GGML_UNUSED(mappings);
     GGML_UNUSED(w);
     GGML_UNUSED(ids);
     GGML_UNUSED(n);
@@ -6165,7 +6162,7 @@ static void llama_set_engram_rows(llama_context & lctx, const llama_batch & batc
     // the table is read lazily by get_rows, so an untouched row is a synchronous major fault
     // inside the graph; the ids are known here, before it runs, so start the reads now
     const uint32_t il = hp.engram_layer_ids[eg];
-    llama_prefetch_rows(il < model.layers.size() ? model.layers[il].engram_embd : nullptr, idx.data(), (int) idx.size());
+    llama_prefetch_rows(model.mappings, il < model.layers.size() ? model.layers[il].engram_embd : nullptr, idx.data(), (int) idx.size());
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*sizeof(int32_t));
 }
 
@@ -7559,7 +7556,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             hist[pos] = tok_of(i);
         }
 
-        llama_prefetch_rows(lctx.model.tok_embd_per_layer, data, n_tokens * n_heads);
+        llama_prefetch_rows(lctx.model.mappings, lctx.model.tok_embd_per_layer, data, n_tokens * n_heads);
     }
 
     if (lctx.inp_pos_bucket) {
