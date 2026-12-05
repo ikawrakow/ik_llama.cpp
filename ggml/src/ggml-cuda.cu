@@ -96,6 +96,9 @@
 
 #ifdef __linux__
 #include <sys/mman.h>
+#include <thread>
+#include <cerrno>
+#include <cstring>
 #endif
 
 #define IK_PRINT_TIMING 0
@@ -1853,18 +1856,46 @@ static void * ggml_cuda_host_malloc(size_t size) {
         madvise(ptr, size, MADV_HUGEPAGE);
     }
 
-    // prefault the whole region. If the kernel knows how to do this then let it do so.
-    // Might be worth spawning threads to speed up this process on huge allocations.
-    int needs_manual_prefault = 1;
+    // Prefault the whole region. The kernel zeroes every page it hands out, which runs at a few
+    // tens of GB/s per thread, so a single thread needs ~11 s for ~390 GiB. Large regions are split
+    // into 2 MiB-aligned slices prefaulted in parallel (GGML_CUDA_HOST_PREFAULT_THREADS, default:
+    // hardware threads up to 32; 1 = old single-threaded behaviour).
+    // MADV_POPULATE_WRITE serializes inside the kernel (one thread or 32: ~40 GB/s), while touching
+    // one byte per 4 KiB page from several threads faults in parallel (~120 GB/s measured with THP),
+    // so the parallel path always touches.
+    auto prefault = [](char * base, size_t n, bool try_populate) {
+        int needs_manual_prefault = 1;
 #ifdef MADV_POPULATE_WRITE
-    needs_manual_prefault = madvise(ptr, size, MADV_POPULATE_WRITE);
+        if (try_populate) {
+            needs_manual_prefault = madvise(base, n, MADV_POPULATE_WRITE);
+        }
 #endif
-    if (needs_manual_prefault) {
-        char * p = (char *) ptr;
-        for (size_t off = 0; off < size; off += 4096) {
-            p[off] = 0;
+        if (needs_manual_prefault) {
+            for (size_t off = 0; off < n; off += 4096) {
+                base[off] = 0;
+            }
+        }
+    };
+    int n_prefault = 1;
+    if (size >= (size_t(8) << 30)) {
+        const char * e = getenv("GGML_CUDA_HOST_PREFAULT_THREADS");
+        n_prefault = e ? atoi(e) : std::min(32, (int) std::max(1u, std::thread::hardware_concurrency()));
+        n_prefault = std::max(1, n_prefault);
+    }
+    if (n_prefault == 1) {
+        prefault((char *) ptr, size, true);
+    } else {
+        constexpr size_t align = size_t(2) << 20;
+        const size_t slice = ((size + n_prefault - 1)/n_prefault + align - 1) & ~(align - 1);
+        std::vector<std::thread> workers;
+        for (size_t off = 0; off < size; off += slice) {
+            workers.emplace_back(prefault, (char *) ptr + off, std::min(slice, size - off), false);
+        }
+        for (auto & w : workers) {
+            w.join();
         }
     }
+    const auto tim_prefault = ggml_time_us();
 
     cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterPortable);
     if (err != cudaSuccess) {
@@ -1877,7 +1908,8 @@ static void * ggml_cuda_host_malloc(size_t size) {
 
     if (size_GiB > k_warn_limit) {
         auto tim2 = ggml_time_us();
-        GGML_CUDA_LOG_INFO("    done allocating %.2f GiB in %.1f ms\n\n", size_GiB, 1e-3*(tim2-tim1));
+        GGML_CUDA_LOG_INFO("    done allocating %.2f GiB in %.1f ms (prefault %.1f ms with %d threads, cudaHostRegister %.1f ms)\n\n",
+                size_GiB, 1e-3*(tim2-tim1), 1e-3*(tim_prefault-tim1), n_prefault, 1e-3*(tim2-tim_prefault));
     }
     return ptr;
 }
