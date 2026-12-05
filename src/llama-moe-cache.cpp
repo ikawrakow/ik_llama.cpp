@@ -113,6 +113,7 @@ lookup_result lookup(
             result.share_cpu_bias_ids = lookup(share_maps.cpu_bias, cache_backend);
             result.share_ids_ready = result.share_gpu_ids && result.share_cpu_ids &&
                     result.share_gpu_bias_ids && result.share_cpu_bias_ids;
+            result.overlap = result.share_ids_ready;
         }
     }
     ggml_tensor * slot_map = lctx.moe_cache->get_slot_map(il, n_tokens, n_expert_used);
