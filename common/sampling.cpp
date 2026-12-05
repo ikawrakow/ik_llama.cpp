@@ -544,6 +544,237 @@ static bool llama_sampling_greedy_from_logits(
     return params.n_probs == 0 && !grammar_first;
 }
 
+// The greedy shortcut above stops at repetition penalties, and temp > 0 always builds the n_vocab
+// candidates. Two more cases read only the logit row (the other exclusions of
+// llama_sampling_greedy_from_logits() apply to both):
+//   1. temp == 0 with repetition penalties: they change only the window tokens, so their values
+//      are computed as in llama_sampling_prepare_impl() (copies of the window entries) and
+//      written into the logit row for the pick, then restored;
+//   2. temp > 0 with TOP_K as the first sampler that changes the candidates (an inactive DRY may
+//      come first): the chain then sees only the top-k entries, so only those are built, and the
+//      unchanged chain runs on them. Equal logits inside the top-k set or at its boundary would make
+//      the result depend on the order of the full array: then the full path runs.
+// Returns 0 (full path), 1 (case 1) or 2 (case 2, k in k_out).
+static int llama_sampling_from_logits_mode(
+                  const struct common_sampler * ctx_sampling,
+                  const struct llama_context * ctx_cfg,
+                  bool grammar_first,
+                  int n_vocab,
+                  int & k_out) {
+    const common_params_sampling & params = ctx_sampling->params;
+
+    if (ctx_cfg != nullptr || ctx_sampling->elb_states.size() > ctx_sampling->elb_idx ||
+        ctx_sampling->server_biases != nullptr || ctx_sampling->grammar != nullptr ||
+        params.n_probs != 0 || grammar_first) {
+        return 0;
+    }
+    if (ctx_sampling->rbudget != nullptr &&
+        common_reasoning_budget_get_state(ctx_sampling->rbudget) == REASONING_BUDGET_FORCING) {
+        return 0;
+    }
+    const auto & penalty_tokens = params.use_penalty_prompt_tokens ? params.penalty_prompt_tokens : ctx_sampling->prev;
+    const int32_t penalty_last_n = params.penalty_last_n < 0 ? params.n_prev : params.penalty_last_n;
+    if (std::min((int) penalty_tokens.size(), penalty_last_n) >= n_vocab) {
+        return 0; // the window covers the vocabulary: nothing to save
+    }
+    if (params.temp == 0.0f) {
+        return 1;
+    }
+    if (params.temp < 0.0f || params.mirostat != 0 || ctx_sampling->adapt_p_ctx != nullptr) {
+        return 0;
+    }
+    const bool dry_off = params.dry_multiplier == 0.0f || params.dry_base < 1.0f || params.dry_penalty_last_n == 0;
+    for (auto t : params.samplers_sequence) {
+        if (t == llama_sampler_type::DRY && dry_off) {
+            continue;
+        }
+        if (t == llama_sampler_type::TOP_K && params.top_k > 0) {
+            const int k = std::max(params.top_k, std::max(1, params.min_keep));
+            if (k >= n_vocab || k > 1024) {
+                return 0;
+            }
+            k_out = k;
+            return 2;
+        }
+        return 0; // another sampler sees the full array first
+    }
+    return 0;
+}
+
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+// bit mask of the elements of x[0..8) that are > thr
+__attribute__((target("avx2")))
+static int sampling_gt_mask_avx2(const float * x, float thr) {
+    return _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(x), _mm256_set1_ps(thr), _CMP_GT_OQ));
+}
+__attribute__((target("avx2")))
+static int sampling_count_ge_avx2(const float * x, int n, float thr) {
+    const __m256 t = _mm256_set1_ps(thr);
+    int c = 0, i = 0;
+    for (; i + 8 <= n; i += 8) {
+        c += __builtin_popcount(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(x + i), t, _CMP_GE_OQ)));
+    }
+    for (; i < n; ++i) {
+        c += x[i] >= thr;
+    }
+    return c;
+}
+static const bool sampling_has_avx2 = __builtin_cpu_supports("avx2");
+#else
+static int sampling_gt_mask_avx2(const float *, float) { return 0; }
+static int sampling_count_ge_avx2(const float *, int, float) { return 0; }
+static const bool sampling_has_avx2 = false;
+#endif
+
+// The k largest logits in descending order; false if the set or its order is not unique (equal
+// values inside the set or at its boundary) or its smallest value is not finite
+static bool sampling_top_k_from_logits(const float * x, int n, int k, std::vector<std::pair<float, int>> & heap) {
+    heap.clear();
+    if (k <= 0 || k >= n) {
+        return false;
+    }
+    auto cmp = [](const std::pair<float, int> & a, const std::pair<float, int> & b) { return a.first > b.first; }; // min-heap
+    for (int i = 0; i < k; ++i) {
+        heap.push_back({ x[i], i });
+    }
+    std::make_heap(heap.begin(), heap.end(), cmp);
+    float thr = heap.front().first;
+    auto offer = [&](int i) {
+        if (x[i] > thr) {
+            std::pop_heap(heap.begin(), heap.end(), cmp);
+            heap.back() = { x[i], i };
+            std::push_heap(heap.begin(), heap.end(), cmp);
+            thr = heap.front().first;
+        }
+    };
+    int i = k;
+    if (sampling_has_avx2) {
+        for (; i < n && (i & 7); ++i) {
+            offer(i);
+        }
+        for (; i + 8 <= n; i += 8) {
+            for (int m = sampling_gt_mask_avx2(x + i, thr); m; m &= m - 1) {
+                offer(i + __builtin_ctz(m));
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        offer(i);
+    }
+    std::sort(heap.begin(), heap.end(), cmp); // descending
+    for (int j = 1; j < k; ++j) {
+        if (!(heap[j - 1].first > heap[j].first)) {
+            return false;
+        }
+    }
+    const float kth = heap[k - 1].first;
+    if (!std::isfinite(kth)) {
+        return false;
+    }
+    int cnt = 0;
+    if (sampling_has_avx2) {
+        cnt = sampling_count_ge_avx2(x, n, kth);
+    } else {
+        for (int j = 0; j < n; ++j) {
+            cnt += x[j] >= kth;
+        }
+    }
+    return cnt == k;
+}
+
+// Repetition penalties of llama_sampling_prepare_impl() on the window tokens, written into the logit
+// row; the original values go to `saved` (restore in reverse order). The newline token keeps its
+// logit when penalize_nl is off.
+static void sampling_penalize_logits(struct common_sampler * ctx_sampling, struct llama_context * ctx_main,
+        float * logits, int n_vocab, std::vector<std::pair<llama_token, float>> & saved) {
+    const common_params_sampling & params = ctx_sampling->params;
+    if (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f) {
+        return;
+    }
+    const auto & penalty_tokens = params.use_penalty_prompt_tokens ? params.penalty_prompt_tokens : ctx_sampling->prev;
+    const int32_t penalty_last_n = params.penalty_last_n < 0 ? params.n_prev : params.penalty_last_n;
+    const int n_used = std::min((int) penalty_tokens.size(), penalty_last_n);
+    if (n_used <= 0) {
+        return;
+    }
+    const llama_token * last_tokens = penalty_tokens.data() + penalty_tokens.size() - n_used;
+    auto & pen = ctx_sampling->fast_pen;
+    pen.clear();
+    for (int i = 0; i < n_used; ++i) {
+        if (last_tokens[i] >= 0 && last_tokens[i] < n_vocab) {
+            pen.push_back(llama_token_data{ last_tokens[i], logits[last_tokens[i]], 0.0f });
+        }
+    }
+    llama_token_data_array pen_p = { pen.data(), pen.size(), false };
+    llama_sample_repetition_penalties(ctx_main, &pen_p, last_tokens, n_used,
+            params.penalty_repeat, params.penalty_freq, params.penalty_present);
+    const llama_token nl_token = params.penalize_nl ? LLAMA_TOKEN_NULL : llama_token_nl(llama_get_model(ctx_main));
+    for (const auto & td : pen) { // a repeated token has one entry per occurrence, all with the same value
+        if (td.id != nl_token) {
+            saved.push_back({ td.id, logits[td.id] });
+            logits[td.id] = td.logit;
+        }
+    }
+}
+
+// Cases 1 and 2 of llama_sampling_from_logits_mode(). Returns false, with the logit row as it was,
+// when case 2 finds no unique top-k set.
+static bool llama_sampling_sample_from_logits(
+                  struct common_sampler * ctx_sampling,
+                  struct llama_context * ctx_main,
+                  const int idx,
+                  int mode,
+                  int k,
+                  llama_token & id) {
+    const common_params_sampling & params = ctx_sampling->params;
+    const int n_vocab = llama_n_vocab(llama_get_model(ctx_main));
+    float * logits = llama_get_logits_ith(ctx_main, idx);
+
+    // the logit bias stays in the row, as llama_sampling_prepare_impl() leaves it; the penalties
+    // are restored. Both are undone exactly if the full path has to run instead.
+    auto & saved = ctx_sampling->fast_saved;
+    saved.clear();
+    for (auto it = params.logit_bias.begin(); it != params.logit_bias.end(); it++) {
+        saved.push_back({ it->first, logits[it->first] });
+        logits[it->first] += it->second;
+    }
+    const size_t n_bias = saved.size();
+    sampling_penalize_logits(ctx_sampling, ctx_main, logits, n_vocab, saved);
+    auto restore = [&](size_t keep) {
+        for (size_t j = saved.size(); j-- > keep; ) {
+            logits[saved[j].first] = saved[j].second;
+        }
+        saved.resize(keep);
+    };
+
+    auto & cur = ctx_sampling->cur;
+    if (mode == 1) {
+        id = llama_sample_token_greedy_logits(ctx_main, logits, n_vocab);
+        cur.assign(1, llama_token_data{ id, logits[id], 0.0f });
+        restore(n_bias);
+        ctx_sampling->cur_p = { cur.data(), cur.size(), false };
+        ctx_sampling->n_valid = 0;
+        return true;
+    }
+
+    auto & top = ctx_sampling->fast_top;
+    if (!sampling_top_k_from_logits(logits, n_vocab, k, top)) {
+        restore(0);
+        return false;
+    }
+    cur.resize(top.size());
+    for (size_t j = 0; j < top.size(); ++j) {
+        cur[j] = llama_token_data{ top[j].second, top[j].first, 0.0f };
+    }
+    restore(n_bias);
+    ctx_sampling->cur_p = { cur.data(), cur.size(), false };
+    llama_token_data_array & cur_p = ctx_sampling->cur_p;
+    sampler_queue(ctx_main, params, ctx_sampling, cur_p, std::max(1, params.min_keep));
+    id = llama_sample_token_with_rng(ctx_main, &cur_p, ctx_sampling->rng);
+    ctx_sampling->n_valid = cur_p.size;
+    return true;
+}
+
 static llama_token llama_sampling_sample_impl(
                   struct common_sampler * ctx_sampling,
                   struct llama_context * ctx_main,
@@ -566,6 +797,16 @@ static llama_token llama_sampling_sample_impl(
         ctx_sampling->cur_p = { ctx_sampling->cur.data(), ctx_sampling->cur.size(), false };
 
         return id;
+    }
+
+    {
+        int k = 0;
+        const int mode = llama_sampling_from_logits_mode(ctx_sampling, ctx_cfg, grammar_first,
+                llama_n_vocab(llama_get_model(ctx_main)), k);
+        llama_token id = 0;
+        if (mode != 0 && llama_sampling_sample_from_logits(ctx_sampling, ctx_main, idx, mode, k, id)) {
+            return id;
+        }
     }
 
     std::vector<float> original_logits;
