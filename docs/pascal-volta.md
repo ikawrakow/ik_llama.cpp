@@ -155,7 +155,7 @@ runs on the CPU.
 
 q8_KV has no conversion to f16. See [What does not work](#what-does-not-work).
 
-`GGML_CUDA_FA_ALL_QUANTS=ON` changes the vec_f32 type list at head sizes 64 and 128. Builds with this option
+`GGML_CUDA_FA_ALL_QUANTS=ON` changes the vec_f32 type list at head sizes 64, 128 and 256. Builds with this option
 were not checked.
 
 ### When FA runs on the CPU
