@@ -537,6 +537,7 @@ struct llama_context {
 
         struct capture_state {
             std::vector<int32_t> layer_ids;
+            bool attn_input = false;
             std::vector<std::vector<float>> layer_rows;
             struct capture_chunk {
                 int32_t row_offset = 0;

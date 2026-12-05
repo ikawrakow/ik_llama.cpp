@@ -10044,6 +10044,7 @@ struct llama_context * llama_init_from_model(
     // this is necessary due to kv_self.n being padded later during inference
     cparams.n_ctx            = GGML_PAD(cparams.n_ctx, llama_kv_cache::get_padding(cparams.flash_attn));
 
+    int32_t dflash_rows = 0;
     if (llm_arch_is_dflash_family(model->arch)) {
         const int32_t query_capacity = cparams.dflash_query_capacity > 0
                 ? cparams.dflash_query_capacity
@@ -10053,6 +10054,7 @@ struct llama_context * llama_init_from_model(
         const int32_t physical_cross_ctx = model->dflash_swa_compress_cross_ctx(
                 logical_cross_ctx, cparams.swa_compress);
         ctx->dflash.visible_cross_ctx = physical_cross_ctx;
+        dflash_rows = query_capacity;
         LLAMA_LOG_INFO("%s: DFlash context logical_cross_ctx=%d physical_cross_ctx=%d query_capacity=%d window=%u\n",
                 __func__, logical_cross_ctx, physical_cross_ctx, query_capacity, model->hparams.n_swa);
     }
@@ -10069,6 +10071,9 @@ struct llama_context * llama_init_from_model(
     }
 
     cparams.n_ubatch         = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+    if (cparams.n_ubatch < (uint32_t) dflash_rows) {
+        cparams.n_ubatch = std::min(cparams.n_batch, (uint32_t) dflash_rows);
+    }
 
     cparams.n_ctx_orig_yarn  = params.yarn_orig_ctx    != 0 ? params.yarn_orig_ctx    :
                                hparams.n_ctx_orig_yarn != 0 ? hparams.n_ctx_orig_yarn :
