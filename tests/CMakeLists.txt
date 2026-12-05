@@ -238,3 +238,14 @@ target_include_directories(test-moe-cache-shares PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/ggml/include)
 add_test(NAME test-moe-cache-shares COMMAND $<TARGET_FILE:test-moe-cache-shares>)
+
+# Model fixtures are generated explicitly; ordinary builds need no Python packages.
+llama_build(test-qwen4-parallel.cpp)
+set(LLAMA_QWEN4_FIXTURE_DIR "" CACHE PATH "Directory containing generated Qwen4 regression GGUFs")
+if (LLAMA_QWEN4_FIXTURE_DIR)
+    foreach(kind dense moe)
+        llama_test(test-qwen4-parallel NAME test-qwen4-parallel-${kind}
+            LABEL qwen4
+            ARGS ${LLAMA_QWEN4_FIXTURE_DIR}/tiny-qwen4-${kind}-ple.gguf)
+    endforeach()
+endif()
