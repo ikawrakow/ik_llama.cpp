@@ -25808,7 +25808,7 @@ static int ggml_compute_forward_ssm_conv_f32(
 
 // Mamba-2 layout: s = conv_x {d_conv - 1 + n_t, d_inner, n_s}, c = conv1d.weight.
 // Ported from upstream llama.cpp (ggml/src/ggml-cpu/ops.cpp).
-// Now also used for the Inkling2 convolutiuon with delta
+// Now also used for the Inkling2 convolution with delta
 static int ggml_compute_forward_ssm_conv_m2_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst, int node, const struct ggml_cgraph * cgraph) {
