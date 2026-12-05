@@ -743,6 +743,7 @@ static ggml_tensor * build_hc_pre(
     }
     auto flat = ggml_reshape_2d(ctx0, x, n_embd * hc, nt);
     auto normed = ggml_rms_norm(ctx0, flat, norm_rms_eps);
+    normed->op_params[1] = 1; // only consumed by the mixes mul_mat below -> the CUDA backend may fuse both
     cb(normed, "hc_pre", il);
     auto mixes  = ggml_mul_mat(ctx0, hc_fn, normed);
     cb(mixes, "hc_pre_mixes", il);
