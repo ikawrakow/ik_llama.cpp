@@ -14,6 +14,7 @@
 #include "fattn-new-mma.cuh"
 #include "fattn.cuh"
 #include "dsa_attn.cuh"
+#include "convert.cuh"
 
 #include <cstdint>
 
@@ -34,6 +35,17 @@ static inline bool is_pascal_mla_absorbed_decode(const ggml_tensor * Q, const gg
 // Pascal has no other kernel for head size 512 (the Gemma-4 global layers), in prefill or decode.
 static inline bool is_pascal_hs512(const int cc, const ggml_tensor * K, const ggml_tensor * V) {
     return cc >= CC_PASCAL && cc < CC_VOLTA && K->ne[0] == 512 && V->ne[0] == 512;
+}
+
+// The decode fallback converts K and V to f16 before the launch. Q8_KV has no converter.
+static inline bool is_tile_f32_decode_supported(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if ((K->type != GGML_TYPE_F16 && !ggml_get_to_fp16_cuda(K->type)) ||
+        (V->type != GGML_TYPE_F16 && !ggml_get_to_fp16_cuda(V->type))) {
+        return false;
+    }
+    return ggml_cuda_fattn_tile_f32_is_supported(ctx, dst);
 }
 
 static __global__ void k_index_to_mask(const int * __restrict__ idx, half * __restrict__ mask, const int n_idx, const int s1, const int n_kv) {
@@ -128,7 +140,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
     if (!fast_fp16_available(cc)) {
-        if (Q->ne[1] <= 8) {
+        if (Q->ne[1] <= 8 && ggml_cuda_fattn_vec_f32_is_supported(ctx, dst)) {
             ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
         } else {
             ggml_cuda_flash_attn_ext_tile_f32(ctx, dst);
@@ -153,7 +165,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 // denominator and the P*V product in fp16, flipping ~3-4% of decode top-1 tokens
                 // vs fp32 (llama.cpp#25593). Decode is bandwidth-bound on P100 so vec_f32 is free.
                 if (cc == CC_PASCAL) {
-                    ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
+                    // vec_f32 has instances for a few K/V types only. tile_f32 converts K and V to f16 before the launch.
+                    if (ggml_cuda_fattn_vec_f32_is_supported(ctx, dst)) {
+                        ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
+                    } else {
+                        ggml_cuda_flash_attn_ext_tile_f32(ctx, dst);
+                    }
                 } else {
                     ggml_cuda_flash_attn_ext_vec_f16(ctx, dst);
                 }
@@ -165,7 +182,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 ggml_cuda_flash_attn_ext_tile_f16(ctx, dst);
             }
         } else {
-            if (Q->ne[1] <= 8) {
+            if (Q->ne[1] <= 8 && ggml_cuda_fattn_vec_f32_is_supported(ctx, dst)) {
                 ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
             } else {
                 ggml_cuda_flash_attn_ext_tile_f32(ctx, dst);
@@ -265,7 +282,7 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
 
     if (!fast_fp16_available(cc)) {
         if (Q->ne[1] <= 8) {
-            return ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);
+            return ggml_cuda_fattn_vec_f32_is_supported(ctx, dst) || is_tile_f32_decode_supported(ctx, dst);
         } else {
             return ggml_cuda_fattn_tile_f32_is_supported(ctx, dst);
         }
@@ -278,7 +295,7 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
         if (precision == GGML_PREC_DEFAULT) {
             if (Q->ne[1] <= 8) {
                 if (cc == CC_PASCAL) {
-                    return ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);
+                    return ggml_cuda_fattn_vec_f32_is_supported(ctx, dst) || is_tile_f32_decode_supported(ctx, dst);
                 }
                 return ggml_cuda_fattn_vec_f16_is_supported(ctx, dst);
             } else if (Q->ne[0] == 256) {
@@ -288,7 +305,7 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
             }
         } else {
             if (Q->ne[1] <= 8) {
-                return ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);
+                return ggml_cuda_fattn_vec_f32_is_supported(ctx, dst) || is_tile_f32_decode_supported(ctx, dst);
             } else {
                 return ggml_cuda_fattn_tile_f32_is_supported(ctx, dst);
             }
