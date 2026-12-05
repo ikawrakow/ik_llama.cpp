@@ -4,6 +4,7 @@
 #include "llama-hparams.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <tuple>
 #include <vector>
@@ -23,6 +24,41 @@ inline bool mark_share_lookup_boundary(ggml_tensor * lookup) {
     lookup->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
     return true;
 }
+
+// Marks a (non-null) graph op as the start of a new scheduler split.
+inline void mark_share_split_start(ggml_tensor * t) {
+    t->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
+}
+
+// Overlap of the cached GPU experts with the CPU experts of a share-split MoE layer.
+// On by default; LLAMA_MOE_OVERLAP=0 turns it off.
+inline bool overlap_enabled() {
+    static const bool on = [] { const char * e = getenv("LLAMA_MOE_OVERLAP"); return !(e && atoi(e) == 0); }();
+    return on;
+}
+
+// Shared expert of a share-split layer inside the overlap window: queued in the GPU expert split, so it runs on
+// the GPU while the CPU computes its experts. On by default (only acts when the overlap is active);
+// LLAMA_MOE_SHEXP_EARLY=0 keeps the shared expert after the merge as before.
+inline bool shexp_early_enabled() {
+    static const bool on = [] { const char * e = getenv("LLAMA_MOE_SHEXP_EARLY"); return !(e && atoi(e) == 0); }();
+    return on;
+}
+
+// Independent GPU work (the shared expert) that a model builder hands to llm_build_moe_ffn. The overlap
+// path expands it right after the cached GPU experts and clears it; every other path ignores it and the
+// builder expands it as before. Graph building is single threaded per context.
+inline ggml_tensor *& overlap_extra() {
+    static thread_local ggml_tensor * t = nullptr;
+    return t;
+}
+
+struct overlap_extra_scope {
+    explicit overlap_extra_scope(ggml_tensor * t) { overlap_extra() = t; }
+    ~overlap_extra_scope() { overlap_extra() = nullptr; }
+    overlap_extra_scope(const overlap_extra_scope &) = delete;
+    overlap_extra_scope & operator=(const overlap_extra_scope &) = delete;
+};
 
 inline bool share_ops_eligible(ggml_backend_t gpu_backend, ggml_backend_t cpu_backend,
         const std::vector<ggml_tensor *> & host_ops, const std::vector<ggml_tensor *> & cached_ops) {
