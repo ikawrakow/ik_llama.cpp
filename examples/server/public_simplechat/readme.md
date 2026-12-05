@@ -218,9 +218,9 @@ some extent in a simple crude way. You may also want to control the context size
 server loads ai-model, on the server end.
 
 
-Sometimes the browser may be stuborn with caching of the file, so your updates to html/css/js
+Sometimes the browser may be stubborn with caching of the file, so your updates to html/css/js
 may not be visible. Also remember that just refreshing/reloading page in browser or for that
-matter clearing site data, dont directly override site caching in all cases. Worst case you may
+matter clearing site data, don't directly override site caching in all cases. Worst case you may
 have to change port. Or in dev tools of browser, you may be able to disable caching fully.
 
 
@@ -245,7 +245,7 @@ mess with things beyond the next question/request/query, in some ways. The trim 
 option also tries to help avoid issues with garbage in the context to an extent.
 
 Set max_tokens to 1024, so that a relatively large previous response doesn't eat up the space
-available wrt next query-response. However dont forget that the server when started should
+available wrt next query-response. However don't forget that the server when started should
 also be started with a model context size of 1k or more, to be on safe side.
 
   The /completions endpoint of examples/server doesn't take max_tokens, instead it takes the

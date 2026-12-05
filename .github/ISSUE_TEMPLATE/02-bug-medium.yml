@@ -1,5 +1,5 @@
 name: Medium Severity Bug
-description: Used to report medium severity bugs in llama.cpp (e.g. Malfunctioning Features but generally still useable)
+description: Used to report medium severity bugs in llama.cpp (e.g. Malfunctioning Features but generally still usable)
 title: "Bug: "
 labels: ["bug-unconfirmed", "medium severity"]
 body:

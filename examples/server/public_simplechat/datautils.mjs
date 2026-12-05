@@ -105,8 +105,8 @@ export function trim_repeat_garbage_at_end_loop(sIn, maxSubL, maxMatchLenThresho
  * end or not. This allows to filter garbage at the end, including even if there are certain
  * kind of small variations in the repeated text wrt position of seen chars.
  *
- * Allow the garbage to contain upto maxUniq chars, but at the same time ensure that
- * a given type of char ie numerals or alphabets or other types dont cross the specified
+ * Allow the garbage to contain up to maxUniq chars, but at the same time ensure that
+ * a given type of char ie numerals or alphabets or other types don't cross the specified
  * maxType limit. This allows intermixed text garbage to be identified and trimmed.
  *
  * ALERT: This is not perfect and only provides a rough garbage identification logic.

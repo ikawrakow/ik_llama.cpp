@@ -45,7 +45,7 @@ int main(int argc, char *argv[]) {
     // usage: test-jinja [-py] [filter_regex]
     //  -py : enable python mode (use python jinja2 for rendering expected output)
     //        only use this for cross-checking, not for correctness
-    //        note: the implementation of this flag is basic, only intented to be used by maintainers
+    //        note: the implementation of this flag is basic, only intended to be used by maintainers
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
