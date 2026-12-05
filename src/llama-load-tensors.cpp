@@ -4282,6 +4282,24 @@ bool create_tensors_helper::create_deepseek4_tensors(const LLM_TN & tn) {
         return use_mmap_buffer;
     }
 
+    // unsloth's ple.* layout keeps every engram layer's table in one per_layer_token_embd; the bucket
+    // offsets run on across the layers, so each engram layer indexes the whole shared table directly.
+    // Like engram_embd it is hash-indexed and huge: keep it in the input (host) context.
+    ggml_tensor * engram_shared_table = nullptr;
+    if (model.arch == LLM_ARCH_DEEPSEEK41 && model.engram_ple_layout) {
+        engram_shared_table = create_tensor_from_meta(ctx_input, "per_layer_token_embd.weight");
+        uint64_t rows_needed = 0;
+        for (size_t k = 0; k < model.engram_offsets.size(); ++k) {
+            rows_needed = std::max<uint64_t>(rows_needed, model.engram_offsets[k] + model.engram_primes[k]);
+        }
+        if (engram_shared_table->ne[0] != (int64_t) hparams.engram_key_length ||
+            (uint64_t) engram_shared_table->ne[1] < rows_needed || rows_needed > (uint64_t) INT32_MAX + 1) {
+            throw std::runtime_error(format("per_layer_token_embd is [%lld, %lld], the engram metadata needs [%u, %llu]",
+                (long long) engram_shared_table->ne[0], (long long) engram_shared_table->ne[1],
+                hparams.engram_key_length, (unsigned long long) rows_needed));
+        }
+    }
+
     for (int i = 0; i < n_layer; ++i) {
         ggml_context * ctx_split = ctx_for_layer_split(i);
         auto & layer = model.layers[i];
@@ -4371,11 +4389,24 @@ bool create_tensors_helper::create_deepseek4_tensors(const LLM_TN & tn) {
 
         // the engram table is hash-indexed and tens of GB: keep it in the input (host) context
         // so -ngl never moves it off the file mapping
-        layer.engram_embd = create_tensor_from_meta(ctx_input, format("blk.%d.engram_embd.weight", i), llama_model_loader::TENSOR_NOT_REQUIRED);
-        if (layer.engram_embd) {
-            layer.engram_wkv = create_tensor_from_meta(ctx_split, format("blk.%d.engram_wkv.weight", i));
-            layer.engram_k   = create_tensor_from_meta(ctx_split, format("blk.%d.engram_k.weight", i));
-            layer.engram_q   = create_tensor_from_meta(ctx_split, format("blk.%d.engram_q.weight", i));
+        if (engram_shared_table != nullptr) {
+            // ple.* layout: engram layers come from the metadata, all share one table, engram_kv is
+            // engram_wkv under another name and engram_gate is the stored product engram_q * engram_k
+            if (hparams.engram_index((uint32_t) i) >= 0) {
+                layer.engram_embd = engram_shared_table;
+                layer.engram_wkv  = create_tensor_from_meta(ctx_split, pick_tensor_name({
+                    format("blk.%d.engram_kv.weight",  i),
+                    format("blk.%d.engram_wkv.weight", i),
+                }));
+                layer.engram_gate = create_tensor_from_meta(ctx_split, format("blk.%d.engram_gate.weight", i));
+            }
+        } else {
+            layer.engram_embd = create_tensor_from_meta(ctx_input, format("blk.%d.engram_embd.weight", i), llama_model_loader::TENSOR_NOT_REQUIRED);
+            if (layer.engram_embd) {
+                layer.engram_wkv = create_tensor_from_meta(ctx_split, format("blk.%d.engram_wkv.weight", i));
+                layer.engram_k   = create_tensor_from_meta(ctx_split, format("blk.%d.engram_k.weight", i));
+                layer.engram_q   = create_tensor_from_meta(ctx_split, format("blk.%d.engram_q.weight", i));
+            }
         }
 
     }

@@ -273,6 +273,7 @@ enum llm_kv {
     LLM_KV_ENGRAM_OFFSETS,
     LLM_KV_ENGRAM_TOKEN_MAP,
     LLM_KV_ENGRAM_PAD_ID,
+    LLM_KV_ENGRAM_PAD_TOKEN_ID,
     LLM_KV_CANDIDATE_SOURCE_LAYER,
     LLM_KV_CANDIDATE_BLOCK_SIZE,
     LLM_KV_CANDIDATE_TOPK_BLOCKS,
@@ -527,6 +528,8 @@ enum llm_tensor {
     LLM_TENSOR_ENGRAM_K,
     LLM_TENSOR_ENGRAM_Q,
     LLM_TENSOR_ENGRAM_WKV,
+    LLM_TENSOR_ENGRAM_KV,   // engram_wkv as unsloth's ple.* GGUFs name it
+    LLM_TENSOR_ENGRAM_GATE, // engram_q * engram_k, stored fused in the ple.* layout
     LLM_TENSOR_HC_HEAD_BASE,
     LLM_TENSOR_HC_HEAD_FN,
     LLM_TENSOR_HC_HEAD_SCALE,

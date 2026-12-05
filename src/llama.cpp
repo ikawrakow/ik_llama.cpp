@@ -4625,6 +4625,10 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             ow_size += size;
             continue;
         }
+        if (model.arch == LLM_ARCH_DEEPSEEK41 && name == "per_layer_token_embd.weight") {
+            // ple.* layout: the shared Engram table, host-resident and read by get_rows like engram_embd
+            continue;
+        }
         if (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_RAON1_NANO) {
             if (name == "per_layer_token_embd.weight" ||
                 name == "per_layer_model_proj.weight" ||
