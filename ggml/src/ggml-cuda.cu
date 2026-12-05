@@ -174,6 +174,7 @@ int ggml_cuda_get_device() {
     return id;
 }
 
+#ifdef GGML_USE_HIPBLAS
 static bool ggml_cuda_unified_memory_enabled(int device) {
     static const bool env_enabled = getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") != nullptr;
     if (env_enabled) {
@@ -194,6 +195,7 @@ static bool ggml_cuda_unified_memory_enabled(int device) {
     return false;
 #endif // defined(GGML_USE_HIPBLAS)
 }
+#endif // GGML_USE_HIPBLAS
 
 cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
