@@ -3107,9 +3107,8 @@ static llama_pos llama_kv_cache_seq_pos_min(const struct llama_kv_cache & cache,
     llama_pos result = -1;
 
     for (uint32_t i = 0; i < cache.size; ++i) {
-        if (cache.cells[i].has_seq_id(seq_id)) {
+        if (cache.cells[i].has_seq_id(seq_id) && (result < 0 || cache.cells[i].pos < result)) {
             result = cache.cells[i].pos;
-            break;
         }
     }
 
@@ -12868,6 +12867,48 @@ struct llama_data_read {
         }
     }
 
+    // A partial restore carries no K/V, so keep the sequence's own cells instead of allocating new ones
+    bool read_kv_cache_meta_partial_keep(struct llama_context * ctx, uint32_t cell_count, llama_seq_id dest_seq_id) {
+        struct llama_kv_cache & kv_self = ctx->kv_self;
+        if (cell_count > kv_self.size) {
+            LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
+            return false;
+        }
+        std::vector<llama_pos> saved(cell_count);
+        for (uint32_t i = 0; i < cell_count; ++i) {
+            uint32_t n_seq_id;
+            read_to(&saved[i], sizeof(saved[i]));
+            read_to(&n_seq_id, sizeof(n_seq_id));
+            if (n_seq_id != 0) {
+                LLAMA_LOG_ERROR("%s: invalid seq_id-agnostic kv cell\n", __func__);
+                return false;
+            }
+        }
+        if (cell_count == 0) {
+            llama_kv_cache_seq_rm(kv_self, dest_seq_id, -1, -1);
+            return true;
+        }
+        std::unordered_set<llama_pos> have;
+        llama_pos max_saved = saved[0];
+        for (uint32_t i = 0; i < kv_self.size; ++i) {
+            if (kv_self.cells[i].has_seq_id(dest_seq_id)) {
+                have.insert(kv_self.cells[i].pos);
+            }
+        }
+        for (auto pos : saved) {
+            max_saved = std::max(max_saved, pos);
+            if (!have.count(pos)) {
+                LLAMA_LOG_WARN("%s: seq %d has no cell at saved position %d; refusing partial restore\n", __func__, dest_seq_id, pos);
+                return false;
+            }
+        }
+        if (!llama_kv_cache_seq_rm(kv_self, dest_seq_id, max_saved + 1, -1)) {
+            LLAMA_LOG_WARN("%s: could not drop seq %d cells past %d; refusing partial restore\n", __func__, dest_seq_id, max_saved);
+            return false;
+        }
+        return true;
+    }
+
     bool read_kv_cache_meta(struct llama_context * ctx, uint32_t cell_count, llama_seq_id dest_seq_id = -1) {
         struct llama_kv_cache & kv_self = ctx->kv_self;
 
@@ -13735,7 +13776,9 @@ struct llama_data_read {
         }
 
         // scalars before rows: they set the placement offset, and seq_rm inside meta resets head_swa
-        bool res = read_kv_cache_meta(ctx, cell_count, seq_id);
+        const bool partial_keep = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 && seq_id != -1 && !compact_blob;
+        bool res = partial_keep ? read_kv_cache_meta_partial_keep(ctx, cell_count, seq_id)
+                                : read_kv_cache_meta(ctx, cell_count, seq_id);
         if (res && compact_blob) {
             kv_self.pos_base_swa = restore_pos_base;
             kv_self.head_swa     = restore_head_swa;
