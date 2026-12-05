@@ -4,6 +4,7 @@
 #include "llama-hparams.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <tuple>
 #include <vector>
@@ -22,6 +23,25 @@ inline bool mark_share_lookup_boundary(ggml_tensor * lookup) {
     if (!lookup || lookup->op != GGML_OP_GET_ROWS) return false;
     lookup->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
     return true;
+}
+
+// Marks a (non-null) graph op as the start of a new scheduler split.
+inline void mark_share_split_start(ggml_tensor * t) {
+    t->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
+}
+
+// Overlap of the cached GPU experts with the CPU experts of a share-split MoE layer.
+// On by default; LLAMA_MOE_OVERLAP=0 turns it off.
+inline bool overlap_enabled() {
+    static const bool on = [] { const char * e = getenv("LLAMA_MOE_OVERLAP"); return !(e && atoi(e) == 0); }();
+    return on;
+}
+
+// Expert-bias map lookups of the overlap path are only built for layers that have expert biases.
+// On by default; LLAMA_MOE_SKIP_BIAS_MAPS=0 builds them unconditionally as before (A/B comparisons).
+inline bool skip_bias_maps_enabled() {
+    static const bool on = [] { const char * e = getenv("LLAMA_MOE_SKIP_BIAS_MAPS"); return !(e && atoi(e) == 0); }();
+    return on;
 }
 
 inline bool share_ops_eligible(ggml_backend_t gpu_backend, ggml_backend_t cpu_backend,
