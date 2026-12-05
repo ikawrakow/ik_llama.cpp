@@ -13,6 +13,9 @@
 #include <string>
 #include <vector>
 #include <set>
+#include <atomic>
+#include <mutex>
+#include <map>
 #include <array>
 #include <chrono>
 #include <barrier>
@@ -1214,6 +1217,15 @@ struct ggml_backend_sched {
     int n_copies;
     int cur_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
+    // MoE overlap: one event per backend for the CPU-input pre-copy, owned by this scheduler
+    // (created on first use, freed in ggml_backend_sched_free before the backends go away)
+    ggml_backend_event_t ovl_events[GGML_SCHED_MAX_BACKENDS];
+    // LLAMA_MOE_ASYNC_JOIN: events after deferred host->device input copies (see ggml_backend_sched_defer_input_sync)
+    ggml_backend_event_t join_events[GGML_SCHED_MAX_BACKENDS];
+    bool join_pending[GGML_SCHED_MAX_BACKENDS];
+    // capability guard (ASYNC_JOIN, MoE lazy upload): topology of the graph being computed
+    int  topo_gpu_backends;  // distinct non-CPU backends that own at least one split
+    bool topo_parallel;      // the parallel split loops (-sm graph with reduce) run this graph
     struct ggml_tensor * graph_inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_graph_inputs;
 
@@ -2104,9 +2116,56 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+static bool ggml_backend_sched_async_join_enabled() {
+    // only tested together with LLAMA_MOE_DIRECT_IDS, so it requires that switch as well
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MOE_ASYNC_JOIN");
+        const char * d = getenv("LLAMA_MOE_DIRECT_IDS");
+        return e && atoi(e) != 0 && d && atoi(d) != 0;
+    }();
+    return on;
+}
+
+// Wait for deferred input copies (LLAMA_MOE_ASYNC_JOIN) before the host may overwrite CPU-backend data.
+// skip: a backend whose stream orders the following work anyway (nullptr = wait for all).
+static void ggml_backend_sched_wait_join(ggml_backend_sched_t sched, ggml_backend_t skip = nullptr) {
+    for (int b = 0; b < sched->n_backends; ++b) {
+        if (!sched->join_pending[b] || sched->backends[b] == skip) continue;
+        ggml_backend_event_synchronize(sched->join_events[b]);
+        sched->join_pending[b] = false;
+    }
+}
+
+// Decided from the splits of the graph being computed, not from the visible devices.
+bool ggml_backend_sched_single_gpu_sequential(ggml_backend_sched_t sched) {
+    return sched && !sched->topo_parallel && sched->topo_gpu_backends <= 1;
+}
+
+bool ggml_backend_sched_defer_input_sync(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    if (!sched || !backend || !ggml_backend_sched_async_join_enabled()) return false;
+    if (!ggml_backend_sched_single_gpu_sequential(sched)) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            fprintf(stderr, "%s: LLAMA_MOE_ASYNC_JOIN inactive: %d GPU backends in use%s; normal sync\n", __func__,
+                    sched->topo_gpu_backends, sched->topo_parallel ? ", parallel split loops" : "");
+        }
+        return false;
+    }
+    const int b = ggml_backend_sched_backend_id(sched, backend);
+    if (b < 0) return false;
+    if (!sched->join_events[b]) {
+        sched->join_events[b] = ggml_backend_event_new(backend);
+        if (!sched->join_events[b]) return false;
+    }
+    ggml_backend_event_record(sched->join_events[b]);
+    sched->join_pending[b] = true;
+    return true;
+}
+
 static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_backend_sched_split * split, std::array<bool, GGML_SCHED_MAX_BACKENDS> & needs_sync,
         std::vector<int32_t> & ids, std::vector<uint32_t> & unique_ids, ggml_tensor * last_ids_tensor) {
     if (split->n_inputs < 1) return true;
+    if (ggml_backend_is_cpu(sched->backends[split->backend_id])) ggml_backend_sched_wait_join(sched);
     constexpr bool k_set_sync = false;
     int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2346,7 +2405,52 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
     return false;
 }
 
+// LLAMA_MOE_LAZY (DMA mode "phase"): > 0 while a CPU split computes. Read by the MoE cache upload worker to keep
+// expert uploads out of the CPU phases. Not in ggml-backend.h on purpose (experimental); the reader declares it.
+// Activity counter (> 0 while any CPU split of any scheduler computes) plus the wall time of the union of these
+// phases: overlapping CPU splits (several schedulers/contexts) count once. Transitions 0->1 / 1->0 and the time
+// snapshot are taken under one mutex, so a reader sees a consistent value including a still open phase.
+static std::atomic<int> g_sched_cpu_busy{0};
+static std::mutex       g_sched_cpu_phase_mu;
+static int              g_sched_cpu_phase_active = 0;   // guarded by g_sched_cpu_phase_mu
+static int64_t          g_sched_cpu_phase_open_us = 0;  // start of the open union interval
+static int64_t          g_sched_cpu_phase_total_us = 0; // closed union intervals
+GGML_API int ggml_backend_sched_cpu_busy(void);
+GGML_API int64_t ggml_backend_sched_cpu_busy_us(void);
+int ggml_backend_sched_cpu_busy(void) { return g_sched_cpu_busy.load(std::memory_order_acquire) > 0; }
+int64_t ggml_backend_sched_cpu_busy_us(void) {
+    std::lock_guard<std::mutex> lk(g_sched_cpu_phase_mu);
+    return g_sched_cpu_phase_total_us + (g_sched_cpu_phase_active > 0 ? ggml_time_us() - g_sched_cpu_phase_open_us : 0);
+}
+
+namespace {
+// The CPU backend computes synchronously (ggml_backend_cpu_graph_compute -> ggml_graph_compute blocks), so the
+// guard around ggml_backend_sched_eval covers the whole CPU work of the split.
+struct sched_cpu_phase_guard {
+    bool on;
+    explicit sched_cpu_phase_guard(bool on) : on(on) {
+        if (!on) return;
+        std::lock_guard<std::mutex> lk(g_sched_cpu_phase_mu);
+        if (g_sched_cpu_phase_active++ == 0) g_sched_cpu_phase_open_us = ggml_time_us();
+        g_sched_cpu_busy.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~sched_cpu_phase_guard() {
+        if (!on) return;
+        std::lock_guard<std::mutex> lk(g_sched_cpu_phase_mu);
+        g_sched_cpu_busy.fetch_sub(1, std::memory_order_acq_rel);
+        if (--g_sched_cpu_phase_active == 0) g_sched_cpu_phase_total_us += ggml_time_us() - g_sched_cpu_phase_open_us;
+    }
+    sched_cpu_phase_guard(const sched_cpu_phase_guard &) = delete;
+    sched_cpu_phase_guard & operator=(const sched_cpu_phase_guard &) = delete;
+};
+}
+
 static ggml_status ggml_backend_sched_eval(ggml_backend_sched_t sched, ggml_backend_t split_backend, ggml_backend_sched_split * split) {
+    // only tracked while the MoE cache lazy upload (its only reader) is enabled
+    static const bool track_cpu_phase = [] { const char * e = getenv("LLAMA_MOE_LAZY"); return e && atoi(e) != 0; }();
+    sched_cpu_phase_guard cpu_phase(track_cpu_phase && ggml_backend_is_cpu(split_backend));
+    // the CPU writes its split outputs into memory a deferred host->device copy may still read
+    if (ggml_backend_is_cpu(split_backend)) ggml_backend_sched_wait_join(sched);
     if (!sched->callback_eval) {
 //#if IK_PRINT_TIMING
 //        int64_t tim2 = ggml_time_us();
@@ -2403,6 +2507,16 @@ static ggml_status ggml_backend_sched_eval(ggml_backend_sched_t sched, ggml_back
 }
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+    {
+        bool used[GGML_SCHED_MAX_BACKENDS] = {};
+        int n_gpu = 0;
+        for (int i = 0; i < sched->n_splits; ++i) {
+            const int b = sched->splits[i].backend_id;
+            if (b >= 0 && b < GGML_SCHED_MAX_BACKENDS && !used[b] && !ggml_backend_is_cpu(sched->backends[b])) { used[b] = true; ++n_gpu; }
+        }
+        sched->topo_gpu_backends = n_gpu;
+        sched->topo_parallel = sched->is_async && sched->n_backends > 2 && sched->split_mode_graph && sched->has_reduce;
+    }
 
     for (auto & item : sched->needs_sync) item = true;
 
@@ -2684,6 +2798,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     size_t moe_next  = 0; // first moe_infos entry with split >= current split
     size_t moe_enq   = 0; // moe_infos entries already enqueued for lookahead
 
+    // MoE overlap: inputs of a CPU split copied ahead, see below. Only triggers on splits the MoE cache
+    // marked for overlap; LLAMA_MOE_OVERLAP=0 turns it off.
+    static const bool ovl_on = [] { const char * e = getenv("LLAMA_MOE_OVERLAP"); return !(e && atoi(e) == 0); }();
+    ggml_backend_event_t ovl_event = nullptr;
+    int ovl_precopied = -1;
+
     for (int i = 0; i < sched->n_splits; i++) {
 #if IK_PRINT_TIMING
         int64_t tim1 = ggml_time_us();
@@ -2710,7 +2830,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         // copy the input tensors to the split backend
-        auto copy_status = ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
+        bool copy_status;
+        if (i == ovl_precopied) {
+            // inputs were already copied asynchronously ahead of the GPU experts: only wait for that copy
+            ggml_backend_event_synchronize(ovl_event);
+            copy_status = false;
+        } else {
+            copy_status = ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
+        }
 
         // ids are now final and host-visible; enqueue the selected expert
         // slices of this split's host-computed MoE matmuls (up/gate and down
@@ -2735,6 +2862,66 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         auto ec = ggml_backend_sched_eval(sched, split_backend, split);
         if (ec != GGML_STATUS_SUCCESS) {
             return ec;
+        }
+        // MoE overlap: pattern GPU split i (lookups) | GPU split i+1 (cached experts, marked) | CPU split i+2.
+        // The inputs of i+2 are produced in split i or earlier, so copy them to the CPU now (before i+1 is
+        // queued) and record an event; split i+2 then only waits for that event and the CPU computes its
+        // experts while the GPU runs split i+1.
+        if (ovl_on && i + 2 < sched->n_splits && !ggml_backend_is_cpu(split_backend)) {
+            ggml_backend_sched_split * hot = &splits[i+1];
+            ggml_backend_sched_split * cpu = &splits[i+2];
+            ggml_backend_t cpu_backend = sched->backends[cpu->backend_id];
+            // The expert split opens with the expert op itself, or (LLAMA_MOE_DIRECT_IDS) with the marked GPU
+            // map lookup directly followed by the expert op.
+            auto is_expert_op = [](const ggml_tensor * t) {
+                return t->op == GGML_OP_MOE_FUSED_UP_GATE || t->op == GGML_OP_MUL_MAT_ID;
+            };
+            auto hot_opens_experts = [&]() {
+                if (hot->graph.n_nodes <= 0) return false;
+                const ggml_tensor * first = hot->graph.nodes[0];
+                if (first->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] != 0xff) return false;
+                if (is_expert_op(first)) return true;
+                if (first->op != GGML_OP_GET_ROWS) return false;
+                for (int n = 1; n < hot->graph.n_nodes; ++n) {
+                    const ggml_tensor * node = hot->graph.nodes[n];
+                    if (ggml_is_view_op(node->op)) continue;
+                    return is_expert_op(node);
+                }
+                return false;
+            };
+            bool ok = hot->backend_id == split_backend_id && hot_opens_experts() &&
+                    ggml_backend_is_cpu(cpu_backend) && cpu->n_inputs > 0 && split_backend->iface.get_tensor_async;
+            for (int j = 0; ok && j < cpu->n_inputs; ++j) {
+                ggml_tensor * in = cpu->inputs[j];
+                if ((in->flags & GGML_TENSOR_FLAG_INPUT) || !in->buffer || ggml_backend_buffer_is_host(in->buffer) ||
+                        ggml_backend_sched_get_tensor_backend(sched, in) != split_backend) { ok = false; break; }
+                // inputs the copy callback handles itself (MoE cache) keep the regular path
+                if (sched->callback_copy && sched->callback_copy(cpu_backend, in, tensor_copy(in, cpu->backend_id, sched->cur_copy),
+                        &cpu->graph, GGML_BACKEND_SCHED_COPY_PHASE_QUERY, sched->callback_copy_user_data)) { ok = false; break; }
+                // must not be produced by the GPU expert split
+                const ggml_tensor * root = in->view_src ? in->view_src : in;
+                for (int n = 0; n < hot->graph.n_nodes; ++n) {
+                    const ggml_tensor * node = hot->graph.nodes[n];
+                    if (node == in || node == root || (node->view_src && node->view_src == root)) { ok = false; break; }
+                }
+            }
+            if (ok) {
+                auto & ev = sched->ovl_events[split_backend_id];
+                if (!ev) ev = ggml_backend_event_new(split_backend);
+                ovl_event = ev;
+                ok = ovl_event != nullptr;
+            }
+            if (ok) {
+                // same-stream deferred copies are ordered before the pre-copy; other backends are not
+                ggml_backend_sched_wait_join(sched, split_backend);
+                for (int j = 0; j < cpu->n_inputs; ++j) {
+                    ggml_tensor * in = cpu->inputs[j];
+                    ggml_tensor * in_cpy = tensor_copy(in, cpu->backend_id, sched->cur_copy);
+                    split_backend->iface.get_tensor_async(split_backend, in, in_cpy->data, 0, ggml_nbytes(in));
+                }
+                ggml_backend_event_record(ovl_event);
+                ovl_precopied = i + 2;
+            }
         }
 
         // the pages the lookahead streamer just read for this split are one-shot
@@ -2827,6 +3014,11 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_event_free(sched->events[b][c]);
         }
     }
+    ggml_backend_sched_wait_join(sched);
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->join_events[b]) ggml_backend_event_free(sched->join_events[b]);
+        if (sched->ovl_events[b]) ggml_backend_event_free(sched->ovl_events[b]);
+    }
     for (int i = 0; i < sched->n_backends; ++i) {
         if (sched->input_memory_bufs[i]) {
             ggml_backend_buffer_free(sched->input_memory_bufs[i]);
@@ -2849,6 +3041,9 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
 }
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+    // LLAMA_MOE_ASYNC_JOIN: a new graph layout (and the host inputs written after it) may reuse the memory a
+    // deferred host->device copy still reads
+    ggml_backend_sched_wait_join(sched);
     // reset state for the next run
     if (!sched->is_reset) {
         ggml_hash_set_reset(&sched->hash_set);
@@ -2998,6 +3193,7 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
+        sched->join_pending[i] = false;
     }
 }
 
