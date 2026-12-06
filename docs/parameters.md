@@ -89,7 +89,7 @@ Some often used terms.
 | `-fa, --flash-attn` | Enables Flash Attention | on | auto / on / off Improves t/s and reduces memory usage. |
 | `--no-fa, --no-flash-attn` | Disable Flash Attention |  | Alternative parameter to turn off FA. See `--flash-attn` |
 | `-mla, --mla-use` | Enable MLA | 3 | 0 / 1 / 2 / 3 For DeepSeek models, and other recent models that are using MLA. [PR 188](https://github.com/ikawrakow/ik_llama.cpp/pull/188) [PR 205](https://github.com/ikawrakow/ik_llama.cpp/pull/205) [PR 235](https://github.com/ikawrakow/ik_llama.cpp/pull/235) [PR 243](https://github.com/ikawrakow/ik_llama.cpp/pull/243) [PR 252](https://github.com/ikawrakow/ik_llama.cpp/pull/252) [PR 253](https://github.com/ikawrakow/ik_llama.cpp/pull/253) [PR 273](https://github.com/ikawrakow/ik_llama.cpp/pull/273) [PR 386](https://github.com/ikawrakow/ik_llama.cpp/pull/386) [PR 497](https://github.com/ikawrakow/ik_llama.cpp/pull/497) [PR 943](https://github.com/ikawrakow/ik_llama.cpp/pull/943) [PR 1821](https://github.com/ikawrakow/ik_llama.cpp/pull/1821) |
-| `--dsa, -dsa` |  | off | Enable sparse attention: GLM DSA [PR 2045](https://github.com/ikawrakow/ik_llama.cpp/pull/2045), and MiniMax-M3/M3.1 block-sparse attention (MSA) on the CPU [PR 2790](https://github.com/ikawrakow/ik_llama.cpp/pull/2790). The M3 sparse path requires CPU-only inference (no GPU offload), flash attention and a single sequence; otherwise the context warns and runs dense attention, and the indexer is not loaded when GPUs are in use. The M3 indexer cache is always F16, so `-ictk` has no effect there. |
+| `--dsa, -dsa` | Enable sparse attention (GLM DSA / MiniMax-M3 MSA) | off | GLM DSA [PR 2045](https://github.com/ikawrakow/ik_llama.cpp/pull/2045); MiniMax-M3/M3.1 block-sparse attention (MSA) on the CPU [PR 2790](https://github.com/ikawrakow/ik_llama.cpp/pull/2790). MSA needs CPU-only inference, flash attention and one sequence; otherwise dense attention runs. The M3 indexer cache is always F16, so `-ictk` has no effect. |
 | `--dsa-top-k, -dsatk` | DSA top-k override | -1 | `<0` uses the model's configured `indexer_top_k` [PR 2045](https://github.com/ikawrakow/ik_llama.cpp/pull/2045) |
 | `--indexer-cache-type-k type, -ictk` | Indexer K-cache data type | off | Use quantized indexer cache [PR 2075](https://github.com/ikawrakow/ik_llama.cpp/pull/2075) |
 | `--fused-indexer-topk, -fidx` | Enable the fused indexer topk op | enabled | Use a dedicated op for computing the DSA indexer top_k KV cache entries [PR 2098](https://github.com/ikawrakow/ik_llama.cpp/pull/2098) |
@@ -117,8 +117,8 @@ Some often used terms.
 | `-nmm, --no-mmap` | Do not memory-map model (slower load but may reduce pageouts) | - |  |
 | `--ui-mcp-proxy, --webui-mcp-proxy` | Experimental: whether to enable MCP CORS proxy - do not enable in untrusted environments | disabled | Support CORS Proxy on llama-server backend side. It is required to make external mcp server work on llamacpp webui. [PR 1904](https://github.com/ikawrakow/ik_llama.cpp/pull/1904) |
 | `-dexp, --defer-experts` | Defer expert mmap residency on Linux to reduce model load time | false | Using this flag, expert tensor pages are faulted in on demand rather than being eagerly loaded during initialization. This allows us to reduce cold-start latency, thus improving the load time of MoE models, particularly on systems where users are running models off of storage. [PR 1634](https://github.com/ikawrakow/ik_llama.cpp/pull/1634) |
-| `-dple, --defer-ple` | Defer per-layer token embedding (PLE) residency to keep it out of resident memory | false | For models with per-layer token embeddings (e.g. Qwen3.8-Flash-Next), PLE tensors are not kept resident, reducing memory usage. [PR 2389](https://github.com/ikawrakow/ik_llama.cpp/pull/2389) Also covers DeepSeek-V4.1 engram tables (`blk.*.engram_embd`), same sparse lookup profile. Files holding them skip bulk prefetch. Coexists with `-rtr` and `--no-mmap`: mappings are kept for the deferred tables with a warning (mmap only partly disabled); with explicit `--no-mmap` dense weights are copied while deferred tables stay file-backed, and tensors with a repacked form are copied to owned buffers so repack keeps working. |
-| `--ngram-file FNAME` | Load the n-gram tables (per-layer token embedding, Engram) from a separate GGUF | - | For models whose n-gram tables ship as their own GGUF (e.g. the ISTA-DASLab GSQ-RCO quantizations of Qwen3.8-Flash-Next). If the file is a shard of the model's split (same `split.count`), it is loaded as shard `split.no` in place of the file next to the first shard, so no link under the shard's name is needed; a file without split metadata is added to the model as one more file. A tensor present in both the model and the file is an error. Combines with `--defer-ple`. Alias: `--ple-file`. |
+| `-dple, --defer-ple` | Defer per-layer token embedding (PLE) residency to keep it out of resident memory | false | Keeps PLE tensors and DeepSeek-V4.1 engram tables out of resident memory; they are faulted in on demand. Works with `-rtr` and `--no-mmap`. [PR 2389](https://github.com/ikawrakow/ik_llama.cpp/pull/2389) |
+| `--ngram-file FNAME` | Load the n-gram tables (per-layer token embedding, Engram) from a separate GGUF | - | For models whose tables ship as their own GGUF (e.g. GSQ-RCO quantizations of Qwen3.8-Flash-Next). A matching split shard replaces the one next to the first part; otherwise the file is added as an extra shard. Combines with `--defer-ple`. Alias: `--ple-file`. [PR 2853](https://github.com/ikawrakow/ik_llama.cpp/pull/2853) |
 | `-prexp, --prefetch-experts` | Stream mmap'd MoE expert weights into the page cache on Linux | false | Since [PR 2667](https://github.com/ikawrakow/ik_llama.cpp/pull/2667) the flag also works for CPU-only graphs, roughly 2x TG for models run off storage with `--defer-experts`. |
 | `-prexp-t, --prefetch-experts-threads N` | Number of expert prefetch workers | 0 (auto) | Tune to drive speed/type. |
 | `-rtr, --run-time-repack` | Repack tensors if interleaved variant is available | - | May improve performance on some systems. [PR 147](https://github.com/ikawrakow/ik_llama.cpp/pull/147) |
@@ -155,6 +155,7 @@ Notes:
 - Explicit stage chains currently support at most two stages.
 - Supported self-spec stage names are `ngram-cache`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, and `suffix`.
 - Composite stage chains disable speculative autotune.
+- DFlash/DSpark reuse the target window feature and build the KV cache during prompt processing instead of on the first decode step; their retained history is `-cd` minus the query block [PR 3046](https://github.com/ikawrakow/ik_llama.cpp/pull/3046) [PR 3061](https://github.com/ikawrakow/ik_llama.cpp/pull/3061).
 
 ## Cache Prompt to Host Memory
 
@@ -187,7 +188,7 @@ Notes:
 
 ## Prompt Template
 
-Incorrect prompt template or it's format may break the model output.
+Incorrect prompt template or its format may break the model output.
 
 | Parameter | Description | Default | Notes/Examples |
 | - | - | - | - |
@@ -222,8 +223,8 @@ MLA models already have the cache compressed, it doesn't really make sense to co
 | `-ctk, --cache-type-k TYPE` | KV cache data type for K | f16 | Reduces K size in KV which improves speed and reduces memory requirements, but may reduce output quality. |
 | `-ictk, --indexer-cache-type-k TYPE` | Indexer K-cache data type | f16 | [PR 2075](https://github.com/ikawrakow/ik_llama.cpp/pull/2075) |
 | `-ctv, --cache-type-v TYPE` | KV cache data type for V | f16 | See: `-ctk` |
-| `-mtprot, --mtp-requantize-output-tensor type` | Use output requantized to type for MTP | - |  Improves TG performance for when using MTP. It requantize the tensor on-the-fly while loading the model, see [PR 1809](https://github.com/ikawrakow/ik_llama.cpp/pull/1809) for details and [PR 1810](https://github.com/ikawrakow/ik_llama.cpp/pull/1810) `--extra-output-tensor` as offline requantize alternative. |
-| `--mtmd-kq-type type` | Define the type used for the `K*Q` matrix multiplication | - | Use one of `f16`/`bf16` instead of `f32` to improve speed up multimodal |
+| `-mtprot, --mtp-requantize-output-tensor type` | Use output requantized to type for MTP | - |  Improves TG performance for when using MTP. It requantizes the tensor on-the-fly while loading the model, see [PR 1809](https://github.com/ikawrakow/ik_llama.cpp/pull/1809) for details and [PR 1810](https://github.com/ikawrakow/ik_llama.cpp/pull/1810) `--extra-output-tensor` as offline requantize alternative. |
+| `--mtmd-kq-type type` | Define the type used for the `K*Q` matrix multiplication | - | Use one of `f16`/`bf16` instead of `f32` to speed up multimodal |
 | `--no-context-shift` | Disable context-shift | - |  |
 | `--context-shift` | Set context-shift | on | auto / on / off / 0 / 1 [PR 973](https://github.com/ikawrakow/ik_llama.cpp/pull/973) |
 
@@ -248,6 +249,10 @@ Use multimodal models.
 | `--image-max-tokens N` | Maximum number of tokens each image can take, only used by vision models with dynamic resolution | read from model | - |
 | `--no-mmproj-offload` | Disable GPU offloading for multimodal projector | enabled | See `--threads-mtmd` |
 
+Notes:
+- Vision flash attention follows `--flash-attn`; IQK FA runs without a mask, so vision encoding no longer falls back to the scalar path [PR 3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071).
+- With `--mmproj`, ngram and suffix self-speculation are supported because they only use the text history (media positions are skipped). MTP/DFlash/DSpark remain the other options [PR 3058](https://github.com/ikawrakow/ik_llama.cpp/pull/3058).
+
 ## GPU Offload
 
 ik_llama.cpp, like [llama.cpp](https://github.com/ggml-org/llama.cpp), uses CPU as a base for processing.
@@ -270,7 +275,7 @@ Ideally, it should fit entirely in the VRAM (`-ngl 999`). It needs the size of t
 Note that the model size influences the speed as well, with smaller sizes being faster (less data to move around and calculate).
 
 ```
-llama-server --model /my_local_files/gguf/Qwen_Qwen3-0.6B-IQ4_NL.gguf --ctx-size 4096 -ngl 999
+llama-server --model /my_local_files/gguf/Qwen_Qwen3.5-0.8B-IQ4_NL.gguf --ctx-size 4096 -ngl 999
 ```
 
 B. When the **model size is too large** to fit in VRAM
@@ -303,14 +308,14 @@ llama_model_loader: - type q6_K:  198 tensors
 
 - Look in the logs for KV details:
 ```
-./llama-server -m /models/Qwen_Qwen3-0.6B-Q6_K.gguf -c 1024
+./llama-server -m /models/Qwen_Qwen3.5-0.8B-Q6_K.gguf -c 1024
 [...]
 llama_kv_cache_init:        CPU KV buffer size =  3584.00 MiB
 llama_new_context_with_model: KV self size  = 3584.00 MiB, K (f16): 1792.00 MiB, V (f16): 1792.00 MiB
 ```
 
 ```
-./llama-server -m /models/Qwen_Qwen3-0.6B-Q6_K.gguf -c 1024 --cache-type-k q8_0 --cache-type-v q8_0
+./llama-server -m /models/Qwen_Qwen3.5-0.8B-Q6_K.gguf -c 1024 --cache-type-k q8_0 --cache-type-v q8_0
 [...]
 llama_kv_cache_init:        CPU KV buffer size =    59.50 MiB
 llama_new_context_with_model: KV self size  =   59.50 MiB, K (q8_0):   29.75 MiB, V (q8_0):   29.75 MiB
@@ -329,11 +334,11 @@ llama_new_context_with_model: KV self size  =   59.50 MiB, K (q8_0):   29.75 MiB
 
 - Use `--no-kv-offload` to keep KV cache on CPU. This is provided for flexibility, and practically not desired as it reduces the prompt processing speed.
 
-- Identify tensors, how many layers (also shape and more metadata) by opening the GGUF model file on the Web browser [bartowski/Qwen_Qwen3-0.6B-IQ4_NL.gguf](https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF/blob/main/Qwen_Qwen3-0.6B-IQ4_NL.gguf) then scroll down to the Tensors table. For the split models, look to each file part.
+- Identify tensors, how many layers (also shape and more metadata) by opening the GGUF model file on the Web browser [bartowski/Qwen_Qwen3.5-0.8B-IQ4_NL.gguf](https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/blob/main/Qwen_Qwen3.5-0.8B-IQ4_NL.gguf) then scroll down to the Tensors table. For the split models, look to each file part.
 
 Or, if you already have the quant locally you can just run `gguf_dump.py`:
 ```
-python3 gguf-py/scripts/gguf_dump.py /models/Qwen_Qwen3-0.6B-IQ4_NL.gguf
+python3 gguf-py/scripts/gguf_dump.py /models/Qwen_Qwen3.5-0.8B-IQ4_NL.gguf
 ```
 
 - Use `--dry-run` to observe the memory usage.
@@ -371,12 +376,12 @@ WIP
 
 | Parameter | Description | Default | Notes/Examples |
 | - | - | - | - |
-| `-ngl, --gpu-layers N` | Number of layers to store in VRAM | `999` | For better speed you aim to offload the entire model in GPU memory. To identify how many layers (also shape and more metadata) open the GGUF model file on the Web browser [bartowski/Qwen_Qwen3-0.6B-IQ4_NL.gguf](https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF/blob/main/Qwen_Qwen3-0.6B-IQ4_NL.gguf) then scroll down to the Tensors table. Use a number higher than the numbers of model layers to fully offload (`--gpu-layers` 999, for a model with less than 999 layers). See `--ctx-size` and reduce it to the minimum needed. If model fails to load due to the insufficient GPU memory, reduce the number of layers (`--gpu-layers 20`, for a model with 40 layers will offload only the first 20 layers). |
+| `-ngl, --gpu-layers N` | Number of layers to store in VRAM | `999` | For better speed you aim to offload the entire model in GPU memory. To identify how many layers (also shape and more metadata) open the GGUF model file on the Web browser [bartowski/Qwen_Qwen3.5-0.8B-IQ4_NL.gguf](https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/blob/main/Qwen_Qwen3.5-0.8B-IQ4_NL.gguf) then scroll down to the Tensors table. Use a number higher than the numbers of model layers to fully offload (`--gpu-layers` 999, for a model with less than 999 layers). See `--ctx-size` and reduce it to the minimum needed. If model fails to load due to the insufficient GPU memory, reduce the number of layers (`--gpu-layers 20`, for a model with 40 layers will offload only the first 20 layers). |
 | `-ngld, --gpu-layers-draft N` | Number of layers to store in VRAM for the draft model | - | For draft model, see `--gpu-layers` |
 | `--cpu-moe` | Keep all MoE weights in CPU memory | - | Simple offload mode for MoE. [PR 841](https://github.com/ikawrakow/ik_llama.cpp/pull/841) |
 | `--n-cpu-moe N` | Keep MoE weights of the first N layers in CPU memory | - | Similar to `--cpu-moe` but when some GPU memory is available to store some layers. |
 | `--moe-cache-mib N` | Total GPU cache budget in MiB for CPU-resident MoE experts, split across GPUs | 0 (disabled) | Dynamic allocation: experts are transferred between CPU and GPU so that the most frequently used experts stay in VRAM. Use with `--cpu-moe`/`-ot` hybrid inference; combine with `-ts` when the GPUs are unequal. Gains are model and workload-dependent. [PR 2644](https://github.com/ikawrakow/ik_llama.cpp/pull/2644). Not applied to the draft model, whose MoE weights stay on the GPU. [PR 2838](https://github.com/ikawrakow/ik_llama.cpp/pull/2838) |
-| `--moe-cache-policy lru / classlru` | Replacement policy for the dynamic MoE expert cache | `lru` / `classlru` tracks class usage. Needs `--moe-cache-mib`. [PR 2861](https://github.com/ikawrakow/ik_llama.cpp/pull/2861) |
+| `--moe-cache-policy lru / classlru` | Replacement policy for the dynamic MoE expert cache | `lru` | `lru` or `classlru` (`classlru` tracks class usage). Needs `--moe-cache-mib`. [PR 2861](https://github.com/ikawrakow/ik_llama.cpp/pull/2861) |
 | `--moe-cache-cpu-share N` | Fixed fraction of unique MoE cache misses assigned to CPU | 0 (disabled) | Value in [0,1]; 0 or an omitted value reproduces the normal MoE cache flow. [PR 2883](https://github.com/ikawrakow/ik_llama.cpp/pull/2883) |
 | `-sm, --split-mode SPLIT_MODE` | How to split the model across multiple GPUs | none | When you have more than one GPU, how to split the model across multiple GPUs, one of: - `none` use one GPU only. - `graph` split model tensors and computation graph across GPUs. `graph` is exclusive here and extremely effective for dense and MoE [PR 1080](https://github.com/ikawrakow/ik_llama.cpp/pull/1080). - `layer` split layers and KV across GPUs Example: `-sm graph ` |
 | `-ts, --tensor-split SPLIT` | Fraction of the model to offload to each GPU (comma-separated) | - | Powerful for tweaking. Example: `-ts 3,1` |
@@ -385,8 +390,10 @@ WIP
 | `-mg, --main-gpu i` | The GPU to use for the model (with split-mode = none) | - |  |
 | `-cuda fa-offset=value` | FP16 precision offset for FA calculation | 0 | Rarely, fp16 precision is inadequate, at least for some models, when computing FA for very long contexts. Value must be a valid floating point number in the interval [0...3] (this is checked and if the supplied value is outside this interval it is ignored). By the default the offset is zero. If you find that a model works up to a given context length but then starts producing gibberish/incoherent output/endless repetitions, it is very likely it is due to f16 overflow in the FA calculation, and using this command line option is likely to solve it. [PR 1198](https://github.com/ikawrakow/ik_llama.cpp/pull/1198) |
 | `-cuda fa-fabsum=1` | Bound the fp16 accumulation error of the tile FA kernel | 0 (off) | Only affects Pascal cards with fast fp16, i.e. compute capability 6.0 and 6.2, where flash attention with head size 64 or 128 uses the f16 tile kernel. The P40 (6.1) takes the f32 tile kernel instead. The f16 tile kernel sums the softmax denominator and the `P*V` product in fp16 over every key, so the error grows with context. With `fa-fabsum=1` these sums go through fp32 accumulators at a fixed block size, which bounds the error independently of the context length. It costs some prefill speed, so it is off by default. [PR 2510](https://github.com/ikawrakow/ik_llama.cpp/pull/2510) |
-| `-cuda max-graphs=N` | Cap on the number of cached CUDA graphs | 0 | The cache holds at most N graphs, and the least recently used graph is evicted only when a new capture takes the cache past the limit. Default `0` keeps the cache unlimited as before. Useful to bound VRAM growth in `llama-server` runs with many different prompt lengths (e.g. `-cuda max-graphs=1024`). Also fixes the draft (MTP/external) context ignoring `-cuda graphs=0` and the offload policy. [PR 2715](https://github.com/ikawrakow/ik_llama.cpp/pull/2715) |
-| `--nvfp4-precision MODE` | NVFP4 matmul precision on Blackwell (sm_120/sm_121) | auto | One of `auto`, `w4a4`, `int8`. `w4a4` 4-bit activations, fastest, lower accuracy; `int8` 8-bit activations, more accurate; `auto` uses `w4a4` when the model has input scales, unless it is marked W4A16 or has imatrix data; older ggml-org/llama.cpp W4A16 conversions may need int8. [PR 2868](https://github.com/ikawrakow/ik_llama.cpp/pull/2868) |
+| `-cuda max-graphs=N` | Cap on the number of cached CUDA graphs | 0 | The cache holds at most N graphs and evicts the least recently used when a new capture exceeds the limit. Default `0` keeps the cache unlimited. Useful to bound VRAM growth in `llama-server` runs with many prompt lengths (e.g. `-cuda max-graphs=1024`). [PR 2715](https://github.com/ikawrakow/ik_llama.cpp/pull/2715) |
+| `--nvfp4-precision MODE` | NVFP4 matmul precision on Blackwell (sm_120/sm_121) | auto | One of `auto`, `w4a4`, `int8`. `w4a4` 4-bit activations, fastest, lower accuracy; `int8` 8-bit activations, more accurate; `auto` uses `w4a4` when the model has input scales, unless it is marked W4A16 or has imatrix data; older ggml-org/llama.cpp W4A16 conversions may need int8. `w4a4` also covers MXFP4 on Blackwell [PR 2880](https://github.com/ikawrakow/ik_llama.cpp/pull/2880). [PR 2868](https://github.com/ikawrakow/ik_llama.cpp/pull/2868) |
+| `--fp8-precision MODE` | FP8 (E4M3) weight matmul precision | auto | One of `auto`, `w8a16`, `w8a8`. `auto` uses W8A8 when the file declares 8-bit activations or has FP8 input scales, otherwise W8A16. `w8a8` uses dynamic E4M3 activations on CUDA Ada/Blackwell and is faster but less accurate; `w8a16` is the exact-mode choice. [PR 2918](https://github.com/ikawrakow/ik_llama.cpp/pull/2918) |
+| `-feod, --force-expert-offload-device` | Force the offload of RAM-resident experts to the default layer device | off | Sets the device on the MoE ops so the scheduler can keep expert matmuls on a GPU even when the weights stay in host memory. [PR 2933](https://github.com/ikawrakow/ik_llama.cpp/pull/2933) |
 | `-ot or --override-tensor` | Override where model weights are stored | - | Override where model weights are stored using regular expressions. This allows for example to keep the MoE experts on the CPU and to offload only the attention and not repeating layers to the GPU. Example: `\.ffn_.*_exps\.=CPU` [PR 232](https://github.com/ikawrakow/ik_llama.cpp/pull/232) |
 | `-op or --offload-policy a,b` | Manually define the offload policy | - | a and b are integers. One can have multiple pairs following the -op or --offload-policy argument (i.e., -op a1,b1,a2,b2,a3,b3...). The first integer defines the op (see below). The second integer is 0 or 1 and defines if the op should be offloaded (1) or not offloaded (0) to the GPU. The first integer is simply the `enum` value in the `ggml_op enum`. If the op is set to -1, then all op offloads are set to enabled or disabled.  Examples: `-op -1,0`: disable all offload to the GPU `-op 26,0`: disable offload of matrix multiplications to the GPU `-op 27,0`: disable offload of indirect matrix multiplications to the GPU (used for the experts in a MoE model) `-op 29,0`: disable fused up-gate-unary op offload to the GPU (applied to MoE models with `-fmoe`) [PR 405](https://github.com/ikawrakow/ik_llama.cpp/pull/405) |
 | `--offload-only-active-experts or -ooae` | On MOE offload only active experts | ON | `-ooae` is not related to where the model weights get stored. Instead, once we have some MoE tensors (ffn_(up|gate|down)_exps.weight) on the CPU, and during batch processing the scheduler decides to copy them to a GPU to perform the corresponding matrix multiplications, `-ooae` tells the scheduler to offload only the activated experts. Offloading only the activated experts is useful for some models, where often the number of activated experts is much smaller than the total number of experts, so `-ooae` reduces the amount of `RAM -> VRAM` data transfer. A model where this makes a significant difference for hybrid CPU/GPU inference is GPT-OSS-120B. For many MoE models and large batches basically all experts are activated, so this option makes no difference (or can even slightly lower performance because it costs some time to determine which experts are active, but if all experts turn out to be active, this time was spent for nothing). [PR 698](https://github.com/ikawrakow/ik_llama.cpp/pull/698) |
@@ -430,7 +437,7 @@ Request-level `speculative.stages` is constrained:
 | - | - | - | - |
 | `--host HOST` | IP address to listen | 127.0.0.1 | Change to 0.0.0.0 when endpoint will be accessed from another computer. Keep in mind to never expose the server to Internet. |
 | `--port PORT` | Port to listen | 8080 |   |
-| `--webui NAME` | Controls which webui to server | auto | Flexibility in choosing the integrated powerful WebUIs:  - `none`: disable webui  - `auto`: default webui   - `llamacpp`: llamacpp webui |
+| `--webui NAME` | Controls which webui to serve | auto | Flexibility in choosing the integrated powerful WebUIs:  - `none`: disable webui  - `auto`: default webui   - `llamacpp`: llamacpp webui |
 | `--api-key KEY` | API key to use for authentication | none | Add a custom API KEY. Clients will need to specify it when connecting. |
 | `-a, --alias` | set alias for model name (to be used by REST API) | none | Configure the server to serve and reply with specific model name. |
 | `--memory` | Enable the `GET /memory` endpoint | off | One row per device plus one for the host: bytes used by weights, KV cache, compute buffers and the multimodal projector, plus total/free memory. Counts the draft model, speculative checkpoints, the MoE expert cache and the DSV4/DFlash caches. The same figures appear as `memory_*` gauges with a `device` label on `/metrics`, which needs only `--metrics`. [PR 2776](https://github.com/ikawrakow/ik_llama.cpp/pull/2776) |
@@ -451,12 +458,22 @@ llama-sweep-bench -m /models/model.gguf -c 12288 -ub 512 -rtr -fa -ctk q8_0 -ctv
 | Parameter | Description | Default | Notes/Examples |
 | - | - | - | - |
 | `-nrep N, --n-repetitions N` | Define the number of repetitions used at zero context | - | [PR 1176](https://github.com/ikawrakow/ik_llama.cpp/pull/1176) |
-| `-n` | Specifies he number of TG tokens  | - | If not specified, it is set to u-batch/4 [PR 897](https://github.com/ikawrakow/ik_llama.cpp/pull/897) |
+| `-n` | Specifies the number of TG tokens  | - | If not specified, it is set to u-batch/4 [PR 897](https://github.com/ikawrakow/ik_llama.cpp/pull/897) |
 | `--minilog` | Reduce the verbosity | - | [PR 1468](https://github.com/ikawrakow/ik_llama.cpp/pull/1468) |
 | `-wb, --warmup-batch` | Run a warmup batch before measurement | - | [PR 375](https://github.com/ikawrakow/ik_llama.cpp/pull/375) |
 | `--sweep-memory` | Report RSS high-water and sampled VRAM delta | - | [PR 2273](https://github.com/ikawrakow/ik_llama.cpp/pull/2273) |
-| `--sweep-stride N` | measure every Nth sweep row | 1 | [PR 2273](https://github.com/ikawrakow/ik_llama.cpp/pull/2273) |
+| `--sweep-stride N` | Measure every Nth sweep row | 1 | [PR 2273](https://github.com/ikawrakow/ik_llama.cpp/pull/2273) |
 | `-f FILE` | Feed real text from FILE in place of random token ids | random tokens | Text is tokenized once and reused from the start if shorter than the sweep (the repetition start position is printed). Preferable for MoE models, where expert selection depends on the actual tokens. [PR 2754](https://github.com/ikawrakow/ik_llama.cpp/pull/2754) |
+
+#### MoE-cache tuning
+
+`sweep-bench-tune.py` searches MoE-cache budgets and CPU shares for a given sweep command. Pass `--budget-ceiling-mib N` and put the `llama-sweep-bench` command after `--`; `--out DIR` saves trial logs and `--report-json` writes `report.json`. [PR 3008](https://github.com/ikawrakow/ik_llama.cpp/pull/3008)
+
+```bash
+python3 examples/sweep-bench/sweep-bench-tune.py --budget-ceiling-mib 4096 -- \
+  ./build/bin/llama-sweep-bench -m model.gguf -c 4096 -b 512 -ub 512 -cmoe \
+  --moe-cache-mib 3072 --moe-cache-cpu-share 0.5
+```
 
 ### llama-bench
 
@@ -466,7 +483,7 @@ Benchmark utility.
 llama-bench -tgb 4,16 -p 512 -n 128 other_arguments
 ```
 
-`llama-bench` accepts the common `llama-server` / `llama-sweep-bench` spellings (`-nmm`, `-no-fa`, `-no-fmoe`, `-no-gr`, `--no-warmup`, `-tb`, `-dexp`, `-nrep`, ...); a `<0|1>` option given without a value means 1, and `-fa` also takes `on`/`off`/`auto`. Options that do not affect a test (e.g. sampling) are accepted and ignored; `--spec-type`/MTP and `--dry-run` are refused. Other options are recorded in a new `extra_args` field of the CSV, JSON and SQL output (not in the markdown table), with `--api-key` and `--hf-token` values written as `***`. [PR 2841](https://github.com/ikawrakow/ik_llama.cpp/pull/2841)
+`llama-bench` accepts the common `llama-server` / `llama-sweep-bench` spellings (`-nmm`, `-no-fa`, `-no-fmoe`, `-no-gr`, `--no-warmup`, `-tb`, `-dexp`, `-nrep`, ...); a `<0|1>` option given without a value means 1, and `-fa` also takes `on`/`off`/`auto`. Options that do not affect a test (e.g. sampling) are accepted and ignored; `--spec-type`/MTP and `--dry-run` are refused. Other options are recorded in an `extra_args` field of the CSV, JSON and SQL output (not in the markdown table), with `--api-key` and `--hf-token` values written as `***`. [PR 2841](https://github.com/ikawrakow/ik_llama.cpp/pull/2841)
 
 | Parameter | Description | Default | Notes/Examples |
 | - | - | - | - |
@@ -520,14 +537,15 @@ llama-gguf-split --split --split-max-size 1G --no-tensor-first-split /models/mod
 | `--extra-output-tensor ggml_type` | Requantize and add output tensor of that type. | - | [PR 1810](https://github.com/ikawrakow/ik_llama.cpp/pull/1810) see `--mtp-requantize-output-tensor type` as on-the-fly alternative. |
 | `--fudge-factor` | Value to undo the built-in fudge factors of certain quant types | - | Some quant types now carry built-in fudge factors; supply the matching value from the PR's type/factor table to undo them. [PR 2361](https://github.com/ikawrakow/ik_llama.cpp/pull/2361) |
 | `--slab-size N` | Process tensors larger than N MiB in slabs to limit peak memory | 1024 | `--slab-size 0` disables slab processing (previous behavior). [PR 2537](https://github.com/ikawrakow/ik_llama.cpp/pull/2537) |
-| `--cuda-quantize` | Encode quantization on the CUDA GPU | - | Currently supports `IQ4_KT` and `IQ3_KT` [PR 2572](https://github.com/ikawrakow/ik_llama.cpp/pull/2572), plus `IQ3_KS`, `IQ4_KS`, `IQ5_KS`, `IQ4_KS_R4`, `IQ4_KS_R16`, `IQ5_KS_R4` [PR 2671](https://github.com/ikawrakow/ik_llama.cpp/pull/2671) |
+| `--cuda-quantize` | Encode quantization on the CUDA GPU | - | Currently supports `IQ4_KT` and `IQ3_KT` [PR 2572](https://github.com/ikawrakow/ik_llama.cpp/pull/2572), `IQ2_KT` and `IQ1_KT` [PR 2682](https://github.com/ikawrakow/ik_llama.cpp/pull/2682), plus `IQ3_KS`, `IQ4_KS`, `IQ5_KS`, `IQ4_KS_R4`, `IQ4_KS_R16`, `IQ5_KS_R4` [PR 2671](https://github.com/ikawrakow/ik_llama.cpp/pull/2671) |
 | `-dev, --device DEVICES` | Devices for `--cuda-quantize`: one device = mono (default CUDA0), two or more = multi-GPU row-split; types without a CUDA kernel fall back to CPU | CUDA0 | Example: `llama-quantize --pure --imatrix im.dat --cuda-quantize -dev CUDA0,CUDA1 in.gguf out.gguf IQ4_KT` [PR 2674](https://github.com/ikawrakow/ik_llama.cpp/pull/2674) |
 | `-ts, --tensor-split SPLIT` | Per-device row shares for multi-GPU `--cuda-quantize` (comma-separated) | equal split | Largest-remainder apportionment, ties to lower index. Example: `-ts 3,3,2` [PR 2674](https://github.com/ikawrakow/ik_llama.cpp/pull/2674) |
 | `--estimate-imatrix` | Use an estimated imatrix for quantization, possibly combining with the input imatrix (if specified) | - | No `llama-imatrix` run or calibration data needed; turns off the low-bpw "imatrix missing" checks. With `--imatrix` as well, the estimate is combined with the computed imatrix. [PR 2862](https://github.com/ikawrakow/ik_llama.cpp/pull/2862) |
-| `--analytical-imatrix output_file` | Compute an estimate of the imatrix and store it in `output_file`. If an input imatrix is provided, it will be combined with the estimate. Nothing else happens when this option is specified (write the estimated imatrix to `output_file` and exit without quantizing | - | The file is a regular imatrix, usable later via `--imatrix` [PR 2862](https://github.com/ikawrakow/ik_llama.cpp/pull/2862) |
+| `--analytical-imatrix output_file` | Compute an estimate of the imatrix and store it in `output_file`. If an input imatrix is provided, it will be combined with the estimate. Nothing else happens when this option is specified (write the estimated imatrix to `output_file` and exit without quantizing) | - | The file is a regular imatrix, usable later via `--imatrix` [PR 2862](https://github.com/ikawrakow/ik_llama.cpp/pull/2862) |
 
 Notes:
-- Trellis quants (`IQ1_KT`, `IQ2_KT`, `IQ3_KT`, `IQ4_KT`) can only be quantized on AVX2 CPUs; `llama-quantize` aborts with an error on other CPUs. [PR 2613](https://github.com/ikawrakow/ik_llama.cpp/pull/2613)
+- Native FP8 (E4M3) GGUFs load directly. Choose the activation precision with `--fp8-precision auto|w8a16|w8a8`; `auto` selects W8A8 only when the file declares 8-bit activations or has FP8 input scales, and `w8a16` is the exact-mode choice [PR 2918](https://github.com/ikawrakow/ik_llama.cpp/pull/2918).
+- Trellis quants (`IQ1_KT`, `IQ2_KT`, `IQ3_KT`, `IQ4_KT`) can be quantized on AVX2 CPUs and, since [PR 3068](https://github.com/ikawrakow/ik_llama.cpp/pull/3068), on ARM NEON CPUs; `llama-quantize` aborts with an error on other CPUs. [PR 2613](https://github.com/ikawrakow/ik_llama.cpp/pull/2613)
 
 ### Build Arguments
 
@@ -555,7 +573,7 @@ cmake --build build --config Release -j$(nproc)
 | `-DCMAKE_TOOLCHAIN_FILE=[...]` | Example: on Windows tells `cmake` where is `sqlite3`. |
 | `-DGGML_NATIVE=ON` | Turn it off when cross-compiling. |
 | `-DGGML_NCCL=OFF` | To disable usage of NCCL. |
-| `-DGGML_MAX_CONTEXTS=2048` | Does not limit live GGML contexts. On Windows, values above 512 still raise the model loader's stdio limit for models with many shards (capped at 8192). |
+| `-DGGML_MAX_CONTEXTS=2048` | Live GGML contexts are allocated dynamically since [PR 2931](https://github.com/ikawrakow/ik_llama.cpp/pull/2931), so this does not cap them. On Windows, values above 512 still raise the model loader's stdio limit for models with many shards (capped at 8192). |
 | `-DGGML_MAX_SRC=N` | The maximum number of GPUs. |
 | `-DGGML_CUDA_USE_DMMV=ON` | Use the DMMV (dequantize + fp16 dot product) kernels where they beat MMVQ. Requires `-DGGML_CUDA_F16=ON` and a GPU with fast fp16. [PR 2781](https://github.com/ikawrakow/ik_llama.cpp/pull/2781) |
 | `-DGGML_CPU_INTEL_CLIENT=ON` | Build for non-Xeon Intel AVX-512 CPUs (Ice Lake, Rocket Lake, Tiger Lake): `VPDPBUSD` runs only on port 0 there, so the dual-tile `q8_k_r16` kernel from [PR 2813](https://github.com/ikawrakow/ik_llama.cpp/pull/2813) is slower; Zen4/Zen5/Sapphire Rapids should keep it off. [PR 2818](https://github.com/ikawrakow/ik_llama.cpp/pull/2818) |
@@ -578,6 +596,8 @@ CUDA_VISIBLE_DEVICES=0,2 llama-server -m /models/model-bf16.gguf
 | GGML_CUDA_HOST_CHUNK_GIB | Report a max size of N GiB for the CUDA host (CPU-resident weight) buffer type so the weight buffer is allocated as a multi-buffer of whole-tensor pieces, each pinned separately. Windows and Linux. [PR 2604](https://github.com/ikawrakow/ik_llama.cpp/pull/2604) |
 | GGML_CUDA_PINNED_CAP_GIB | Windows only: cap total pinned memory at M GiB (keep below the WDDM process limit, leaving headroom for compute buffers). Pieces that exceed the cap fall back to pageable memory; pageable pieces of a chunked buffer are not `--mlock`-ed. [PR 2604](https://github.com/ikawrakow/ik_llama.cpp/pull/2604) |
 | V41_SEPARATE | DeepSeek-V4.1 graph builder. Default `1` (since [PR 2878](https://github.com/ikawrakow/ik_llama.cpp/pull/2878)) uses the separate builder; `V41_SEPARATE=0 llama-server ...` reverts to the original V4.1 builder |
+| LLAMA_LOAD_DIRECT | `1` reads large host tensors (≥ 8 MiB in their own non-mmapped buffer, e.g. pinned CUDA_Host experts) with `O_DIRECT` on Linux through a 64 MiB bounce buffer. Opt-in because it bypasses the page cache, so every load reads from disk again; falls back to buffered reads if `O_DIRECT` is unavailable (tmpfs). Default `0`. [PR 3056](https://github.com/ikawrakow/ik_llama.cpp/pull/3056) |
+| LLAMA_LOAD_THREADS | Number of model-loading workers. Default `8`. [PR 3056](https://github.com/ikawrakow/ik_llama.cpp/pull/3056) |
 
 ## Unique parameters
 
@@ -589,7 +609,7 @@ WIP
 
 ## Graph parallel models
 
-Models architectures [supported](https://github.com/ikawrakow/ik_llama.cpp/blob/022bd00aab9ec8428c4811275de89796c677d278/src/llama.cpp#L3056) by `--split-mode graph`
+Model architectures [supported](https://github.com/ikawrakow/ik_llama.cpp/blob/main/src/llama.cpp) by `--split-mode graph`
 
 ```
 LLM_ARCH_LLAMA,
@@ -603,17 +623,23 @@ LLM_ARCH_MIMO2,
 LLM_ARCH_QWEN3,
 LLM_ARCH_QWEN3VL,
 LLM_ARCH_HUNYUAN_MOE,
+LLM_ARCH_HY_V3,
 LLM_ARCH_OPENAI_MOE,
 LLM_ARCH_ERNIE4_5_MOE,
 LLM_ARCH_MINIMAX_M2,
+LLM_ARCH_MINIMAX_M3,
 LLM_ARCH_SEED_OSS,
 LLM_ARCH_STEP35,
 LLM_ARCH_QWEN35,
 LLM_ARCH_QWEN35MOE,
+LLM_ARCH_FLINT,
 LLM_ARCH_GEMMA4,
+LLM_ARCH_GEMMA4_MTP,
+LLM_ARCH_GEMMA4_ASSISTANT,
 LLM_ARCH_DEEPSEEK2,
 LLM_ARCH_GLM_DSA,
 LLM_ARCH_MISTRAL4,
 LLM_ARCH_MELLUM,
 LLM_ARCH_LAGUNA,
+LLM_ARCH_MUSE_GLIMMER,
 ```
