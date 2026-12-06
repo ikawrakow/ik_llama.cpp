@@ -743,6 +743,7 @@ void ggml_cuda_dup(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         ggml_is_contiguous(dst) && !ggml_is_contiguous(src0) &&
+        ggml_are_same_shape(src0, dst) &&
         src0->ne[2]*src0->ne[3] == 1 && src0->ne[1] > 1 && src0->nb[0] == sizeof(float)) {
         auto nelem = ggml_nelements(src0);
         if (nelem <= INT32_MAX) {
