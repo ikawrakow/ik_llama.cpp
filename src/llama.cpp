@@ -3108,8 +3108,9 @@ static llama_pos llama_kv_cache_seq_pos_min(const struct llama_kv_cache & cache,
 
     for (uint32_t i = 0; i < cache.size; ++i) {
         if (cache.cells[i].has_seq_id(seq_id)) {
-            result = cache.cells[i].pos;
-            break;
+            if (result < 0 || cache.cells[i].pos < result) {
+                result = cache.cells[i].pos;
+            }
         }
     }
 
