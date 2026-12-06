@@ -861,6 +861,15 @@ json oaicompat_chat_params_parse(
         }
     }
 
+    // reasoning_effort "off" given in chat_template_kwargs closes thinking as well. It is passed as enable_thinking=false
+    // rather than as a template level: the Qwen4 template raises on enable_thinking=true together with
+    // reasoning_effort=off, and the chat parser renders the template with thinking both on and off, so the request
+    // failed with HTTP 500. With enable_thinking=false the template selects "off" itself.
+    if (json_value(inputs.chat_template_kwargs, "reasoning_effort", std::string("")) == "\"off\"") {
+        inputs.chat_template_kwargs.erase("reasoning_effort");
+        inputs.enable_thinking = false;
+    }
+
     /*"whether to prefill the assistant's response if the last message is an assistant message (default: prefill enabled)\n"
         "when this flag is set, if the last message is an assistant message then it will be treated as a full message and not prefilled\n"*/
     bool prefill_assistant_message = !inputs.messages.empty() && inputs.messages.back().role == "assistant" && opt.prefill_assistant;
