@@ -671,6 +671,7 @@ int main(int argc, char ** argv) {
     } else {
         try {
             ctx_server.init();
+            ctx_server.persist_load();
         } catch (const std::exception & e) {
             LOG_ERROR("server init failed", {{"error", e.what()}});
             state.store(SERVER_STATE_ERROR);
@@ -2452,6 +2453,12 @@ int main(int argc, char ** argv) {
 #endif
 
     ctx_server.queue_tasks.start_loop();
+
+    try {
+        ctx_server.persist_save();
+    } catch (const std::exception & e) {
+        LOG_ERROR("prompt cache persistence failed", {{"error", e.what()}});
+    }
 
     svr->stop();
     t.join();

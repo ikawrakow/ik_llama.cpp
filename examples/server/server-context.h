@@ -303,6 +303,12 @@ struct server_context {
 
     void copy_data_to_cached_prompt(const server_tokens& tokens, server_slot& slot);
 
+    // Prompt-cache persistence across restarts (model swaps): LLAMA_PROMPT_PERSIST_DIR=<dir> enables it.
+    // persist_load() runs after init(), before the server reports ready; persist_save() runs at shutdown.
+    std::string persist_dir() const;
+    void persist_save();
+    void persist_load();
+
     server_slot* get_available_slot(const server_task& task);
 
     int32_t populate_vocab_pieces();
