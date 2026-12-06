@@ -3730,6 +3730,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
             {
                 result = llm.build_minicpm();
             } break;
+        case LLM_ARCH_MINICPM5_MOE:
+            {
+                result = llm.build_minicpm5_moe();
+            } break;
         case LLM_ARCH_GEMMA:
             {
                 result = llm.build_gemma();
@@ -4253,11 +4257,8 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                         }
                     } else {
                         if (gate->ne[0] == n_embd_head_v * nh) {
-                            gate = ggml_sigmoid(ctx0, gate);
-                            cb(gate, "gate", il_cb);
                             cur = ggml_reshape_2d(ctx0, cur, gate->ne[0], gate->ne[1]);
-                            //gate = ggml_reshape_3d(ctx0, gate, cur->ne[0], cur->ne[1], cur->ne[2]);
-                            cur = ggml_mul(ctx0, cur, gate);
+                            cur = ggml_fused_mul_unary(ctx0, gate, cur, GGML_UNARY_OP_SIGMOID);
                         } else {
                             auto gate_3d = ggml_reshape_3d(ctx0, gate, 1, nh, n_tokens);
                             cur = ggml_fused_mul_unary(ctx0, gate_3d, attn_3d, GGML_UNARY_OP_SIGMOID);
@@ -4414,9 +4415,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                 cur = ggml_fused_mul_unary(ctx0, gate_3d, attn_3d, GGML_UNARY_OP_SIGMOID);
             } else {
                 GGML_ASSERT(gate->ne[0] == n_embd_head_v * n_head_l);
-                gate = ggml_sigmoid(ctx0, gate);
-                cur  = ggml_mul(ctx0, cur, gate);
-                //cur = ggml_fused_mul_unary(ctx0, gate, cur, GGML_UNARY_OP_SIGMOID);
+                cur = ggml_fused_mul_unary(ctx0, gate, cur, GGML_UNARY_OP_SIGMOID);
             }
         }
         cb(cur, "attn_gated_3d", il);

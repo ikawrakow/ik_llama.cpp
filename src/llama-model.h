@@ -74,6 +74,7 @@ enum e_model {
     MODEL_13B,
     MODEL_14B,
     MODEL_15B,
+    MODEL_15B_A2_5B, // MiniCPM5-15B-A2.5B
     MODEL_16B,
     MODEL_20B,
     MODEL_27B,
