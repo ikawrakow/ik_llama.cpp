@@ -1,10 +1,11 @@
 #include "indexer_topk.cuh"
-#include <cfloat>
-#include "mmq.cuh"
-#include "quantize.cuh"
+#include "mmq_id.cuh"
+//#include "quantize.cuh"
 #include "convert.cuh"
 #include "argsort.cuh"
 #include "mma_new.cuh"
+
+#include <cfloat>
 
 template <typename mask_t>
 static __device__ __forceinline__ float indexer_mask_value(const mask_t * m, int col) {
@@ -681,15 +682,16 @@ static void indexer_topk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_pool_alloc<float> score(ctx.pool(), int64_t(n_kv)*max_rows);
     ggml_cuda_pool_alloc<int>   sorted(ctx.pool(), int64_t(n_kv)*max_rows);
     ggml_cuda_pool_alloc<float> k_f32(ctx.pool());
-    ggml_cuda_pool_alloc<char>  q_converted(ctx.pool());
+    //ggml_cuda_pool_alloc<char>  q_converted(ctx.pool());
     const float * k_data = nullptr;
     int k_ld = k->ne[0];
-    auto q_padded = GGML_PAD(q->ne[0], MATRIX_ROW_PADDING);
-    if (ggml_is_quantized(k->type)) {
-        auto nbytes_q = (size_t)(q_padded/QK8_1) * ((size_t) q->ne[1] * max_rows) * sizeof(block_q8_1);
-        nbytes_q += get_mmq_x_max_host(ggml_cuda_info().devices[ctx.device].cc)*sizeof(block_q8_1_mmq);
-        q_converted.alloc(nbytes_q);
-    } else if (k->type == GGML_TYPE_F32) {
+    //auto q_padded = GGML_PAD(q->ne[0], MATRIX_ROW_PADDING);
+    //if (ggml_is_quantized(k->type)) {
+    //    auto nbytes_q = (size_t)(q_padded/QK8_1) * ((size_t) q->ne[1] * max_rows) * sizeof(block_q8_1);
+    //    nbytes_q += get_mmq_x_max_host(ggml_cuda_info().devices[ctx.device].cc)*sizeof(block_q8_1_mmq);
+    //    q_converted.alloc(nbytes_q);
+    //} else if (k->type == GGML_TYPE_F32) {
+    if (k->type == GGML_TYPE_F32) {
         k_data = (const float *) k->data;
         k_ld   = k->nb[1]/sizeof(float);
     } else {
@@ -707,13 +709,23 @@ static void indexer_topk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         auto m_data = (const char *)m->data + istep*max_rows*m->nb[1];
         auto w_data = (const float *)w->data + first*q->ne[1];
         if (ggml_is_quantized(k->type)) {
-            quantize_mmq_q8_1_cuda((const float *)q_data, q_converted.get(), q->ne[0], q->ne[1]*nrows, 1, q_padded, k->type, ctx.stream());
-            CUDA_CHECK(cudaGetLastError());
-            mmq_args args{(const char *)k->data, q_converted.get(), kq.get(),
-                k->ne[0], k->ne[1], int64_t(k->nb[1]),
-                q_padded, q->ne[1]*nrows, q->ne[1]*nrows, k->ne[1]};
-            ggml_cuda_op_mul_mat_q(ctx, k->type, args);
-            CUDA_CHECK(cudaGetLastError());
+            auto Ql = *q;
+            Ql.ne[1] = q->ne[1]*nrows;
+            Ql.data  = (char *)q->data + istep*max_rows*q->nb[2];
+            Ql.ne[2] = Ql.ne[3] = 1;
+            Ql.nb[2] = Ql.nb[3] = Ql.ne[1]*ggml_element_size(q);
+            auto Dl  = *q;
+            Dl.type  = GGML_TYPE_F32;
+            Dl.data  = kq.get();
+            Dl.ne[0] = k->ne[1]; Dl.ne[1] = Ql.ne[1]; Dl.ne[2] = Dl.ne[3] = 1;
+            Dl.nb[0] = sizeof(float); Dl.nb[1] = Dl.ne[0]*Dl.nb[0]; Dl.nb[2] = Dl.nb[3] = Dl.ne[1]*Dl.nb[1];
+            ggml_cuda_mul_mat_q_id(ctx, k, &Ql, nullptr, &Dl, nullptr, nullptr);
+            //quantize_mmq_q8_1_cuda((const float *)q_data, q_converted.get(), q->ne[0], q->ne[1]*nrows, 1, q_padded, k->type, ctx.stream());
+            //CUDA_CHECK(cudaGetLastError());
+            //mmq_args args{(const char *)k->data, q_converted.get(), kq.get(),
+            //    k->ne[0], k->ne[1], int64_t(k->nb[1]),
+            //    q_padded, q->ne[1]*nrows, q->ne[1]*nrows, k->ne[1]};
+            //ggml_cuda_op_mul_mat_q(ctx, k->type, args);
         } else {
             // I wonder if it makes sense to use CUBLAS. If we did simple dot products we could fuse the
             // relu, mul, sum_rows all in one kernel, avoiding the k*q intermediate result.
@@ -726,6 +738,7 @@ static void indexer_topk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                        (const float *)q_data, q->ne[0],
                     &beta,      kq.get(),     k->ne[1]));
         }
+        CUDA_CHECK(cudaGetLastError());
         if (m->type == GGML_TYPE_F32) {
             k_fused_relu_mul_sum_rows<<<nrows, k_block_size, 0, ctx.stream()>>>(kq.get(), w_data, (const float *)m_data,
                     score.get(), k->ne[1], q->ne[1], m->nb[1]);
