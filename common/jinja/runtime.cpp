@@ -885,6 +885,26 @@ value call_expression::execute_impl(context & ctx) {
     // gather arguments
     func_args args(ctx);
     for (auto & arg_stmt : this->args) {
+        if (is_stmt<spread_expression>(arg_stmt)) {
+            auto spread = cast_stmt<spread_expression>(arg_stmt);
+            value spread_val = spread->argument->execute(ctx);
+            if (spread->is_dict) {
+                if (!is_val<value_object>(spread_val)) {
+                    throw std::runtime_error("** argument must be a dict: got " + spread_val->type());
+                }
+                for (const auto & pair : spread_val->as_ordered_object()) {
+                    args.push_back(mk_val<value_kwarg>(pair.first->as_string().str(), pair.second));
+                }
+            } else {
+                if (!is_val<value_array>(spread_val)) {
+                    throw std::runtime_error("* argument must be an array: got " + spread_val->type());
+                }
+                for (const auto & item : spread_val->as_array()) {
+                    args.push_back(item);
+                }
+            }
+            continue;
+        }
         auto arg_val = arg_stmt->execute(ctx);
         JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
         args.push_back(arg_val);
