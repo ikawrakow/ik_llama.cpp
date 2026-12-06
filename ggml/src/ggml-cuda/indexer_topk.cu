@@ -1,5 +1,6 @@
 #include "indexer_topk.cuh"
 #include <cfloat>
+#include <cstddef>
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "convert.cuh"
@@ -402,6 +403,321 @@ static __global__ void k_topk_select(const float * __restrict__ x, int * __restr
     for (int i = tid; i < k; i += block_size) dst[i] = ~uint32_t(sel[i]);
 }
 
+// Single-row top-k (decode) without the CUB radix sort of the whole row. Three short kernels over
+// ceil(ncols/2048) blocks of 1024 threads, the last block of each (ticket) does the per-row decision:
+//   k_topk_mb_hist<0>: histogram of key bits 31..21          -> threshold bin, remaining rank
+//   k_topk_mb_hist<1>: histogram of bits 20..10 in that bin  -> 22-bit threshold prefix (skipped if already exact)
+//   k_topk_mb_collect: keys above the prefix are taken, keys with the prefix are candidates; the last block sorts
+//                      both (bitonic, (key, ~col) descending) and writes the first k.
+// The result is the same list, in the same order, as the stable descending CUB sort (-0 == +0, lower column first
+// on ties). If more than 1024 keys share the 22-bit prefix (e.g. many -inf), the last block of the collect kernel
+// falls back to an exact single-block select over the row.
+// The kernels keep their state in a per-call scratch buffer from the context's memory pool (topk_mb_scratch);
+// its counters and histograms are zeroed by one cudaMemsetAsync before the kernels, so calls on different
+// streams or contexts do not share state, and a CUDA graph replays the memset together with the kernels.
+// On by default. GGML_CUDA_DSA_TOPK_SELECT=0 uses the CUB sort, =2 runs both and prints mismatches (debug).
+static int topk_select_mode() {
+    static const int mode = [] {
+        const char * e = getenv("GGML_CUDA_DSA_TOPK_SELECT");
+        return e ? atoi(e) : 1;
+    }();
+    return mode;
+}
+
+static constexpr int topk_mb_block   = 1024;
+static constexpr int topk_mb_items   = 2;
+static constexpr int topk_mb_per_blk = topk_mb_block*topk_mb_items;
+static constexpr int topk_mb_max_k   = 1024;
+static constexpr int topk_mb_nbins   = 2048;
+
+struct topk_mb_state {
+    uint32_t prefix;
+    uint32_t mask;
+    int      rank;
+    int      done;
+};
+// per-call state of the multi-block select; the members before `st` must be zero at the start of a call
+struct topk_mb_scratch {
+    int                hist[2][topk_mb_nbins]; // global histogram of pass 0 and pass 1
+    unsigned int       ticket[3];              // finished blocks of hist<0>, hist<1>, collect
+    int                nsel;                   // keys above the threshold prefix
+    int                ncand;                  // keys with the threshold prefix
+    topk_mb_state      st;                     // written by the last block of hist<0>/hist<1>
+    unsigned long long sel[topk_mb_max_k];
+    unsigned long long cand[topk_mb_max_k];
+};
+static constexpr size_t topk_mb_scratch_zero = offsetof(topk_mb_scratch, st);
+
+// shared-memory histogram add; up to two rounds of warp aggregation for the (common) case of many equal bins
+static __device__ __forceinline__ void topk_hist_add(int * hist, bool has, const uint32_t bin) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    uint32_t active = __ballot_sync(0xffffffffu, has);
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        if (!active) break;
+        const int      src = __ffs(active) - 1;
+        const uint32_t b   = __shfl_sync(0xffffffffu, bin, src);
+        const uint32_t m   = __ballot_sync(0xffffffffu, has && bin == b);
+        if (lane == src) atomicAdd(&hist[b], __popc(m));
+        if (m & (1u << lane)) has = false;
+        active &= ~m;
+    }
+    if (has) atomicAdd(&hist[bin], 1);
+}
+
+// descending bitonic sort of P (power of 2, <= blockDim.x) values, one per thread; s: blockDim.x values of scratch
+static __device__ __forceinline__ unsigned long long topk_bitonic_desc(unsigned long long v, unsigned long long * s, const int P) {
+    const int i = threadIdx.x;
+    for (int size = 2; size <= P; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            unsigned long long pv;
+            if (stride >= WARP_SIZE) {
+                __syncthreads();
+                s[i] = v;
+                __syncthreads();
+                pv = s[i ^ stride];
+            } else {
+                pv = __shfl_xor_sync(0xffffffffu, v, stride);
+            }
+            const bool desc  = (i & size)   == 0;
+            const bool lower = (i & stride) == 0;
+            v = (desc == lower) ? (v > pv ? v : pv) : (v < pv ? v : pv);
+        }
+    }
+    return v;
+}
+
+// true in the last block to finish (all global writes of the other blocks are visible to it)
+static __device__ __forceinline__ bool topk_mb_last_block(unsigned int * ticket, int * s_flag) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *s_flag = atomicAdd(ticket, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    const bool last = *s_flag;
+    if (last) __threadfence();
+    return last;
+}
+
+// exact single-block select of the k largest of a row (fallback), blockDim.x == topk_mb_block
+static __device__ __noinline__ void topk_row_exact(const float * __restrict__ x, int * __restrict__ dst, const int ncols, const int k) {
+    constexpr int block_size = topk_mb_block;
+    constexpr int nbins      = topk_mb_nbins;
+    __shared__ int                hist[nbins];
+    __shared__ unsigned long long sel[topk_mb_max_k];
+    __shared__ int                scratch[block_size/WARP_SIZE];
+    __shared__ uint32_t           s_prefix;
+    __shared__ int                s_rank, s_cnt;
+    const int tid = threadIdx.x;
+
+    uint32_t prefix = 0, prefix_mask = 0;
+    int rank = k;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int      shift = pass == 0 ? 21 : pass == 1 ? 10 : 0;
+        const uint32_t dmask = pass == 2 ? 0x3ffu : 0x7ffu;
+        for (int i = tid; i < nbins; i += block_size) hist[i] = 0;
+        __syncthreads();
+        for (int i0 = 0; i0 < ncols; i0 += block_size) {
+            const int i = i0 + tid;
+            const uint32_t key = i < ncols ? topk_float_to_key(x[i]) : 0;
+            const bool has = i < ncols && (key & prefix_mask) == prefix;
+            topk_hist_add(hist, has, (key >> shift) & dmask);
+        }
+        __syncthreads();
+        const int b0 = nbins - 1 - 2*tid;
+        const int c0 = hist[b0];
+        const int c1 = hist[b0 - 1];
+        int total;
+        const int before = topk_block_exclusive_sum<block_size>(c0 + c1, scratch, total);
+        if (before < rank && rank <= before + c0 + c1) {
+            const bool first = rank <= before + c0;
+            s_prefix = prefix | ((uint32_t)(first ? b0 : b0 - 1) << shift);
+            s_rank   = first ? rank - before : rank - before - c0;
+            s_cnt    = first ? c0 : c1;
+        }
+        __syncthreads();
+        prefix       = s_prefix;
+        rank         = s_rank;
+        prefix_mask |= dmask << shift;
+        if (s_cnt == rank) break;
+    }
+
+    int n_eq = 0, n_out = 0;
+    for (int i0 = 0; i0 < ncols; i0 += block_size) {
+        const int i = i0 + tid;
+        const uint32_t key = i < ncols ? topk_float_to_key(x[i]) : 0;
+        const bool gt = i < ncols && (key & prefix_mask) >  prefix;
+        const bool eq = i < ncols && (key & prefix_mask) == prefix;
+        int total;
+        const int before = topk_block_exclusive_sum<block_size>((int(gt) << 16) | int(eq), scratch, total);
+        const int eq_left = max(rank - n_eq, 0);
+        if (gt || (eq && (before & 0xffff) < eq_left)) {
+            sel[n_out + (before >> 16) + min(before & 0xffff, eq_left)] = ((unsigned long long)key << 32) | uint32_t(~i);
+        }
+        n_out += (total >> 16) + min(total & 0xffff, eq_left);
+        n_eq  += total & 0xffff;
+    }
+    __syncthreads();
+    unsigned long long v = tid < k ? sel[tid] : 0ull;
+    int P = WARP_SIZE;
+    while (P < k) P *= 2;
+    v = topk_bitonic_desc(v, sel, P);
+    if (tid < k) dst[tid] = int(~uint32_t(v));
+}
+
+template <int pass>
+static __global__ void __launch_bounds__(topk_mb_block) k_topk_mb_hist(const float * __restrict__ x, topk_mb_scratch * __restrict__ sc,
+        const int ncols, const int k) {
+    constexpr int nbins = topk_mb_nbins;
+    __shared__ int hist[nbins];
+    __shared__ int scratch[topk_mb_block/WARP_SIZE];
+    __shared__ int s_flag;
+    const int tid = threadIdx.x;
+
+    uint32_t prefix = 0, pmask = 0;
+    int rank = k;
+    if constexpr (pass == 1) {
+        const topk_mb_state st = sc->st;
+        if (st.done) return;
+        prefix = st.prefix;
+        pmask  = st.mask;
+        rank   = st.rank;
+    }
+    constexpr int shift = pass == 0 ? 21 : 10;
+
+    uint32_t key[topk_mb_items];
+    const int base = blockIdx.x*topk_mb_per_blk + tid;
+#pragma unroll
+    for (int u = 0; u < topk_mb_items; ++u) {
+        const int i = base + u*topk_mb_block;
+        key[u] = i < ncols ? topk_float_to_key(x[i]) : 0;
+    }
+    for (int b = tid; b < nbins; b += topk_mb_block) hist[b] = 0;
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < topk_mb_items; ++u) {
+        const int i = base + u*topk_mb_block;
+        topk_hist_add(hist, i < ncols && (key[u] & pmask) == prefix, (key[u] >> shift) & 0x7ffu);
+    }
+    __syncthreads();
+    for (int b = tid; b < nbins; b += topk_mb_block) {
+        if (hist[b]) atomicAdd(&sc->hist[pass][b], hist[b]);
+    }
+    if (!topk_mb_last_block(&sc->ticket[pass], &s_flag)) return;
+
+    // last block: thread t owns bins nbins-1-2t and nbins-2-2t, scanned from the largest bin down
+    const int b0 = nbins - 1 - 2*tid;
+    const int c0 = __ldcg(&sc->hist[pass][b0]);
+    const int c1 = __ldcg(&sc->hist[pass][b0 - 1]);
+    int total;
+    const int before = topk_block_exclusive_sum<topk_mb_block>(c0 + c1, scratch, total);
+    if (before < rank && rank <= before + c0 + c1) {
+        const bool first = rank <= before + c0;
+        topk_mb_state st;
+        st.prefix = prefix | ((uint32_t)(first ? b0 : b0 - 1) << shift);
+        st.mask   = pmask | (0x7ffu << shift);
+        st.rank   = first ? rank - before : rank - before - c0;
+        st.done   = (first ? c0 : c1) == st.rank;
+        sc->st = st;
+    }
+}
+
+static __global__ void __launch_bounds__(topk_mb_block) k_topk_mb_collect(const float * __restrict__ x, int * __restrict__ dst,
+        topk_mb_scratch * __restrict__ sc, const int ncols, const int k) {
+    __shared__ unsigned long long s_v[topk_mb_block];
+    __shared__ int s_flag;
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const topk_mb_state st = sc->st;
+
+    uint32_t key[topk_mb_items];
+    const int base = blockIdx.x*topk_mb_per_blk + tid;
+#pragma unroll
+    for (int u = 0; u < topk_mb_items; ++u) {
+        const int i = base + u*topk_mb_block;
+        key[u] = i < ncols ? topk_float_to_key(x[i]) : 0;
+    }
+    const uint32_t lt_mask = (1u << lane) - 1;
+#pragma unroll
+    for (int u = 0; u < topk_mb_items; ++u) {
+        const int i = base + u*topk_mb_block;
+        const uint32_t km = key[u] & st.mask;
+        const bool gt = i < ncols && km >  st.prefix;
+        const bool eq = i < ncols && km == st.prefix;
+        const unsigned long long v = ((unsigned long long)key[u] << 32) | uint32_t(~i);
+        const uint32_t mgt = __ballot_sync(0xffffffffu, gt);
+        const uint32_t meq = __ballot_sync(0xffffffffu, eq);
+        int bgt = 0, beq = 0;
+        if (lane == 0) {
+            if (mgt) bgt = atomicAdd(&sc->nsel,  __popc(mgt));
+            if (meq) beq = atomicAdd(&sc->ncand, __popc(meq));
+        }
+        bgt = __shfl_sync(0xffffffffu, bgt, 0);
+        beq = __shfl_sync(0xffffffffu, beq, 0);
+        if (gt) {
+            const int slot = bgt + __popc(mgt & lt_mask);
+            if (slot < topk_mb_max_k) sc->sel[slot] = v;
+        }
+        if (eq) {
+            const int slot = beq + __popc(meq & lt_mask);
+            if (slot < topk_mb_max_k) sc->cand[slot] = v;
+        }
+    }
+    if (!topk_mb_last_block(&sc->ticket[2], &s_flag)) return;
+
+    const int nsel  = __ldcg(&sc->nsel);
+    const int ncand = __ldcg(&sc->ncand);
+    if (nsel + ncand <= topk_mb_block) {
+        unsigned long long v = tid < nsel ? __ldcg(&sc->sel[tid]) : tid < nsel + ncand ? __ldcg(&sc->cand[tid - nsel]) : 0ull;
+        int P = WARP_SIZE;
+        while (P < nsel + ncand) P *= 2;
+        v = topk_bitonic_desc(v, s_v, P);
+        if (tid < k) dst[tid] = int(~uint32_t(v));
+    } else {
+        topk_row_exact(x, dst, ncols, k);
+    }
+}
+
+static __device__ unsigned int topk_check_calls = 0;
+static __device__ unsigned int topk_check_bad   = 0;
+static __global__ void k_topk_compare(const int * __restrict__ a, const int * __restrict__ b, const int k) {
+    __shared__ int n_pos, n_set;
+    if (threadIdx.x == 0) { n_pos = 0; n_set = 0; }
+    __syncthreads();
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+        if (a[i] != b[i]) atomicAdd(&n_pos, 1);
+        bool found = false;
+        for (int j = 0; j < k && !found; ++j) found = a[i] == b[j];
+        if (!found) atomicAdd(&n_set, 1);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned int call = atomicAdd(&topk_check_calls, 1u);
+        if (n_pos || n_set) {
+            const unsigned int nbad = atomicAdd(&topk_check_bad, 1u);
+            if (nbad < 50) printf("GGML_CUDA_DSA_TOPK_SELECT=2 MISMATCH call %u: k = %d, position mismatches = %d, set mismatches = %d\n", call, k, n_pos, n_set);
+        } else if (call < 4 || call % 4096 == 0) {
+            printf("GGML_CUDA_DSA_TOPK_SELECT=2 ok call %u: k = %d\n", call, k);
+        }
+    }
+}
+
+static void topk_select_row_launch(ggml_backend_cuda_context & ctx, const float * score, int * dst, int ncols, int nrows, int n_top_k) {
+    GGML_ASSERT(nrows == 1);
+    const int nblk = (ncols + topk_mb_per_blk - 1)/topk_mb_per_blk;
+    // per-call state: freed (stream-ordered) when this function returns, zeroed part is reset on every call/replay
+    ggml_cuda_pool_alloc<char> scratch_buf(ctx.pool(), sizeof(topk_mb_scratch));
+    topk_mb_scratch * sc = (topk_mb_scratch *)scratch_buf.get();
+    CUDA_CHECK(cudaMemsetAsync(sc, 0, topk_mb_scratch_zero, ctx.stream()));
+    k_topk_mb_hist<0><<<nblk, topk_mb_block, 0, ctx.stream()>>>(score, sc, ncols, n_top_k);
+    CUDA_CHECK(cudaGetLastError());
+    k_topk_mb_hist<1><<<nblk, topk_mb_block, 0, ctx.stream()>>>(score, sc, ncols, n_top_k);
+    CUDA_CHECK(cudaGetLastError());
+    k_topk_mb_collect<<<nblk, topk_mb_block, 0, ctx.stream()>>>(score, dst, sc, ncols, n_top_k);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 #endif
 
 static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * score, int * sorted, int * dst,
@@ -410,7 +726,18 @@ static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * 
     constexpr int max_sorted = 4096; // P*8 bytes of shared memory
     int P = 1;
     while (P < n_top_k) P *= 2;
-    // a single row is faster on the CUB radix sort
+    // the single-row (decode) case without the CUB radix sort
+    const int select_mode = topk_select_mode();
+    ggml_cuda_pool_alloc<int> select_check(ctx.pool());
+    if (select_mode > 0 && nrows == 1 && n_top_k <= topk_mb_max_k && n_top_k <= ncols) {
+        if (select_mode != 2) {
+            topk_select_row_launch(ctx, score, dst, ncols, nrows, n_top_k);
+            return;
+        }
+        select_check.alloc(n_top_k);
+        topk_select_row_launch(ctx, score, select_check.get(), ncols, nrows, n_top_k);
+    }
+    // with k_topk_select (one block per row) a single row is faster on the CUB radix sort
     if (nrows > 1 && P <= max_sorted) {
         k_topk_select<512><<<nrows, 512, P*sizeof(uint64_t), ctx.stream()>>>(score, dst, ncols, n_top_k, P);
         CUDA_CHECK(cudaGetLastError());
@@ -421,6 +748,12 @@ static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * 
     CUDA_CHECK(cudaGetLastError());
     k_copy_topk<<<nrows, 256, 0, ctx.stream()>>>(sorted, dst, ncols, n_top_k);
     CUDA_CHECK(cudaGetLastError());
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
+    if (select_check.get()) {
+        k_topk_compare<<<1, 256, 0, ctx.stream()>>>(select_check.get(), dst, n_top_k);
+        CUDA_CHECK(cudaGetLastError());
+    }
+#endif
 }
 
 static __global__ void k_indexer_apply_group_keep(float * __restrict__ score, const int * __restrict__ group_ids,
