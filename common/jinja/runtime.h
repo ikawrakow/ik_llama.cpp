@@ -535,10 +535,12 @@ struct keyword_argument_expression : public expression {
 
 struct spread_expression : public expression {
     statement_ptr argument;
-    explicit spread_expression(statement_ptr && argument) : argument(std::move(argument)) {
+    bool is_dict;
+    explicit spread_expression(statement_ptr && argument, bool is_dict = false)
+        : argument(std::move(argument)), is_dict(is_dict) {
         chk_type<expression>(this->argument);
     }
-    std::string type() const override { return "SpreadExpression"; }
+    std::string type() const override { return is_dict ? "DictSpreadExpression" : "SpreadExpression"; }
 };
 
 struct call_statement : public statement {
