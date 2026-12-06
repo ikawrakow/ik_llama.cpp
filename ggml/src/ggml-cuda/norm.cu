@@ -549,11 +549,173 @@ static void l2_norm_f32_nc_cuda(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Register-cached fused rms_norm (+ optional preceding mul_multi_add).
+//
+// Same thread -> column mapping (col = tid + k*block_size), same accumulation order, same block
+// reduction and same final expression as fused_rms_norm_f32<block_size, float>, so the result is
+// bitwise identical. The difference: all loads of a row (x and the norm weight y) are issued up
+// front and kept in registers, so the single-block (latency bound) decode case does not pay
+// one L2/DRAM round trip per element and pass.
+//
+// nused > 0: x is not read from a contiguous row but computed like mul_multi_add_f32:
+//     x[col] = sum_{j < nused} src0[i1, j, col] * src1[i1, j]   (same order as mul_multi_add_f32)
+// and optionally also written to mmadd_dst (the mul_multi_add result tensor).
+// ---------------------------------------------------------------------------------------------
+#define SK_MMADD_MAX_USED 8
+
+template <int block_size, int NPT>
+static __global__ void k_sk_rms_norm_reg(
+        const float * __restrict__ x,                         // nused == 0: contiguous rows of ncols
+        const char * src0, int64_t nb01, int64_t nb02,        // nused  > 0: mul_multi_add inputs
+        const char * src1, int64_t nb11, int64_t nb12,
+        int nused, float * mmadd_dst, int64_t mmadd_nb1,
+        const float * __restrict__ y, float * dst, const int ncols, const float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    float yv[NPT];
+    float xv[NPT];
+
+#pragma unroll
+    for (int k = 0; k < NPT; ++k) {
+        const int col = tid + k*block_size;
+        yv[k] = col < ncols ? y[col] : 0.0f;
+    }
+
+    if (nused == 0) {
+        const float * xr = x + (int64_t)row*ncols;
+#pragma unroll
+        for (int k = 0; k < NPT; ++k) {
+            const int col = tid + k*block_size;
+            xv[k] = col < ncols ? xr[col] : 0.0f;
+        }
+    } else {
+        const char * c0 = src0 + row*nb02;
+        const char * c1 = src1 + row*nb12;
+        float w[SK_MMADD_MAX_USED];
+#pragma unroll
+        for (int j = 0; j < SK_MMADD_MAX_USED; ++j) {
+            w[j] = j < nused ? *(const float *)(c1 + j*nb11) : 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < NPT; ++k) {
+            xv[k] = 0;
+        }
+        // identical to mul_multi_add_f32: sum = 0; for j: sum += x0[i0] * x1[0];
+#pragma unroll
+        for (int j = 0; j < SK_MMADD_MAX_USED; ++j) {
+            if (j < nused) {
+                const float * x0 = (const float *)(c0 + j*nb01);
+#pragma unroll
+                for (int k = 0; k < NPT; ++k) {
+                    const int col = tid + k*block_size;
+                    if (col < ncols) {
+                        xv[k] += x0[col] * w[j];
+                    }
+                }
+            }
+        }
+        if (mmadd_dst) {
+            float * r = (float *)((char *)mmadd_dst + row*mmadd_nb1);
+#pragma unroll
+            for (int k = 0; k < NPT; ++k) {
+                const int col = tid + k*block_size;
+                if (col < ncols) r[col] = xv[k];
+            }
+        }
+    }
+
+    float tmp = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NPT; ++k) {
+        const int col = tid + k*block_size;
+        if (col < ncols) {
+            const float xi = xv[k];
+            tmp += xi * xi;
+        }
+    }
+
+    tmp = warp_reduce_sum(tmp);
+    if (block_size > WARP_SIZE) {
+        __shared__ float s_sum[32];
+        int warp_id = threadIdx.x / WARP_SIZE;
+        int lane_id = threadIdx.x % WARP_SIZE;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = lane_id < block_size/WARP_SIZE ? s_sum[lane_id] : 0.0f;
+        tmp = warp_reduce_sum(tmp);
+    }
+
+    const float mean = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+    float * dr = dst + (int64_t)row*ncols;
+#pragma unroll
+    for (int k = 0; k < NPT; ++k) {
+        const int col = tid + k*block_size;
+        if (col < ncols) {
+            dr[col] = scale * yv[k] * xv[k];
+        }
+    }
+}
+
+// Same block size choice as fused_rms_norm_f32_cuda (rms branch) for ncols >= 256.
+// Returns false (nothing launched) when the shape is not covered.
+static bool sk_rms_norm_reg_launch(const float * x,
+        const char * src0, int64_t nb01, int64_t nb02, const char * src1, int64_t nb11, int64_t nb12,
+        int nused, float * mmadd_dst, int64_t mmadd_nb1,
+        const float * y, float * dst, const int ncols, const int nrows, const float eps, cudaStream_t stream) {
+    if (ncols < 256 || nused < 0 || nused > SK_MMADD_MAX_USED) return false;
+    const int bs  = ncols < 1024 ? 256 : 1024;
+    const int npt = (ncols + bs - 1)/bs;
+    if (npt > 8) return false;
+#define SK_LAUNCH(BS, N) k_sk_rms_norm_reg<BS, N><<<nrows, BS, 0, stream>>>(x, src0, nb01, nb02, src1, nb11, nb12, \
+        nused, mmadd_dst, mmadd_nb1, y, dst, ncols, eps)
+    if (bs == 256) {
+        switch (npt) {
+            case 1: SK_LAUNCH(256, 1); break;
+            case 2: SK_LAUNCH(256, 2); break;
+            case 3: SK_LAUNCH(256, 3); break;
+            default: SK_LAUNCH(256, 4); break;
+        }
+    } else {
+        switch (npt) {
+            case 1: SK_LAUNCH(1024, 1); break;
+            case 2: SK_LAUNCH(1024, 2); break;
+            case 3: SK_LAUNCH(1024, 3); break;
+            case 4: SK_LAUNCH(1024, 4); break;
+            case 5: SK_LAUNCH(1024, 5); break;
+            case 6: SK_LAUNCH(1024, 6); break;
+            case 7: SK_LAUNCH(1024, 7); break;
+            default: SK_LAUNCH(1024, 8); break;
+        }
+    }
+#undef SK_LAUNCH
+    return true;
+}
+
+// on by default; NAME=0 disables (for A/B comparisons)
+static bool sk_env_flag(const char * name, bool def) {
+    const char * e = getenv(name);
+    return e ? atoi(e) != 0 : def;
+}
+
 template <typename src_t>
 static void fused_rms_norm_f32_cuda(const src_t * x, const float * y, float * dst,
         const int ncols, const int nrows, const float eps, bool is_norm, cudaStream_t stream) {
     constexpr int kBlockSize = 256;
     GGML_ASSERT(ncols % WARP_SIZE == 0);
+    if constexpr (std::is_same_v<src_t, float>) {
+        // register-cached variant (bitwise identical), see k_sk_rms_norm_reg; GGML_CUDA_RMS_NORM_REG=0 disables it
+        static const bool use_reg = sk_env_flag("GGML_CUDA_RMS_NORM_REG", true);
+        if (use_reg && !is_norm && sk_rms_norm_reg_launch(x, nullptr, 0, 0, nullptr, 0, 0, 0, nullptr, 0,
+                    y, dst, ncols, nrows, eps, stream)) {
+            return;
+        }
+    }
     if (is_norm) {
         if (ncols < kBlockSize) {
             switch (ncols) {
@@ -1337,4 +1499,53 @@ void ggml_cuda_op_fused_rms_add(ggml_backend_cuda_context & ctx, ggml_tensor * a
                 (const nv_bfloat16 *)src->data, (const float *)rms->src[1]->data,
                 (const float *)add->src[1]->data, eps, ctx.stream());
     }
+}
+
+// mul_multi_add (DeepSeek-V4 hyper-connection weighted sum) followed by
+// fused_rms_norm of its result -> one kernel. Writes both the mul_multi_add result and the norm.
+bool ggml_cuda_fuse_hc_norm_enabled() {
+    static const bool on = sk_env_flag("GGML_CUDA_FUSE_HC_NORM", true);
+    return on;
+}
+
+bool ggml_cuda_op_mul_multi_add_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * mmadd, ggml_tensor * norm) {
+    if (mmadd->op != GGML_OP_MUL_MULTI_ADD || norm->op != GGML_OP_FUSED_RMS_NORM) return false;
+    const ggml_tensor * src0 = mmadd->src[0];
+    const ggml_tensor * src1 = mmadd->src[1];
+    const ggml_tensor * w    = norm->src[1];
+    if (mmadd->src[2] || mmadd->src[3]) return false;               // scaled/ids variant not covered
+    if (norm->src[0] != mmadd || !w) return false;
+    if (norm->op_params[1] > 1) return false;                        // grouped norm
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || mmadd->type != GGML_TYPE_F32 ||
+        w->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32) return false;
+    if (src0->ne[3] != 1 || src1->ne[0] != 1 || src0->ne[1] != src1->ne[1] || src0->ne[2] != src1->ne[2]) return false;
+    if (src0->nb[0] != sizeof(float)) return false;
+    if (!ggml_is_contiguous(mmadd) || !ggml_is_contiguous(norm) || !ggml_is_contiguous(w)) return false;
+    if (w->ne[0] != mmadd->ne[0] || ggml_nrows(w) != 1 || !ggml_are_same_shape(mmadd, norm)) return false;
+    if (mmadd->ne[0] % WARP_SIZE != 0) return false;
+    if (mmadd->ne[2] != 1 || mmadd->ne[3] != 1 || mmadd->ne[1] != src0->ne[2]) return false;
+    const int nused = (int) src0->ne[1];
+    if (nused < 1 || nused > SK_MMADD_MAX_USED) return false;
+
+    // The norm result must not alias any input of the fused kernel (each block reads only its own
+    // token, but inputs of other tokens could be overwritten). Exact aliasing with the mul_multi_add
+    // result is fine: then that result is simply not written separately.
+    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data, * a1 = a0 + ggml_nbytes(a);
+        const char * b0 = (const char *) b->data, * b1 = b0 + ggml_nbytes(b);
+        return a0 < b1 && b0 < a1;
+    };
+    if (overlaps(norm, src0) || overlaps(norm, src1) || overlaps(norm, w)) return false;
+    if (overlaps(mmadd, src0) || overlaps(mmadd, src1)) return false;
+    const bool alias = norm->data == mmadd->data;
+    if (!alias && overlaps(norm, mmadd)) return false;
+
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(float));
+
+    return sk_rms_norm_reg_launch(nullptr,
+            (const char *) src0->data, src0->nb[1], src0->nb[2],
+            (const char *) src1->data, src1->nb[1], src1->nb[2],
+            nused, alias ? nullptr : (float *) mmadd->data, mmadd->nb[1],
+            (const float *) w->data, (float *) norm->data, (int) mmadd->ne[0], (int) mmadd->ne[1], eps, ctx.stream());
 }
