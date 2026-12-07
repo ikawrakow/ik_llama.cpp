@@ -714,7 +714,6 @@ bool create_tensors_helper::create_minicpm5_moe_tensors(const LLM_TN & tn) {
     create_embd_output(tn, n_embd, n_vocab, true);
 
     for (int i = 0; i < n_layer; ++i) {
-        ggml_context * ctx_layer = ctx_for_layer(i);
         ggml_context * ctx_split = ctx_for_layer_split(i);
 
         auto & layer = model.layers[i];
@@ -733,8 +732,8 @@ bool create_tensors_helper::create_minicpm5_moe_tensors(const LLM_TN & tn) {
             const int64_t n_ff_exp   = hparams.n_ff_exp_layer(i);
             const int64_t n_ff_shexp = (hparams.n_ff_shexp > 0 ? hparams.n_ff_shexp : n_ff_exp) * n_expert_shared;
 
-            layer.ffn_gate_inp    = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert});
-            layer.ffn_exp_probs_b = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert});
+            layer.ffn_gate_inp    = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert});
+            layer.ffn_exp_probs_b = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert});
 
             use_mmap_buffer &= !create_std_ffn_exps(n_embd, tn, i, 0, n_ff_exp, ctx_split);
 
