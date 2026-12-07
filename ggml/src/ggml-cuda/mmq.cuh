@@ -4865,29 +4865,35 @@ static __global__ void mul_mat_q(
 
 template <ggml_type type, int mmq_x, int nwarps, bool need_check>
 static __global__ void mul_mat_q_stream_k_fixup(
-    float * __restrict__ dst, const float * __restrict__ tmp_last_tile, const int ne00, const int ne01, const int ne11, const int ne0, const int block_num_mmq) {
+    float * __restrict__ dst, const float * __restrict__ tmp_last_tile, const int ne00, const int ne01, const int ne11, const int ne0,
+    const int nty, const int64_t ntiles, const int block_num_mmq) {
 
     constexpr int     mmq_y           = get_mmq_y_device();
     constexpr int     qk              = ggml_cuda_type_traits<type>::qk;
     constexpr int     blocks_per_iter = MMQ_ITER_K / qk;
     const     int64_t blocks_per_ne00 = (ne00 + qk - 1) / qk;
 
-    float sum[mmq_x*mmq_y / (nwarps*WARP_SIZE)] = {0.0f};
+    const int64_t tile = blockIdx.x*ntiles/gridDim.x;
+    const int it = tile % nty;
+    const int jt = tile / nty;
+    const int j = blockIdx.y*nwarps + threadIdx.y;
+    const int i_max = ne01 - it*mmq_y - 1;
+    if (jt*mmq_x + j >= ne11 || (need_check && int(threadIdx.x) > i_max)) {
+        return;
+    }
 
-    const int ntx = (ne11 + mmq_x - 1) / mmq_x;
-    const int nty = (ne01 + mmq_y - 1) / mmq_y;
-
+    float sum[mmq_y/WARP_SIZE] = {0.0f};
     bool any_fixup = false;
 
-    const int bidx_start = ((blockIdx.y*nty + blockIdx.x)     * block_num_mmq)                           / (gridDim.y*gridDim.x);
-    const int bidx_stop  = ((blockIdx.y*nty + blockIdx.x + 1) * block_num_mmq + gridDim.y*gridDim.x - 1) / (gridDim.y*gridDim.x);
+    const int bidx_start = tile*block_num_mmq / ntiles;
+    const int bidx_stop  = ((tile + 1)*block_num_mmq + ntiles - 1) / ntiles;
 
     int64_t kbc_0;
-    int64_t kbc_stop_0 = (int64_t) bidx_start*blocks_per_ne00*ntx*nty / block_num_mmq;
+    int64_t kbc_stop_0 = (int64_t) bidx_start*blocks_per_ne00*ntiles / block_num_mmq;
 
     for (int bidx = bidx_start; bidx < bidx_stop; ++bidx) {
         kbc_0 = kbc_stop_0;
-        kbc_stop_0 = (int64_t) (bidx + 1)*blocks_per_ne00*ntx*nty / block_num_mmq;
+        kbc_stop_0 = (int64_t) (bidx + 1)*blocks_per_ne00*ntiles / block_num_mmq;
 
         const int64_t kbc      = kbc_0      - (kbc_0      % blocks_per_ne00) % blocks_per_iter;
         const int64_t kbc_stop = kbc_stop_0 - (kbc_stop_0 % blocks_per_ne00) % blocks_per_iter;
@@ -4897,25 +4903,18 @@ static __global__ void mul_mat_q_stream_k_fixup(
             continue;
         }
 
-        const int jt =  kbc_stop /    (blocks_per_ne00*nty);
-        const int it = (kbc_stop - jt*(blocks_per_ne00*nty)) / blocks_per_ne00;
-
         // Skip fixup tile if it's unrelated to the output tile assigned to this CUDA block:
-        if (it != blockIdx.x || jt != blockIdx.y) {
+        if (kbc_stop / blocks_per_ne00 != tile) {
             continue;
         }
 
         any_fixup = true;
 
 #pragma unroll
-        for (int j0 = 0; j0 < mmq_x; j0 += nwarps) {
-            const int j = j0 + threadIdx.y;
-
-#pragma unroll
-            for (int i0 = 0; i0 < mmq_y; i0 += WARP_SIZE) {
-                const int i = i0 + threadIdx.x;
-
-                sum[(j0/nwarps) * (mmq_y/WARP_SIZE) + i0/WARP_SIZE] += tmp_last_tile[bidx*(mmq_x*mmq_y) + j*mmq_y + i];
+        for (int i0 = 0; i0 < mmq_y; i0 += WARP_SIZE) {
+            const int i = i0 + threadIdx.x;
+            if (!need_check || i <= i_max) {
+                sum[i0/WARP_SIZE] += tmp_last_tile[bidx*(mmq_x*mmq_y) + j*mmq_y + i];
             }
         }
     }
@@ -4924,28 +4923,12 @@ static __global__ void mul_mat_q_stream_k_fixup(
         return;
     }
 
-    dst += blockIdx.y*mmq_x*ne0 + blockIdx.x*mmq_y;
-
-    const int i_max = ne01 - blockIdx.x*mmq_y - 1;
-    const int j_max = ne11 - blockIdx.y*mmq_x - 1;
-
+    dst += int64_t(jt*mmq_x + j)*ne0 + it*mmq_y;
 #pragma unroll
-    for (int j0 = 0; j0 < mmq_x; j0 += nwarps) {
-        const int j = j0 + threadIdx.y;
-
-        if (j > j_max) {
-            return;
-        }
-
-#pragma unroll
-        for (int i0 = 0; i0 < mmq_y; i0 += WARP_SIZE) {
-            const int i = i0 + threadIdx.x;
-
-            if (need_check && i > i_max) {
-                continue;
-            }
-
-            dst[j*ne0 + i] += sum[(j0/nwarps) * (mmq_y/WARP_SIZE) + i0/WARP_SIZE];
+    for (int i0 = 0; i0 < mmq_y; i0 += WARP_SIZE) {
+        const int i = i0 + threadIdx.x;
+        if (!need_check || i <= i_max) {
+            dst[i] += sum[i0/WARP_SIZE];
         }
     }
 }
@@ -5005,9 +4988,15 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     }
 
     const dim3 block_nums_mmq(nsm, 1, 1);
+    const int64_t ntiles = int64_t(nty)*ntx;
+    const bool fixup_needed = args.ne00 > MMQ_ITER_K && ntiles % nsm != 0;
+    const dim3 block_nums_fixup(std::min<int64_t>(ntiles, nsm), mmq_x/MMQ_NWARPS, 1);
 
     ggml_cuda_pool & pool = ctx.pool(id);
-    ggml_cuda_pool_alloc<float> tmp_fixup(pool, block_nums_mmq.x * mmq_x*mmq_y);
+    ggml_cuda_pool_alloc<float> tmp_fixup(pool);
+    if (fixup_needed) {
+        tmp_fixup.alloc(block_nums_mmq.x * mmq_x*mmq_y);
+    }
 
     if (args.ne01 % mmq_y == 0) {
         constexpr bool need_check = false;
@@ -5015,8 +5004,10 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
         mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail><<<block_nums_mmq, block_dims, shmem, stream>>>
             (args.x, args.y, args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0);
 
-        mul_mat_q_stream_k_fixup<type, mmq_x, MMQ_NWARPS, need_check><<<block_nums_xy_tiling, block_dims, 0, stream>>>
-            (args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.ne11, args.ne0, block_nums_mmq.x);
+        if (fixup_needed) {
+            mul_mat_q_stream_k_fixup<type, mmq_x, MMQ_NWARPS, need_check><<<block_nums_fixup, block_dims, 0, stream>>>
+                (args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.ne11, args.ne0, nty, ntiles, block_nums_mmq.x);
+        }
 
     } else {
         constexpr bool need_check = true;
@@ -5024,8 +5015,10 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
         mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail><<<block_nums_mmq, block_dims, shmem, stream>>>
             (args.x, args.y, args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0);
 
-        mul_mat_q_stream_k_fixup<type, mmq_x, MMQ_NWARPS, need_check><<<block_nums_xy_tiling, block_dims, 0, stream>>>
-            (args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.ne11, args.ne0, block_nums_mmq.x);
+        if (fixup_needed) {
+            mul_mat_q_stream_k_fixup<type, mmq_x, MMQ_NWARPS, need_check><<<block_nums_fixup, block_dims, 0, stream>>>
+                (args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.ne11, args.ne0, nty, ntiles, block_nums_mmq.x);
+        }
 
     }
 }

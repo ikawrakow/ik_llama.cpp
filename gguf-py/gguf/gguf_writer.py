@@ -1041,6 +1041,9 @@ class GGUFWriter:
     def add_ssm_group_count(self, value: int) -> None:
         self.add_uint32(Keys.SSM.GROUP_COUNT.format(arch=self.arch), value)
 
+    def add_ssm_output_gate_silu(self, value: bool) -> None:
+        self.add_bool(Keys.SSM.OUTPUT_GATE_SILU.format(arch=self.arch), value)
+
     def add_ssm_dt_b_c_rms(self, value: bool) -> None:
         self.add_bool(Keys.SSM.DT_B_C_RMS.format(arch=self.arch), value)
 

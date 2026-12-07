@@ -219,7 +219,7 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
-    // LLAMA_MOE_ASYNC_JOIN=1: a backend that just queued host->device copies of host intermediates may ask the
+    // A backend that just queued host->device copies of host intermediates may ask the
     // scheduler to defer the host wait. Returns true if the scheduler recorded an event on the backend (after the
     // queued copies) and will wait for it before the host can overwrite CPU-backend data; false = sync as before.
     GGML_API bool                 ggml_backend_sched_defer_input_sync(ggml_backend_sched_t sched, ggml_backend_t backend);

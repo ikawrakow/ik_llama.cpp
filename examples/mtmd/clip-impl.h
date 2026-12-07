@@ -247,6 +247,11 @@ static projector_type clip_projector_type_from_string(const std::string & str) {
             return pair.first;
         }
     }
+    // upstream llama.cpp (and unsloth's DeepSeek-V4.1 mmproj) name the V4.1 vision projector
+    // "deepseek41v"; tensors, hparams and preprocessing are the ones PROJECTOR_TYPE_DEEPSEEK41 reads
+    if (str == "deepseek41v") {
+        return PROJECTOR_TYPE_DEEPSEEK41;
+    }
     return PROJECTOR_TYPE_UNKNOWN;
 }
 

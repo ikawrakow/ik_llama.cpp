@@ -94,7 +94,7 @@ int32_t llama_model_dflash_block_size(const struct llama_model * model);
 int32_t llama_model_dflash_mask_token_id(const struct llama_model * model);
 int32_t llama_model_dflash_n_target_layers(const struct llama_model * model);
 int32_t llama_model_dflash_n_target_features(const struct llama_model * model);
-int32_t llama_model_dflash_target_streams(const struct llama_model * model);
+bool llama_model_dflash_target_attn_input(const struct llama_model * model_dft, const struct llama_model * model_tgt);
 int32_t llama_model_dflash_target_layer_ids(const struct llama_model * model, int32_t * layer_ids, int32_t capacity);
 int32_t llama_model_dflash_target_mask_token_id(const struct llama_model * model);
 bool llama_model_dflash_has_dspark_head(const struct llama_model * model);
@@ -126,7 +126,7 @@ bool llama_set_dflash_target_features_view(
         const llama_pos * target_positions,
         const llama_dflash_window_update * window_update = nullptr);
 
-bool llama_set_dflash_capture_layers(struct llama_context * ctx, const int32_t * layer_ids, int32_t n_layers);
+bool llama_set_dflash_capture_layers(struct llama_context * ctx, const int32_t * layer_ids, int32_t n_layers, bool attn_input);
 void llama_clear_dflash_capture(struct llama_context * ctx);
 void llama_begin_dflash_capture_batch(struct llama_context * ctx, int32_t expected_rows, bool new_batch);
 void llama_finish_dflash_capture_batch(struct llama_context * ctx, bool is_prompt_warmup);

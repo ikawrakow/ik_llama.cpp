@@ -32,9 +32,9 @@ struct lookup_result {
     ggml_tensor * share_cpu_bias_ids = nullptr;
     bool share_ids_ready = false;
     // The cached GPU experts of this share-split layer may run concurrently with the CPU experts
-    // (default on; LLAMA_MOE_OVERLAP=0 disables it).
+    // (whenever the share ids are ready).
     bool overlap = false;
-    // LLAMA_MOE_DIRECT_IDS=1: the GPU map lookup opens the cached-expert split itself (no separate lookup
+    // Direct ids: the GPU map lookup opens the cached-expert split itself (no separate lookup
     // splits) and the CPU map lookup runs on the CPU inside the CPU expert split. Only with overlap and
     // without expert biases; the bias ids are then placeholders and must not be used.
     bool direct = false;
