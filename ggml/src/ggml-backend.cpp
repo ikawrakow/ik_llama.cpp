@@ -2760,7 +2760,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_sched_split * hot = &splits[i+1];
             ggml_backend_sched_split * cpu = &splits[i+2];
             ggml_backend_t cpu_backend = sched->backends[cpu->backend_id];
-            // The expert split opens with the expert op itself, or (LLAMA_MOE_DIRECT_IDS) with the marked GPU
+            // The expert split opens with the expert op itself, or (direct ids) with the marked GPU
             // map lookup directly followed by the expert op.
             auto is_expert_op = [](const ggml_tensor * t) {
                 return t->op == GGML_OP_MOE_FUSED_UP_GATE || t->op == GGML_OP_MUL_MAT_ID;
