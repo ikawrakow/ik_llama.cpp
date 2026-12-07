@@ -43,6 +43,8 @@ struct create_tensors_helper : public create_tensors_helper_interface {
 
     bool create_llama_tensors(const LLM_TN & tn);
 
+    bool create_minicpm5_moe_tensors(const LLM_TN & tn);
+
     bool create_nanbeige_tensors(const LLM_TN & tn);
 
     bool create_inkling2_loop_tensors(const LLM_TN & tn);
@@ -699,6 +701,49 @@ bool create_tensors_helper::create_llama_tensors(const LLM_TN & tn) {
                     ml.create_tensor_as_view(ctx_split, layer.ffn_up_exps,   tn(LLM_TENSOR_FFN_UP_EXP,   "weight", i, x), { n_embd, n_ff }, layer.ffn_up_exps->nb[2]*x);
                 }
             }
+        }
+    }
+    return use_mmap_buffer;
+}
+
+bool create_tensors_helper::create_minicpm5_moe_tensors(const LLM_TN & tn) {
+    LOADING_PRELUDE
+
+    const int64_t n_expert_shared = hparams.n_expert_shared;
+
+    create_embd_output(tn, n_embd, n_vocab, true);
+
+    for (int i = 0; i < n_layer; ++i) {
+        ggml_context * ctx_split = ctx_for_layer_split(i);
+
+        auto & layer = model.layers[i];
+
+        layer.attn_norm = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd});
+
+        // Q/K/V merge, gate stays separate
+        use_mmap_buffer &= !merge_qkv(tn, i, 0);
+
+        layer.wo = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd});
+        layer.wqkv_gate = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head_k * n_head});
+
+        layer.ffn_norm = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd});
+
+        if (static_cast<uint32_t>(i) >= hparams.n_layer_dense_lead) {
+            const int64_t n_ff_exp   = hparams.n_ff_exp_layer(i);
+            const int64_t n_ff_shexp = (hparams.n_ff_shexp > 0 ? hparams.n_ff_shexp : n_ff_exp) * n_expert_shared;
+
+            layer.ffn_gate_inp    = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert});
+            layer.ffn_exp_probs_b = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert});
+
+            use_mmap_buffer &= !create_std_ffn_exps(n_embd, tn, i, 0, n_ff_exp, ctx_split);
+
+            if (n_expert_shared > 0) {
+                layer.ffn_gate_shexp = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp});
+                layer.ffn_down_shexp = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd});
+                layer.ffn_up_shexp   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp});
+            }
+        } else {
+            create_std_ffn(i, tn, layer, n_ff, n_embd, ctx_split);
         }
     }
     return use_mmap_buffer;
@@ -7038,6 +7083,8 @@ bool create_tensors_helper::create_tensors() {
         case LLM_ARCH_GRANITE_MOE:
         case LLM_ARCH_MISTRAL3:
             use_mmap_buffer = create_llama_tensors(tn); break;
+        case LLM_ARCH_MINICPM5_MOE:
+            use_mmap_buffer = create_minicpm5_moe_tensors(tn); break;
         case LLM_ARCH_MUSE_GLIMMER:
             use_mmap_buffer = create_muse_glimmer_tensors(tn); break;
         case LLM_ARCH_RICURSIVE:

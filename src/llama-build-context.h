@@ -332,6 +332,7 @@ struct llm_build_context {
     ggml_cgraph * build_internlm2();
 
     ggml_cgraph * build_minicpm();
+    ggml_cgraph * build_minicpm5_moe();
 
     ggml_cgraph * build_gemma();
 
