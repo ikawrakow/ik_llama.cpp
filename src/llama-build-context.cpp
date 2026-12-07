@@ -2282,7 +2282,7 @@ llm_expert_gating_func_type   gating_op,
             cb(cpu_down, "ffn_moe_down_cpu", il);
             cb(experts, "ffn_moe_down_merged", il);
             cb(result, "ffn_moe_cpu_share_out", il);
-            if (overlap && llm_moe_cache_detail::shexp_early_enabled() && llm_moe_cache_detail::overlap_extra()) {
+            if (overlap && llm_moe_cache_detail::overlap_extra()) {
                 // Shared expert inside the overlap window: expand the cached GPU experts first (they open the
                 // marked split), then the independent extra work, so both run on the GPU while the CPU
                 // computes its experts. The merge still waits for the CPU result; the caller's add is unchanged.
