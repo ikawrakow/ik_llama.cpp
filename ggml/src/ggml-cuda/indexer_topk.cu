@@ -257,16 +257,6 @@ static void indexer_score_cuda(const half2 * q, const ggml_tensor * k, const flo
     CUDA_CHECK(cudaGetLastError());
 }
 
-static __global__ void k_copy_topk(const int * __restrict__ sorted, int * dst, const int ncols, const int n_top_k) {
-    const int row = blockIdx.x;
-    const int col = threadIdx.x;
-    sorted += int64_t(ncols)*row;
-    dst    += int64_t(n_top_k)*row;
-    for (int i = col; i < n_top_k; i += blockDim.x) {
-        dst[i] = sorted[i];
-    }
-}
-
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
 
 static __device__ __forceinline__ uint32_t topk_float_to_key(float x) {
@@ -404,7 +394,48 @@ static __global__ void k_topk_select(const float * __restrict__ x, int * __restr
 
 #endif
 
-static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * score, int * sorted, int * dst,
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11070
+#    define GGML_CUDA_USE_CUB
+#endif  // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11070
+
+#ifdef GGML_CUDA_USE_CUB
+#include <cub/cub.cuh>
+#if (CCCL_MAJOR_VERSION > 3 || \
+    (CCCL_MAJOR_VERSION == 3 && CCCL_MINOR_VERSION > 4) || \
+    (CCCL_MAJOR_VERSION == 3 && CCCL_MINOR_VERSION == 4 && CCCL_PATCH_VERSION >= 3))
+#define CUB_TOP_K_AVAILABLE
+#include <cuda/iterator>
+using namespace cub;
+static void cub_topk_select(ggml_backend_cuda_context & ctx, int ncols, int k, const float * src, int * dst) {
+    auto req   = cuda::execution::require(cuda::execution::determinism::not_guaranteed,
+                                          cuda::execution::output_ordering::unsorted);
+    auto s_env = cuda::stream_ref{ctx.stream()};
+    auto env   = cuda::std::execution::env{s_env, req};
+
+    auto indexes_in = cuda::make_counting_iterator(0);
+
+    size_t storage_bytes = 0;
+    CUDA_CHECK(DeviceTopK::MaxPairs(nullptr, storage_bytes, src, cuda::discard_iterator(), indexes_in, dst, ncols, k, env));
+
+    ggml_cuda_pool_alloc<uint8_t> temp_storage_alloc(ctx.pool(), storage_bytes);
+    auto temp_storage = temp_storage_alloc.get();
+
+    CUDA_CHECK(DeviceTopK::MaxPairs(temp_storage, storage_bytes, src, cuda::discard_iterator(), indexes_in, dst, ncols, k, env));
+}
+#endif  // CCCL >= 3.4.3
+#endif  // GGML_CUDA_USE_CUB
+
+static __global__ void k_copy_topk(const int * __restrict__ sorted, int * dst, const int ncols, const int n_top_k) {
+    const int row = blockIdx.x;
+    const int col = threadIdx.x;
+    sorted += int64_t(ncols)*row;
+    dst    += int64_t(n_top_k)*row;
+    for (int i = col; i < n_top_k; i += blockDim.x) {
+        dst[i] = sorted[i];
+    }
+}
+
+static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * score, [[maybe_unused]] int * sorted, int * dst,
         int ncols, int nrows, int n_top_k) {
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
     constexpr int max_sorted = 4096; // P*8 bytes of shared memory
@@ -414,6 +445,12 @@ static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * 
     if (nrows > 1 && P <= max_sorted) {
         k_topk_select<512><<<nrows, 512, P*sizeof(uint64_t), ctx.stream()>>>(score, dst, ncols, n_top_k, P);
         CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
+#ifdef CUB_TOP_K_AVAILABLE
+    if (nrows == 1 && ncols >= 2*n_top_k) {
+        cub_topk_select(ctx, ncols, n_top_k, score, dst);
         return;
     }
 #endif
@@ -478,7 +515,7 @@ static __global__ void k_indexer_group_max(const float * __restrict__ score, flo
     }
 }
 
-static void indexer_topk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     auto op = ggml_unary_op(dst->op_params[0]);
     GGML_ASSERT(op == GGML_UNARY_OP_RELU);
     auto k = dst->src[0];
@@ -741,10 +778,6 @@ static void indexer_topk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         finish_rows(score.get(), sorted.get(), nrows, first);
     }
 
-}
-
-void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    indexer_topk_impl(ctx, dst);
 }
 
 template <typename mask_t>
