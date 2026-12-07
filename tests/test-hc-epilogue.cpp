@@ -1,16 +1,15 @@
 // Correctness check for the DeepSeek-V4 HC pre-mix chain on CUDA:
 //   rms_norm (no weight, op_params[1] = 1) -> mul_mat(hc_fn [K x 24]) -> hc_pre (S = 4, Sinkhorn)
-// The CUDA backend runs this as k_rms_norm_mul_mat_partial + k_rms_norm_mul_mat_final + k_hc_pre
-// or (default) as partial + k_rms_norm_mul_mat_final_hc (fused warp epilogue).
+// With -cuda dsv4-hc=1 the CUDA backend runs this as k_rms_norm_mul_mat_partial + k_rms_norm_mul_mat_final_hc
+// (fused warp epilogue). A SCALE(1.0) between the mul_mat and hc_pre prevents the epilogue fusion, so the same
+// backend then runs partial + k_rms_norm_mul_mat_final + k_hc_pre.
 //
 // Usage:
 //   test-hc-epilogue [out.bin [ref.bin]]
 //     - always: compares CUDA against the CPU backend (tolerance check, prints max abs error)
+//     - always: compares the fused epilogue bitwise against the two-kernel path
 //     - out.bin: writes the raw CUDA outputs (mixes + hc_pre for every case) to this file
-//     - ref.bin: compares the CUDA outputs bitwise against an earlier dump (e.g. from the unfused run)
-// Bitwise fused vs unfused:
-//   GGML_CUDA_FUSE_HC_EPILOGUE=0 ./test-hc-epilogue ref.bin
-//   ./test-hc-epilogue out.bin ref.bin
+//     - ref.bin: compares the CUDA outputs bitwise against an earlier dump
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -39,7 +38,7 @@ struct hc_result {
     std::vector<float> out;
 };
 
-static hc_result run_case(ggml_backend_t backend, const hc_case & c, uint32_t seed) {
+static hc_result run_case(ggml_backend_t backend, const hc_case & c, uint32_t seed, bool split_epilogue = false) {
     const int S = 4;
     const int N = S*(S + 2);
 
@@ -54,7 +53,9 @@ static hc_result run_case(ggml_backend_t backend, const hc_case & c, uint32_t se
     ggml_tensor * normed = ggml_rms_norm(ctx, x, 1e-6f);
     normed->op_params[1] = 1; // as in build_hc_pre: allows the CUDA rms_norm + mul_mat fusion
     ggml_tensor * mixes  = ggml_mul_mat(ctx, w, normed);
-    ggml_tensor * out    = ggml_hc_pre(ctx, mixes, scale, bias, S, c.iters, 1e-6f, c.clamp);
+    // x*1.0f is exact: same hc_pre input, but the epilogue fusion does not apply
+    ggml_tensor * hc_in  = split_epilogue ? ggml_scale(ctx, mixes, 1.0f) : mixes;
+    ggml_tensor * out    = ggml_hc_pre(ctx, hc_in, scale, bias, S, c.iters, 1e-6f, c.clamp);
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
@@ -94,10 +95,8 @@ int main(int argc, char ** argv) {
 #else
     const char * out_path = argc > 1 ? argv[1] : nullptr;
     const char * ref_path = argc > 2 ? argv[2] : nullptr;
-    const char * env = getenv("GGML_CUDA_FUSE_HC_EPILOGUE");
-    printf("GGML_CUDA_FUSE_HC_EPILOGUE=%s\n", env ? env : "(unset)");
 
-    ggml_backend_t cuda = ggml_backend_cuda_init(0, nullptr, nullptr);
+    ggml_backend_t cuda = ggml_backend_cuda_init(0, "dsv4-hc=1", nullptr);
     ggml_backend_t cpu  = ggml_backend_cpu_init();
     if (!cuda || !cpu) {
         fprintf(stderr, "backend init failed\n");
@@ -121,7 +120,11 @@ int main(int argc, char ** argv) {
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
         const hc_case & c = cases[i];
         hc_result g = run_case(cuda, c, 1234 + (uint32_t) i);
+        hc_result s = run_case(cuda, c, 1234 + (uint32_t) i, true);
         hc_result h = run_case(cpu,  c, 1234 + (uint32_t) i);
+        const bool bitwise = g.mixes.size() == s.mixes.size() && g.out.size() == s.out.size() &&
+            memcmp(g.mixes.data(), s.mixes.data(), g.mixes.size()*sizeof(float)) == 0 &&
+            memcmp(g.out.data(),   s.out.data(),   g.out.size()*sizeof(float)) == 0;
 
         double emix = 0.0, eout = 0.0;
         bool finite = true;
@@ -133,10 +136,10 @@ int main(int argc, char ** argv) {
             eout = std::max(eout, (double) std::fabs(g.out[k] - h.out[k]));
             finite = finite && std::isfinite(g.out[k]);
         }
-        const bool pass = finite && emix < 1e-3 && eout < 2e-3;
+        const bool pass = finite && emix < 1e-3 && eout < 2e-3 && bitwise;
         ok = ok && pass;
-        printf("case %zu: K=%5d nt=%2d iters=%2d clamp=%.1f  max rel err mixes %.3e  max abs err hc_pre %.3e  %s\n",
-                i, c.K, c.nt, c.iters, c.clamp, emix, eout, pass ? "OK" : "FAIL");
+        printf("case %zu: K=%5d nt=%2d iters=%2d clamp=%.1f  max rel err mixes %.3e  max abs err hc_pre %.3e  fused==two-kernel %s  %s\n",
+                i, c.K, c.nt, c.iters, c.clamp, emix, eout, bitwise ? "bitwise" : "DIFFERS", pass ? "OK" : "FAIL");
 
         dump.insert(dump.end(), g.mixes.begin(), g.mixes.end());
         dump.insert(dump.end(), g.out.begin(),   g.out.end());

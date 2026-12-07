@@ -1418,7 +1418,7 @@ static __global__ void k_rms_norm_mul_mat_final(const float * __restrict__ part,
 }
 
 // Variant of k_rms_norm_mul_mat_final with the GGML_OP_HC_PRE math (k_hc_pre in sinkhorn.cu) as a
-// warp-parallel epilogue (on by default, GGML_CUDA_FUSE_HC_EPILOGUE=0 disables it, see ggml-cuda.cu).
+// warp-parallel epilogue (bitwise identical; taken whenever the -cuda dsv4-hc=1 fusion meets a GGML_OP_HC_PRE).
 //  - Reduction: one warp per output row (N+1 warps, no second pass). Each lane sums the chunks
 //    c = lane, lane+32, ... in ascending order, then warp_reduce_sum -> exactly the same additions
 //    as k_rms_norm_mul_mat_final; only the loads are issued up front (8 at a time) instead of one

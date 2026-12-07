@@ -4728,15 +4728,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 ggml_cuda_can_fuse_rms_norm_mul_mat(dst, cgraph->nodes[i+1]) &&
                 !(cgraph->nodes[i+1]->src[0]->buffer && ggml_backend_buft_is_cuda_split(cgraph->nodes[i+1]->src[0]->buffer->buft)) &&
                 ops_are_same_device(cgraph, i, i+1)) {
-                // also take the GGML_OP_HC_PRE that consumes the mixes (Sinkhorn epilogue in the final kernel);
-                // bitwise identical, GGML_CUDA_FUSE_HC_EPILOGUE=0 disables it
-                static const bool hc_epilogue = [] {
-                    const char * env = getenv("GGML_CUDA_FUSE_HC_EPILOGUE");
-                    return !env || atoi(env) != 0;
-                }();
+                // also take the GGML_OP_HC_PRE that consumes the mixes (Sinkhorn epilogue in the final kernel,
+                // bitwise identical to running k_hc_pre after the mixes kernel)
                 ggml_tensor * mm = cgraph->nodes[i+1];
                 ggml_tensor * hc = i + 2 < cgraph->n_nodes ? cgraph->nodes[i+2] : nullptr;
-                if (hc_epilogue && hc && ggml_cuda_can_fuse_rms_norm_mul_mat_hc(mm, hc) && ops_are_same_device(cgraph, i, i+2)) {
+                if (hc && ggml_cuda_can_fuse_rms_norm_mul_mat_hc(mm, hc) && ops_are_same_device(cgraph, i, i+2)) {
                     ggml_cuda_op_rms_norm_mul_mat(ctx, dst, mm, hc);
                     i += 2;
                 } else {
