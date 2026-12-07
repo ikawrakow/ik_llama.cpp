@@ -74,7 +74,8 @@ public:
             const std::vector<ggml_backend_buffer_type *> & bufts,
             size_t size,
             enum llama_moe_cache_policy policy,
-            float cpu_share);
+            float cpu_share,
+            int lazy_max_fills = 0);
     ~llama_moe_cache();
 
     ggml_backend * backend(int32_t il) const;
@@ -84,7 +85,7 @@ public:
     void begin_compute(bool track_single_token_decode);
     void periodic_tg_token_complete();
     ggml_tensor * get_experts(const ggml_tensor * tensor) const;
-    // sched: the calling scheduler (LLAMA_MOE_LAZY checks its actual topology)
+    // sched: the calling scheduler (lazy promotion checks its actual topology)
     bool copy(ggml_backend * backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph,
             ggml_backend_sched_copy_phase phase, ggml_backend_sched_t sched = nullptr);
     size_t copy_expert_range(ggml_backend * backend, const ggml_tensor * src, ggml_tensor * dst,

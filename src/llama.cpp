@@ -9417,6 +9417,7 @@ struct llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_policy            =*/ LLAMA_MOE_CACHE_POLICY_LRU,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_cache_lazy              =*/ 0,
         /*.idx_type_k                  =*/ GGML_TYPE_F16,
         /*.type_reduce                 =*/ GGML_TYPE_F16,
         /*.type_graph_attn             =*/ GGML_TYPE_F16,
@@ -10037,6 +10038,7 @@ struct llama_context * llama_init_from_model(
     cparams.moe_cache_size   = params.moe_cache_size;
     cparams.moe_cache_policy = params.moe_cache_policy;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_lazy   = params.moe_cache_lazy;
     cparams.worst_graph_tokens = params.worst_case_tokens;
     cparams.dflash_query_capacity = params.dflash_query_capacity;
 
@@ -10590,7 +10592,8 @@ struct llama_context * llama_init_from_model(
             if (cparams.moe_cache_size > 0) {
                 try {
                     ctx->moe_cache = std::make_unique<llama_moe_cache>(*model, ctx->backends, backend_buft,
-                            cparams.moe_cache_size, cparams.moe_cache_policy, cparams.moe_cache_cpu_share);
+                            cparams.moe_cache_size, cparams.moe_cache_policy, cparams.moe_cache_cpu_share,
+                            cparams.moe_cache_lazy);
                     ggml_backend_sched_set_copy_callback(ctx->sched, llama_context::sched_copy_moe_cache, ctx);
                     ggml_backend_sched_set_expert_range_copy_callback(ctx->sched,
                             llama_context::sched_copy_moe_cache_expert_range,

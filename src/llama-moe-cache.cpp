@@ -29,7 +29,8 @@
 #include <mutex>
 #include <thread>
 
-// ggml-backend.cpp, experimental and therefore not in ggml-backend.h (LLAMA_MOE_LAZY, DMA mode "phase")
+// ggml-backend.cpp, experimental and therefore not in ggml-backend.h (--moe-cache-lazy)
+GGML_API void ggml_backend_sched_track_cpu_phase(void);
 GGML_API int ggml_backend_sched_cpu_busy(void);
 GGML_API int64_t ggml_backend_sched_cpu_busy_us(void);
 
@@ -98,6 +99,9 @@ lookup_result lookup(
     const auto share_maps = lctx.moe_cache->get_cpu_share_maps(il, n_tokens, selected_experts->ne[0]);
     if (complete && cache_backend && share_maps.gpu && share_maps.cpu &&
             share_maps.gpu_bias && share_maps.cpu_bias) {
+        // direct ids: no separate map-lookup splits in the overlap path. The GPU map lookup opens the cached-expert
+        // split (planning + fills run in its input copy, after the CPU inputs were pre-copied), the CPU map lookup
+        // runs on the CPU in the CPU expert split. Only for layers without expert biases (allow_direct).
         const bool direct = allow_direct;
         ggml_tensor * direct_lookup_ids = nullptr;
         auto lookup_ids_for = [&]() {
@@ -287,9 +291,9 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, const std::vector<ggml_backend *> & backends,
             const std::vector<ggml_backend_buffer_type *> & bufts, size_t size,
-            enum llama_moe_cache_policy policy, float share)
+            enum llama_moe_cache_policy policy, float share, int lazy_fills)
             : n_expert_used(model.hparams.n_expert_used), n_expert(model.hparams.n_expert),
-              layers(model.layers.size()), requested_size(size), cpu_share(share) {
+              layers(model.layers.size()), requested_size(size), cpu_share(share), lazy_max_fills(std::max(0, lazy_fills)) {
         if (!llama_moe_cache_policy_detail::cpu_share_q16(share, cpu_share_q16)) {
             throw std::invalid_argument("MoE cache CPU share must be finite and in [0,1]");
         }
@@ -720,7 +724,7 @@ struct llama_moe_cache::impl {
         if (++periodic_tg_tokens % 2 == 0) periodic_refresh();
     }
 
-    // ---- LLAMA_MOE_LAZY (L2-lite): fills of a single-token decode step run on the CPU in that step; the upload goes
+    // ---- lazy promotion (--moe-cache-lazy N): fills of a single-token decode step run on the CPU in that step; the upload goes
     // to a separate copy stream outside the graph and the slot becomes usable at the next token boundary. ----
     struct lazy_part { ggml_tensor * bank; const uint8_t * src; size_t dst_off; size_t size; };
     struct lazy_job {
@@ -732,25 +736,24 @@ struct llama_moe_cache::impl {
         size_t parts_done = 0;                     // worker: parts whose chunks are all queued
         bool issued = false;                       // worker has queued all chunks and recorded ev_done
     };
-    enum lazy_mode { LAZY_PHASE = 0, LAZY_FIXED = 1, LAZY_UNPACED = 2 };
     struct lazy_counters {
         uint64_t fills = 0, bytes = 0, pending_hits = 0, extra_cpu = 0, fallbacks = 0;
         uint64_t drains = 0, deadline_waits = 0; double wait_us = 0, wait_max_us = 0;
-        double bytes_cpu = 0, time_cpu_us = 0, bytes_gpu = 0, time_gpu_us = 0; uint64_t chunks = 0;
+        double up_bytes = 0, up_time_us = 0; uint64_t chunks = 0;
     };
     ggml_backend_sched_t cur_sched = nullptr; // set for the duration of one copy() call
-    bool lazy_debug = false;                  // LLAMA_MOE_LAZY_DEBUG=1: invariant checks (abort on violation)
-    int lazy_budget_overshoot_max = 0;        // MAX_FILLS is a soft budget: largest step total above it
+#ifdef NDEBUG
+    static constexpr bool lazy_debug = false;
+#else
+    static constexpr bool lazy_debug = true;  // debug builds: invariant checks (abort on violation)
+#endif
+    int lazy_budget_overshoot_max = 0;        // the fill budget is soft: largest step total above it
     bool lazy_on = false;
     int lazy_dev = -1;
     ggml_backend_t lazy_backend = nullptr;
-    int lazy_mode_ = LAZY_PHASE;
-    double lazy_cpu_gbps = 0.0, lazy_fixed_gbps = 10.0;
-    size_t lazy_chunk = 2u << 20;
-    size_t lazy_cpu_chunk = 256u << 10;  // chunk size inside CPU phases (rate-limited mode)
-    double lazy_credit = 0.0;            // token bucket of the CPU-phase rate (worker thread only)
+    static constexpr size_t lazy_chunk = 2u << 20; // upload piece; the worker pauses between pieces during CPU phases
     int64_t lazy_cpu_busy_us0 = 0;       // scheduler CPU-phase wall time when lazy started
-    int lazy_max_fills = 0;              // LLAMA_MOE_LAZY_MAX_FILLS: lazy fills per step, 0 = unlimited
+    int lazy_max_fills = 0;              // --moe-cache-lazy N: lazy fills per decode step (soft budget), 0 = off
     int lazy_step_fills = 0;             // lazy fills planned in the current step
     uint64_t lazy_steps = 0, lazy_steps_budget_hit = 0; int lazy_step_fills_max = 0;
     uint64_t lazy_wait_hist[4] = {};      // drains > 5 us: < 100 us, < 1 ms, < 5 ms, >= 5 ms
@@ -769,14 +772,13 @@ struct llama_moe_cache::impl {
 
     static int64_t lazy_key(int32_t group, int32_t slot) { return ((int64_t) group << 32) | (uint32_t) slot; }
 
-    // Decides once (first share plan) whether lazy promotion is possible: env on, exactly one CUDA device with a
-    // cache, no periodic maintenance. Creates the copy backend (own stream) and the worker.
+    // Decides once (first share plan) whether lazy promotion is possible: --moe-cache-lazy N > 0, exactly one CUDA
+    // device with a cache, no periodic maintenance. Creates the copy backend (own stream) and the worker.
     void lazy_init() {
         if (lazy_backend || lazy_dev == -2) return;
         lazy_dev = -2;
 #ifdef GGML_USE_CUDA
-        const char * e = getenv("LLAMA_MOE_LAZY");
-        if (!e || atoi(e) == 0 || periodic_enabled) return;
+        if (lazy_max_fills <= 0 || periodic_enabled) return;
         int dev = -1, n_dev = 0;
         for (const device & dv : devices) {
             if (!dv.buffer) continue;
@@ -786,29 +788,19 @@ struct llama_moe_cache::impl {
             }
         }
         if (n_dev != 1 || dev < 0) {
-            LLAMA_LOG_WARN("%s: LLAMA_MOE_LAZY needs exactly one CUDA device with a MoE cache (found %d), off\n", __func__, n_dev);
+            LLAMA_LOG_WARN("%s: --moe-cache-lazy needs exactly one CUDA device with a MoE cache (found %d), off\n", __func__, n_dev);
             return;
         }
         // own key in the CUDA context registry (per cache instance, i.e. per llama_context), not the model's
         lazy_backend = ggml_backend_cuda_init(dev, nullptr, this);
-        if (!lazy_backend) { LLAMA_LOG_WARN("%s: LLAMA_MOE_LAZY: no copy backend, off\n", __func__); return; }
+        if (!lazy_backend) { LLAMA_LOG_WARN("%s: --moe-cache-lazy: no copy backend, off\n", __func__); return; }
         lazy_dev = dev;
-        if (const char * m = getenv("LLAMA_MOE_LAZY_DMA")) {
-            const std::string ms = m;
-            lazy_mode_ = ms == "fixed" ? LAZY_FIXED : ms == "unpaced" ? LAZY_UNPACED : LAZY_PHASE;
-        }
-        if (const char * v = getenv("LLAMA_MOE_LAZY_CPU_GBPS")) lazy_cpu_gbps = std::max(0.0, atof(v));
-        if (const char * v = getenv("LLAMA_MOE_LAZY_GBPS"))     lazy_fixed_gbps = std::max(0.1, atof(v));
-        if (const char * v = getenv("LLAMA_MOE_LAZY_CHUNK_KIB")) lazy_chunk = (size_t) std::max(64, atoi(v)) << 10;
-        if (const char * v = getenv("LLAMA_MOE_LAZY_CPU_CHUNK_KIB")) lazy_cpu_chunk = (size_t) std::max(64, atoi(v)) << 10;
-        if (const char * v = getenv("LLAMA_MOE_LAZY_MAX_FILLS")) lazy_max_fills = std::max(0, atoi(v));
+        ggml_backend_sched_track_cpu_phase();
         lazy_cpu_busy_us0 = ggml_backend_sched_cpu_busy_us();
-        if (const char * v = getenv("LLAMA_MOE_LAZY_DEBUG")) lazy_debug = atoi(v) != 0;
         lazy_on = true;
         lazy_thread = std::thread([this] { lazy_worker(); });
-        LLAMA_LOG_INFO("%s: LLAMA_MOE_LAZY on (device %d, dma=%s, cpu-phase %.1f GB/s in %zu KiB pieces, fixed %.1f GB/s, chunk %zu KiB, max fills/step %d)\n", __func__,
-                dev, lazy_mode_ == LAZY_PHASE ? "phase" : lazy_mode_ == LAZY_FIXED ? "fixed" : "unpaced",
-                lazy_cpu_gbps, lazy_cpu_chunk >> 10, lazy_fixed_gbps, lazy_chunk >> 10, lazy_max_fills);
+        LLAMA_LOG_INFO("%s: MoE cache lazy promotion on (device %d, %zu KiB upload pieces outside CPU phases, max %d fills/step)\n",
+                __func__, dev, lazy_chunk >> 10, lazy_max_fills);
 #endif
     }
 
@@ -828,46 +820,17 @@ struct llama_moe_cache::impl {
             ggml_backend_event_wait(lazy_backend, job->ev_compute);
             for (const lazy_part & p : job->parts) {
                 for (size_t off = 0; off < p.size;) {
-                    if (lazy_mode_ == LAZY_UNPACED) {
-                        const size_t n = std::min(lazy_chunk, p.size - off);
-                        ggml_backend_tensor_set_async(lazy_backend, p.bank, p.src + off, p.dst_off + off, n);
-                        c.bytes_gpu += (double) n; ++c.chunks;
-                        off += n;
-                        continue;
-                    }
-                    bool cpu_phase = false;
-                    size_t n = std::min(lazy_chunk, p.size - off);
-                    if (lazy_mode_ == LAZY_PHASE && ggml_backend_sched_cpu_busy()) {
-                        if (lazy_cpu_gbps <= 0.0) {
-                            // pause while a CPU split computes (not during a drain: then the CPU is idle)
-                            while (ggml_backend_sched_cpu_busy()) std::this_thread::sleep_for(std::chrono::microseconds(5));
-                        } else {
-                            // token bucket: credit accrues at the CPU-phase rate only while a CPU split runs, capped at
-                            // one small chunk, so the average over CPU-phase time stays <= rate and bursts stay short
-                            const size_t piece = std::min(lazy_cpu_chunk, p.size - off);
-                            auto last = clk::now();
-                            while (ggml_backend_sched_cpu_busy() && lazy_credit < (double) piece) {
-                                std::this_thread::sleep_for(std::chrono::microseconds(5));
-                                const auto now = clk::now();
-                                lazy_credit = std::min((double) piece, lazy_credit +
-                                        std::chrono::duration<double>(now - last).count() * lazy_cpu_gbps * 1e9);
-                                last = now;
-                            }
-                            if (ggml_backend_sched_cpu_busy()) { cpu_phase = true; n = piece; lazy_credit -= (double) piece; }
-                        }
-                    }
+                    // pause while a CPU split computes (not during a drain: then the CPU is idle), so the upload
+                    // does not compete with the CPU experts for memory bandwidth
+                    while (ggml_backend_sched_cpu_busy()) std::this_thread::sleep_for(std::chrono::microseconds(5));
+                    const size_t n = std::min(lazy_chunk, p.size - off);
                     const auto t0 = clk::now();
                     ggml_backend_tensor_set_async(lazy_backend, p.bank, p.src + off, p.dst_off + off, n);
                     ggml_backend_synchronize(lazy_backend);
-                    const double us = std::chrono::duration<double, std::micro>(clk::now() - t0).count();
-                    (cpu_phase ? c.bytes_cpu : c.bytes_gpu) += (double) n;
-                    (cpu_phase ? c.time_cpu_us : c.time_gpu_us) += us;
+                    c.up_time_us += std::chrono::duration<double, std::micro>(clk::now() - t0).count();
+                    c.up_bytes += (double) n;
                     ++c.chunks;
                     off += n;
-                    if (lazy_mode_ == LAZY_FIXED) {
-                        const auto due = t0 + std::chrono::duration<double>(n / (lazy_fixed_gbps * 1e9));
-                        std::this_thread::sleep_until(std::chrono::time_point_cast<clk::duration>(due));
-                    }
                 }
                 ++job->parts_done;
             }
@@ -944,11 +907,11 @@ struct llama_moe_cache::impl {
         if (!cur_sched || ggml_backend_sched_single_gpu_sequential(cur_sched)) return true;
         lazy_drain();
         lazy_on = false;
-        LLAMA_LOG_WARN("%s: LLAMA_MOE_LAZY inactive from now on: scheduler uses more than one GPU backend or parallel split loops\n", __func__);
+        LLAMA_LOG_WARN("%s: MoE cache lazy promotion inactive from now on: scheduler uses more than one GPU backend or parallel split loops\n", __func__);
         return false;
     }
 
-    // LLAMA_MOE_LAZY_DEBUG: after the plan of a step, every selected expert contributes exactly once (CPU with a zero
+    // debug builds: after the plan of a step, every selected expert contributes exactly once (CPU with a zero
     // GPU slot, or GPU with a valid slot that is not pending), and a lazily filled slot is referenced by no other key.
     void lazy_check_plan(const layer & l, const group & g, const int32_t * sel, size_t n_sel) const {
         const auto & plan = l.share_plan;
@@ -1073,16 +1036,10 @@ struct llama_moe_cache::impl {
                 (unsigned long long) lazy_cnt.drains, (unsigned long long) lazy_cnt.deadline_waits,
                 lazy_cnt.wait_us / 1e3, lazy_cnt.wait_max_us);
         const double cpu_wall_us = (double) (ggml_backend_sched_cpu_busy_us() - lazy_cpu_busy_us0);
-        LLAMA_LOG_INFO("llama_moe_cache: lazy upload chunks=%llu, CPU phase %.1f MiB (avg %.2f GB/s over %.0f ms CPU-phase wall time, chunk speed %.1f GB/s), GPU phase %.1f MiB (chunk speed %.1f GB/s)%s\n",
-                (unsigned long long) w.chunks,
-                w.bytes_cpu / 1048576.0, cpu_wall_us > 0 ? w.bytes_cpu / cpu_wall_us / 1e3 : 0.0, cpu_wall_us / 1e3,
-                w.time_cpu_us > 0 ? w.bytes_cpu / w.time_cpu_us / 1e3 : 0.0,
-                w.bytes_gpu / 1048576.0, w.time_gpu_us > 0 ? w.bytes_gpu / w.time_gpu_us / 1e3 : 0.0,
-                lazy_mode_ == LAZY_UNPACED ? " (unpaced: no per-chunk timing)" : "");
-        if (lazy_max_fills > 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: lazy MAX_FILLS=%d is a soft per-step budget: largest overshoot %d fills (one layer's fills complete the step)\n",
-                    lazy_max_fills, lazy_budget_overshoot_max);
-        }
+        LLAMA_LOG_INFO("llama_moe_cache: lazy upload chunks=%llu, %.1f MiB (chunk speed %.1f GB/s), CPU-phase wall time %.0f ms\n",
+                (unsigned long long) w.chunks, w.up_bytes / 1048576.0, w.up_time_us > 0 ? w.up_bytes / w.up_time_us / 1e3 : 0.0, cpu_wall_us / 1e3);
+        LLAMA_LOG_INFO("llama_moe_cache: lazy fill budget %d/step is soft: largest overshoot %d fills (one layer's fills complete the step)\n",
+                lazy_max_fills, lazy_budget_overshoot_max);
         LLAMA_LOG_INFO("llama_moe_cache: lazy steps with fills=%llu, max fills/step=%d, steps at fill budget=%llu; waits <100us/<1ms/<5ms/>=5ms = %llu/%llu/%llu/%llu, after prefill/verify %llu (%.2f ms)\n",
                 (unsigned long long) lazy_steps, lazy_step_fills_max, (unsigned long long) lazy_steps_budget_hit,
                 (unsigned long long) lazy_wait_hist[0], (unsigned long long) lazy_wait_hist[1],
@@ -1091,7 +1048,7 @@ struct llama_moe_cache::impl {
     }
 
     void begin_compute(bool track_single_token_decode) {
-        lazy_drain(); // LLAMA_MOE_LAZY: previous step's uploads become visible only here, complete
+        lazy_drain(); // lazy promotion: previous step's uploads become visible only here, complete
         if (lazy_on) {
             if (lazy_step_fills) { ++lazy_steps; lazy_step_fills_max = std::max(lazy_step_fills_max, lazy_step_fills); }
             if (lazy_max_fills > 0 && lazy_step_fills > lazy_max_fills)
@@ -1258,7 +1215,7 @@ struct llama_moe_cache::impl {
                     GGML_ABORT("CPU-share selected IDs use unsupported buffer type for layer %d", il);
                 }
                 lazy_init();
-                // LLAMA_MOE_LAZY_MAX_FILLS: once this step's upload budget is used, plan the remaining layers of
+                // --moe-cache-lazy N: once this step's upload budget is used, plan the remaining layers of
                 // the step with share 1.0 (all misses on the CPU, no new fills). Depends only on the IDs.
                 double plan_share = cpu_share;
                 if (lazy_on && n_tokens == 1 && lazy_max_fills > 0 && lazy_step_fills >= lazy_max_fills) {
@@ -1360,7 +1317,7 @@ struct llama_moe_cache::impl {
         ggml_backend_synchronize(backend);
         size_t n_hit = 0;
         size_t n_eviction = 0;
-        // LLAMA_MOE_LAZY: this plan may hit or evict a slot whose upload is still pending; publish first
+        // lazy promotion: this plan may hit or evict a slot whose upload is still pending; publish first
         if (lazy_on && !lazy_pending.empty()) lazy_drain();
         if (!g.cache.plan(l.owner, ids.data(), ids.size(), n_tokens, fills, n_hit, n_eviction, l.owner == il)) {
             GGML_ABORT("MoE cache slot count is smaller than the routed expert set");
@@ -1427,8 +1384,8 @@ struct llama_moe_cache::impl {
 llama_moe_cache::llama_moe_cache(const llama_model & model,
         const std::vector<ggml_backend *> & backends,
         const std::vector<ggml_backend_buffer_type *> & bufts, size_t size,
-        enum llama_moe_cache_policy policy, float cpu_share)
-        : pimpl(new impl(model, backends, bufts, size, policy, cpu_share)) {}
+        enum llama_moe_cache_policy policy, float cpu_share, int lazy_max_fills)
+        : pimpl(new impl(model, backends, bufts, size, policy, cpu_share, lazy_max_fills)) {}
 
 llama_moe_cache::~llama_moe_cache() = default;
 ggml_backend * llama_moe_cache::backend(int32_t il) const { return pimpl->backend(il); }
