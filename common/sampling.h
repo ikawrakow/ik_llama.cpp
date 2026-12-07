@@ -274,6 +274,11 @@ struct common_sampler {
 
     std::vector<float>* server_biases;
 
+    // scratch of the sampling fast path (llama_sampling_sample_from_logits)
+    std::vector<std::pair<float, int>>       fast_top;
+    std::vector<llama_token_data>            fast_pen;
+    std::vector<std::pair<llama_token, float>> fast_saved;
+
     // expiring logit bias
     struct elb_state {
         struct elb_token {
