@@ -118,7 +118,8 @@ class Model:
                  use_temp_file: bool = False, eager: bool = False,
                  metadata_override: Path | None = None, model_name: str | None = None,
                  split_max_tensors: int = 0, split_max_size: int = 0, dry_run: bool = False, small_first_shard: bool = False,
-                 target_model_dir: Path | None = None, fp8_dequant: bool = False):
+                 target_model_dir: Path | None = None, fp8_dequant: bool = False,
+                 dflash_target_tap: str | None = None):
         if type(self) is Model:
             raise TypeError(f"{type(self).__name__!r} should not be directly instantiated")
 
@@ -145,6 +146,7 @@ class Model:
         self.model_name = model_name
         self.dir_model_card = dir_model  # overridden in convert_lora_to_gguf.py
         self.target_model_dir = target_model_dir
+        self.dflash_target_tap = dflash_target_tap
         self.fp8_dequant = fp8_dequant
         self._fp8_types: set[gguf.GGMLQuantizationType] = set()
         self._fp8_input_scales: dict[str, Tensor] = {}
@@ -3271,22 +3273,28 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
         self.gguf_writer.add_ple_head_vocab_sizes(
             self._read_hash_constants("ple_embedding.ngram_heads_vocab_sizes"))
 
+    @staticmethod
+    def tokenizer_dir(dir_model: Path) -> Path:
+        compat = dir_model / "tokenizer-compat"
+        if (dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
+            return dir_model
+        return compat
+
+    @staticmethod
+    def vocab_pre(res: str, tokenizer) -> str:
+        if res == "qwen35" and json.loads(tokenizer.backend_tokenizer.to_str())["model"].get("ignore_merges"):
+            return "qwen4"
+        return res
+
     def set_vocab(self):
-        compat = self.dir_model / "tokenizer-compat"
-        if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
-            super().set_vocab()
-            return
-        dir_model, self.dir_model = self.dir_model, compat
+        dir_model, self.dir_model = self.dir_model, self.tokenizer_dir(self.dir_model)
         try:
             super().set_vocab()
         finally:
             self.dir_model = dir_model
 
     def get_vocab_base_pre(self, tokenizer) -> str:
-        res = super().get_vocab_base_pre(tokenizer)
-        if res == "qwen35" and json.loads(tokenizer.backend_tokenizer.to_str())["model"].get("ignore_merges"):
-            res = "qwen4"
-        return res
+        return self.vocab_pre(super().get_vocab_base_pre(tokenizer), tokenizer)
 
     def _image_token_id(self) -> int | None:
         img = self.hparams.get("image_token_id")
@@ -3741,6 +3749,19 @@ class DFlash2DraftModel(DFlashDraftModel):
 
     model_arch = gguf.MODEL_ARCH.DFLASH2
 
+    def _causal_attention(self) -> bool:
+        return bool(self.hparams.get("is_causal", False))
+
+    def _target_architectures(self) -> list[str]:
+        return [str(arch) for arch in self._get_target_raw_hparams().get("architectures", [])]
+
+    def _target_is_qwen4exp(self) -> bool:
+        return any(Model._model_classes.get(arch) is Qwen4ExpTextModel for arch in self._target_architectures())
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        res = super().get_vocab_base_pre(tokenizer)
+        return Qwen4ExpTextModel.vocab_pre(res, tokenizer) if self._target_is_qwen4exp() else res
+
     def _set_vocab_tokenizer_json(self, dir_model: Path, vocab_size: int) -> None:
         tokenizer_path = dir_model / "tokenizer.json"
         with open(tokenizer_path, "r", encoding="utf-8") as f:
@@ -3810,7 +3831,11 @@ class DFlash2DraftModel(DFlashDraftModel):
         elif "MuseGlimmerForConditionalGeneration" in target_architectures:
             self._set_vocab_tokenizer_json(target_dir, int(target_hparams["vocab_size"]))
         else:
-            super().set_vocab()
+            if self._target_is_qwen4exp():
+                self._set_vocab_gpt2(dir_model=Qwen4ExpTextModel.tokenizer_dir(target_dir),
+                                     vocab_size=target_hparams.get("vocab_size"))
+            else:
+                super().set_vocab()
             if (bos_token_id := target_hparams.get("bos_token_id")) is not None:
                 self.gguf_writer.add_bos_token_id(int(bos_token_id))
 
@@ -3851,6 +3876,14 @@ class DFlash2DraftModel(DFlashDraftModel):
             raise ValueError("DFlash2DraftModel conversion requires target_layer_ids metadata")
         if len(set(target_layers)) != len(target_layers):
             raise ValueError("DFlash2DraftModel conversion requires unique target_layer_ids metadata")
+
+        tap = self.dflash_target_tap or ("attn_input" if any(
+            arch.startswith(("Qwen4For", "Qwen4MoeFor")) for arch in self._target_architectures()) else "output")
+        if tap == "attn_input" and not self._target_is_qwen4exp():
+            raise ValueError("DFlash2DraftModel: target tap attn_input needs a Qwen4 or Qwen4Exp target")
+        if tap != "output":
+            self.gguf_writer.add_string(f"{self.gguf_writer.arch}.target_tap", tap)
+        logger.info("DFlash2DraftModel: target tap=%s", tap)
 
         self.gguf_writer.add_uint32(f"{self.gguf_writer.arch}.block_size", block_size)
         self.gguf_writer.add_mask_token_id(mask_token_id)
@@ -8841,6 +8874,10 @@ def parse_args() -> argparse.Namespace:
         help="matching target model directory; required for DFlash conversion to reuse tokenizer and infer target feature width",
     )
     parser.add_argument(
+        "--dflash-target-tap", type=str, choices=["output", "attn_input"], default=None,
+        help="DFlash2 target feature: a layer's output, or the next layer's attention input; default from the target architecture",
+    )
+    parser.add_argument(
         "--mtp", action="store_true",
         help="export a standalone DeepSeek-V4 MTP predictor companion",
     )
@@ -9603,7 +9640,8 @@ def main() -> None:
                                      split_max_tensors=args.split_max_tensors,
                                      split_max_size=split_str_to_n_bytes(args.split_max_size), dry_run=args.dry_run,
                                      small_first_shard=args.no_tensor_first_split,
-                                     target_model_dir=args.target_model_dir, fp8_dequant=args.fp8_dequant)
+                                     target_model_dir=args.target_model_dir, fp8_dequant=args.fp8_dequant,
+                                     dflash_target_tap=args.dflash_target_tap)
 
         if args.vocab_only:
             logger.info("Exporting model vocab...")

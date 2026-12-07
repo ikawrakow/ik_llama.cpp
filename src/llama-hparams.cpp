@@ -2631,6 +2631,13 @@ void llm_load_hparams(
                     }
                     hparams.dflash_softcap_after_correction = mode == "after_correction";
                 }
+                std::string tap;
+                if (ml.get_key("dflash.target_tap", tap, false)) {
+                    if (tap != "attn_input" && tap != "output") {
+                        throw std::runtime_error("invalid DFlash2 target_tap: " + tap);
+                    }
+                    hparams.dflash_target_attn_input = tap == "attn_input";
+                }
                 ml.get_key(LLM_KV_TOKENIZER_MASK_ID,       hparams.dflash_mask_token_id);
                 ml.get_key(LLM_KV_ATTENTION_CAUSAL,        hparams.causal_attn, false);
                 load_dflash_target_layer_ids(

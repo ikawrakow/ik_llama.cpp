@@ -625,6 +625,10 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 model.layers[il].hc_attn_norm, model.layers[il].hc_attn_down,
                 model.layers[il].hc_attn_up,   model.layers[il].hc_attn_inject,
                 &inject, n_embd, il, cb);
+        if (!is_mtp && lctx.dflash.capture && lctx.dflash.capture->attn_input && il > 0 &&
+                llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il - 1)) {
+            cb(cur, "l_out", il - 1);
+        }
 
         if (hparams.is_recurrent(il)) {
             cur = delta_opt->build_layer_attn_linear(ctx0, gf, cur, nullptr, il, cb, /* external_residual */ true,
@@ -703,13 +707,14 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
 
         res_hc = qwen4exp_hc_combine(ctx0, hparams, res_hc, cur, inject, n_embd, il, cb);
         res_hc = lctx.cvec.apply_to(ctx0, res_hc, il);
-        if (!is_mtp && lctx.dflash.capture &&
-                llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il)) {
+        const bool tap = !is_mtp && lctx.dflash.capture &&
+                llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il);
+        if (tap && !lctx.dflash.capture->attn_input) {
             ggml_tensor * capture = llama_dflash_hc_mean_for_capture(ctx0, res_hc, hparams.dsv4_hc_mult);
             cb(capture, "l_out", il);
             ggml_build_forward_expand(gf, capture);
         } else {
-            cb(res_hc, "l_out", il);
+            cb(res_hc, tap ? "l_hc" : "l_out", il);
         }
     }
 
