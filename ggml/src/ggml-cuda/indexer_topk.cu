@@ -425,7 +425,6 @@ static void cub_topk_select(ggml_backend_cuda_context & ctx, int ncols, int k, c
 #endif  // CCCL >= 3.4.3
 #endif  // GGML_CUDA_USE_CUB
 
-#ifndef CUB_TOP_K_AVAILABLE
 static __global__ void k_copy_topk(const int * __restrict__ sorted, int * dst, const int ncols, const int n_top_k) {
     const int row = blockIdx.x;
     const int col = threadIdx.x;
@@ -435,7 +434,6 @@ static __global__ void k_copy_topk(const int * __restrict__ sorted, int * dst, c
         dst[i] = sorted[i];
     }
 }
-#endif
 
 static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * score, [[maybe_unused]] int * sorted, int * dst,
         int ncols, int nrows, int n_top_k) {
@@ -455,12 +453,11 @@ static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * 
         cub_topk_select(ctx, ncols, n_top_k, score, dst);
         return;
     }
-#else
+#endif
     argsort_f32_i32_cuda_cub(ctx.pool(), score, sorted, ncols, nrows, GGML_SORT_ORDER_DESC, ctx.stream());
     CUDA_CHECK(cudaGetLastError());
     k_copy_topk<<<nrows, 256, 0, ctx.stream()>>>(sorted, dst, ncols, n_top_k);
     CUDA_CHECK(cudaGetLastError());
-#endif
 }
 
 static __global__ void k_indexer_apply_group_keep(float * __restrict__ score, const int * __restrict__ group_ids,
