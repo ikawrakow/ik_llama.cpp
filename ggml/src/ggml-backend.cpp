@@ -1219,10 +1219,10 @@ struct ggml_backend_sched {
     // MoE overlap: one event per backend for the CPU-input pre-copy, owned by this scheduler
     // (created on first use, freed in ggml_backend_sched_free before the backends go away)
     ggml_backend_event_t ovl_events[GGML_SCHED_MAX_BACKENDS];
-    // LLAMA_MOE_ASYNC_JOIN: events after deferred host->device input copies (see ggml_backend_sched_defer_input_sync)
+    // events after deferred host->device input copies (see ggml_backend_sched_defer_input_sync)
     ggml_backend_event_t join_events[GGML_SCHED_MAX_BACKENDS];
     bool join_pending[GGML_SCHED_MAX_BACKENDS];
-    // capability guard (ASYNC_JOIN, MoE lazy upload): topology of the graph being computed
+    // capability guard (deferred input sync, MoE lazy upload): topology of the graph being computed
     int  topo_gpu_backends;  // distinct non-CPU backends that own at least one split
     bool topo_parallel;      // the parallel split loops (-sm graph with reduce) run this graph
     struct ggml_tensor * graph_inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
@@ -2115,17 +2115,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
-static bool ggml_backend_sched_async_join_enabled() {
-    // only tested together with LLAMA_MOE_DIRECT_IDS, so it requires that switch as well
-    static const bool on = [] {
-        const char * e = getenv("LLAMA_MOE_ASYNC_JOIN");
-        const char * d = getenv("LLAMA_MOE_DIRECT_IDS");
-        return e && atoi(e) != 0 && d && atoi(d) != 0;
-    }();
-    return on;
-}
-
-// Wait for deferred input copies (LLAMA_MOE_ASYNC_JOIN) before the host may overwrite CPU-backend data.
+// Wait for deferred input copies (ggml_backend_sched_defer_input_sync) before the host may overwrite CPU-backend data.
 // skip: a backend whose stream orders the following work anyway (nullptr = wait for all).
 static void ggml_backend_sched_wait_join(ggml_backend_sched_t sched, ggml_backend_t skip = nullptr) {
     for (int b = 0; b < sched->n_backends; ++b) {
@@ -2141,11 +2131,11 @@ bool ggml_backend_sched_single_gpu_sequential(ggml_backend_sched_t sched) {
 }
 
 bool ggml_backend_sched_defer_input_sync(ggml_backend_sched_t sched, ggml_backend_t backend) {
-    if (!sched || !backend || !ggml_backend_sched_async_join_enabled()) return false;
+    if (!sched || !backend) return false;
     if (!ggml_backend_sched_single_gpu_sequential(sched)) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
-            fprintf(stderr, "%s: LLAMA_MOE_ASYNC_JOIN inactive: %d GPU backends in use%s; normal sync\n", __func__,
+            fprintf(stderr, "%s: deferred input sync inactive: %d GPU backends in use%s; normal sync\n", __func__,
                     sched->topo_gpu_backends, sched->topo_parallel ? ", parallel split loops" : "");
         }
         return false;
@@ -2996,7 +2986,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
 }
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
-    // LLAMA_MOE_ASYNC_JOIN: a new graph layout (and the host inputs written after it) may reuse the memory a
+    // Deferred input sync: a new graph layout (and the host inputs written after it) may reuse the memory a
     // deferred host->device copy still reads
     ggml_backend_sched_wait_join(sched);
     // reset state for the next run

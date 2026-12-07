@@ -997,7 +997,7 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
             GGML_ABORT("Fatal error");
         }
     }
-    // LLAMA_MOE_ASYNC_JOIN: the MoE join (CPU expert result -> GPU merge, decode only) only needs the host
+    // The MoE join (CPU expert result -> GPU merge, decode only) only needs the host
     // intermediate to stay untouched until its copy ran; the scheduler waits for an event before the CPU
     // writes again, so the host does not block here.
     const bool defer_sync = sync_after_copy && !user_input && event_recorded.empty() && has_lru_cache &&
