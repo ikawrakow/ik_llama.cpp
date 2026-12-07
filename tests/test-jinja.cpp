@@ -1779,6 +1779,18 @@ static void test_array_methods(testing & t) {
 }
 
 static void test_object_methods(testing & t) {
+    test_template(t, "dict() with ** unpacking",
+        "{{ dict({'a': 1}, **{'b': 2})['b'] }}",
+        json::object(),
+        "2"
+    );
+
+    test_template(t, "dict() with ** unpacking overrides",
+        "{{ dict({'a': 1}, **{'a': 3, 'b': 2})['a'] }}",
+        json::object(),
+        "3"
+    );
+
     test_template(t, "object.get() existing key",
         "{{ obj.get('a') }}",
         {{"obj", {{"a", 1}, {"b", 2}}}},
