@@ -3995,7 +3995,7 @@ struct clip_model_loader {
                         if (model.proj_type == PROJECTOR_TYPE_DEEPSEEK41) {
                             hparams.dsv4_max_n_token  = 1024;
                             hparams.dsv4_max_wh_ratio = 0;
-                            get_u32("clip.vision.dsv4_max_n_token", hparams.dsv4_max_n_token);
+                            get_u32("clip.vision.dsv4_max_n_token", hparams.dsv4_max_n_token, false); // absent in upstream/unsloth mmproj: keep 1024
                         }
                         const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
                         // handle min/max token counts from CLI

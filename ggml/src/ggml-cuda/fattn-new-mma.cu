@@ -748,7 +748,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 fill_bias();
             }
             if constexpr (nstages == 1 && type_KV != GGML_TYPE_F16) {
-                flash_attn_ext_f16_load_inplace<DKQ, type_KV>(K_h2, kv_row, stride_K, tile_K);
+                flash_attn_ext_f16_load_inplace<2*nbatch_K2, type_KV, c::nbatch_fa/nwarps, stride_tile_K, DKQ>
+                    (K_h2, kv_row, stride_K, tile_K, 2*k0_start);
             } else {
                 constexpr bool use_cp_async = nstages == 1;
                 flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, c::nbatch_fa, use_cp_async, use_sparse>
@@ -1038,7 +1039,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
         if (nstages <= 1 && i0_start < reusable_cutoff) {
             if constexpr (nstages == 1 && type_KV != GGML_TYPE_F16) {
-                flash_attn_ext_f16_load_inplace<DV, type_KV>(V_h2, kv_row, stride_V, tile_V);
+                flash_attn_ext_f16_load_inplace<2*nbatch_V2, type_KV, c::nbatch_fa/nwarps, stride_tile_V, mla ? DKQ : DV>
+                    (V_h2, kv_row, stride_V, tile_V, i0_start);
             } else {
                 constexpr bool use_cp_async = nstages == 1;
                 flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, c::nbatch_fa, use_cp_async, use_sparse>
@@ -2306,11 +2308,23 @@ static void launch_fattn_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tens
 }
 
 static bool fattn_mma_can_copy_rows(const ggml_tensor * kv) {
+    const size_t row_bytes = ggml_row_size(kv->type, kv->ne[0]);
+    if (row_bytes % 16 == 8) {
+        return true;
+    }
     if (uintptr_t(kv->data) % 16 || (kv->ne[2] > 1 && kv->nb[2] % 16)) {
         return false;
     }
-    const size_t row_bytes = ggml_row_size(kv->type, kv->ne[0]);
     return row_bytes % 16 ? kv->nb[1] == row_bytes : kv->nb[1] % 16 == 0;
+}
+
+static bool fattn_mma_inplace_ok(const ggml_tensor * dst, bool is_mla) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    return ggml_nrows(K) >= 2048 && K->type == V->type &&
+           (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
+           fattn_mma_can_copy_rows(K) && (is_mla || fattn_mma_can_copy_rows(V)) &&
+           cp_async_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
 }
 
 template <int DKQ, int DV, int ncols1, int ncols2, bool use_sparse = false,
@@ -2323,15 +2337,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ct
         return;
     }
 
-    if constexpr (ncols1 == 1 && !use_sparse &&
-            ((DKQ == 256 && DV == 256 && ncols2 == 8 && !is_mla) ||
-             (DV == 512 && ncols2 == 16 && ((DKQ == 576 && is_mla) || (DKQ == 512 && !is_mla))))) {
+    if constexpr (!use_sparse &&
+            ((ncols1 == 1 && DKQ == 256 && DV == 256 && ncols2 == 8 && !is_mla) ||
+             (ncols1 == 1 && DKQ == 128 && DV == 128 && ncols2 == 16) ||
+             (DKQ == 512 && DV == 512 && !is_mla && ((ncols1*ncols2 == 16 && ncols2 >= 4) || (ncols1*ncols2 == 32 && ncols2 >= 8))) ||
+             (ncols1 == 1 && DKQ == 576 && DV == 512 && ncols2 == 16 && is_mla))) {
         const ggml_tensor * K = dst->src[1];
-        const ggml_tensor * V = dst->src[2];
-        if (dst->src[0]->ne[1] == 1 && ggml_nrows(K) >= 2048 && K->type == V->type &&
-                (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
-                fattn_mma_can_copy_rows(K) && (is_mla || fattn_mma_can_copy_rows(V)) &&
-                cp_async_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        if (dst->src[0]->ne[1] <= (is_mla ? 1 : 32) && fattn_mma_inplace_ok(dst, is_mla)) {
             if (K->type == GGML_TYPE_Q8_0) {
                 launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, false, is_mla, false, GGML_TYPE_Q8_0>(ctx, dst);
             } else {

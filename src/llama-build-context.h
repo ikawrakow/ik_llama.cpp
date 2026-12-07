@@ -30,20 +30,6 @@ inline void mark_share_split_start(ggml_tensor * t) {
     t->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
 }
 
-// Overlap of the cached GPU experts with the CPU experts of a share-split MoE layer.
-// On by default; LLAMA_MOE_OVERLAP=0 turns it off.
-inline bool overlap_enabled() {
-    static const bool on = [] { const char * e = getenv("LLAMA_MOE_OVERLAP"); return !(e && atoi(e) == 0); }();
-    return on;
-}
-
-// Expert-bias map lookups of the overlap path are only built for layers that have expert biases.
-// On by default; LLAMA_MOE_SKIP_BIAS_MAPS=0 builds them unconditionally as before (A/B comparisons).
-inline bool skip_bias_maps_enabled() {
-    static const bool on = [] { const char * e = getenv("LLAMA_MOE_SKIP_BIAS_MAPS"); return !(e && atoi(e) == 0); }();
-    return on;
-}
-
 // LLAMA_MOE_DIRECT_IDS=1: no separate map-lookup splits in the overlap path. The GPU map lookup opens the
 // cached-expert split (planning + fills run in its input copy, after the CPU inputs were pre-copied), the
 // CPU map lookup runs on the CPU in the CPU expert split. Only for layers without expert biases. Default off.
@@ -354,6 +340,7 @@ struct llm_build_context {
     ggml_cgraph * build_internlm2();
 
     ggml_cgraph * build_minicpm();
+    ggml_cgraph * build_minicpm5_moe();
 
     ggml_cgraph * build_gemma();
 

@@ -113,6 +113,7 @@ add_library(llama
             graphs/build_orion.cpp
             graphs/build_internlm2.cpp
             graphs/build_minicpm.cpp
+            graphs/build_minicpm5_moe.cpp
             graphs/build_gemma.cpp
             graphs/build_gemma2.cpp
             graphs/build_gemma3.cpp

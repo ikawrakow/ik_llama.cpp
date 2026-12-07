@@ -2689,8 +2689,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     size_t moe_enq   = 0; // moe_infos entries already enqueued for lookahead
 
     // MoE overlap: inputs of a CPU split copied ahead, see below. Only triggers on splits the MoE cache
-    // marked for overlap; LLAMA_MOE_OVERLAP=0 turns it off.
-    static const bool ovl_on = [] { const char * e = getenv("LLAMA_MOE_OVERLAP"); return !(e && atoi(e) == 0); }();
+    // marked for overlap.
     ggml_backend_event_t ovl_event = nullptr;
     int ovl_precopied = -1;
 
@@ -2757,7 +2756,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // The inputs of i+2 are produced in split i or earlier, so copy them to the CPU now (before i+1 is
         // queued) and record an event; split i+2 then only waits for that event and the CPU computes its
         // experts while the GPU runs split i+1.
-        if (ovl_on && i + 2 < sched->n_splits && !ggml_backend_is_cpu(split_backend)) {
+        if (i + 2 < sched->n_splits && !ggml_backend_is_cpu(split_backend)) {
             ggml_backend_sched_split * hot = &splits[i+1];
             ggml_backend_sched_split * cpu = &splits[i+2];
             ggml_backend_t cpu_backend = sched->backends[cpu->backend_id];
