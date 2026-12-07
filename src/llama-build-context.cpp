@@ -2276,7 +2276,7 @@ llm_expert_gating_func_type   gating_op,
                 // The bias-map lookups only feed ggml_add_id of expert biases. Without biases they are dead
                 // work, but each one still costs its own split (map copy + stream sync + graph launch).
                 const bool has_exp_bias = up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b;
-                if (has_exp_bias || !llm_moe_cache_detail::skip_bias_maps_enabled()) {
+                if (has_exp_bias) {
                     ggml_build_forward_expand(graph, share_cpu_bias_ids);
                     ggml_build_forward_expand(graph, share_gpu_bias_ids);
                 }

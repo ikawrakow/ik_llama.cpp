@@ -30,13 +30,6 @@ inline void mark_share_split_start(ggml_tensor * t) {
     t->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
 }
 
-// Expert-bias map lookups of the overlap path are only built for layers that have expert biases.
-// On by default; LLAMA_MOE_SKIP_BIAS_MAPS=0 builds them unconditionally as before (A/B comparisons).
-inline bool skip_bias_maps_enabled() {
-    static const bool on = [] { const char * e = getenv("LLAMA_MOE_SKIP_BIAS_MAPS"); return !(e && atoi(e) == 0); }();
-    return on;
-}
-
 inline bool share_ops_eligible(ggml_backend_t gpu_backend, ggml_backend_t cpu_backend,
         const std::vector<ggml_tensor *> & host_ops, const std::vector<ggml_tensor *> & cached_ops) {
     if (!gpu_backend || !cpu_backend) return false;
