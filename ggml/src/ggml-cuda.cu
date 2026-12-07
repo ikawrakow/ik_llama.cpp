@@ -4277,12 +4277,9 @@ static inline bool ops_are_same_device(const ggml_cgraph * cgraph, int first, in
 }
 
 // DeepSeek-V4 router: UNARY(sqrt_softplus) -> RESHAPE -> ADD(bias) -> ARGSORT -> VIEW -> GET_ROWS -> RESHAPE -> SUM_ROWS -> DIV
+// Not bitwise identical on exact ties of the selection value, so opt-in (-cuda dsv4-router=1).
 static bool ggml_cuda_can_fuse_topk_moe_sqrtsp(const ggml_cgraph * cgraph, int i) {
-    static const bool disabled = [] {
-        const char * env = getenv("GGML_CUDA_NO_SQRTSP_TOPK");
-        return env && atoi(env) != 0;
-    }();
-    if (disabled || i + 8 >= cgraph->n_nodes) return false;
+    if (i + 8 >= cgraph->n_nodes) return false;
     auto n = cgraph->nodes + i;
     if (n[1]->op != GGML_OP_RESHAPE  || n[2]->op != GGML_OP_ADD      || n[3]->op != GGML_OP_ARGSORT ||
         n[4]->op != GGML_OP_VIEW     || n[5]->op != GGML_OP_GET_ROWS || n[6]->op != GGML_OP_RESHAPE ||
@@ -4304,10 +4301,8 @@ static bool ggml_cuda_can_fuse_topk_moe_sqrtsp(const ggml_cgraph * cgraph, int i
 
 // After the fused sqrt-softplus router (ending in the DIV at idiv) llm_build_moe_ffn applies
 // RESHAPE -> SCALE(expert_weights_scale). Returns the index of that SCALE node if the router kernel can
-// write it as well, else -1. On by default, GGML_CUDA_FUSE_TOPK_SCALE=0 disables it.
+// write it as well (same expression as scale_f32, bitwise identical), else -1.
 static int ggml_cuda_topk_scale_index(const ggml_cgraph * cgraph, int idiv) {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_TOPK_SCALE"); return !e || atoi(e) != 0; }();
-    if (!on) return -1;
     const ggml_tensor * div = cgraph->nodes[idiv];
     int j = idiv + 1;
     const ggml_tensor * src = div;
@@ -4392,42 +4387,7 @@ static bool ggml_cuda_op_fused_softmax_small_gemm_f32(ggml_backend_cuda_context 
     return true;
 }
 
-static bool sqrtsp_check_enabled() {
-    static const bool enabled = [] {
-        const char * env = getenv("GGML_CUDA_SQRTSP_CHECK");
-        return env && atoi(env) != 0;
-    }();
-    return enabled;
-}
-
-struct sqrtsp_pending_check {
-    bool active = false;
-    const ggml_cgraph * cgraph = nullptr;
-    int div_index = -1, n_rows = 0, n_used = 0;
-    const ggml_tensor * ids = nullptr;
-    const ggml_tensor * weights = nullptr;
-    std::unique_ptr<ggml_cuda_pool_alloc<float>>   w;
-    std::unique_ptr<ggml_cuda_pool_alloc<int32_t>> id;
-};
-
-static sqrtsp_pending_check & sqrtsp_pending() {
-    static sqrtsp_pending_check pc;
-    return pc;
-}
-
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst, const ggml_cgraph * cgraph, int & i) {
-    if (sqrtsp_check_enabled()) {
-        auto & pc = sqrtsp_pending();
-        if (pc.active && (pc.cgraph != cgraph || i > pc.div_index)) {
-            if (pc.cgraph == cgraph) {
-                ggml_cuda_topk_moe_sqrtsp_compare(ctx, pc.ids, pc.weights, pc.w->get(), pc.id->get(), pc.n_rows, pc.n_used, "");
-            }
-            pc.active = false;
-            pc.id.reset();
-            pc.w.reset();
-        }
-    }
-
 #if IK_PRINT_TIMING
     int64_t tim1 = ggml_time_us();
 #endif
@@ -4685,21 +4645,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     ggml_cuda_op_softplus(ctx, dst);
                     break;
                 case GGML_UNARY_OP_SQRT_SOFTPLUS:
-                    if (fusion && sqrtsp_check_enabled() && ggml_cuda_can_fuse_topk_moe_sqrtsp(cgraph, i)) {
-                        // debug: compute the fused result into scratch, run the unfused ops, compare after the DIV
-                        auto & pc = sqrtsp_pending();
-                        const int n_rows = ggml_nrows(dst), n_used = cgraph->nodes[i+4]->ne[0];
-                        pc.w.reset(new ggml_cuda_pool_alloc<float>(ctx.pool(), (size_t) n_rows*n_used));
-                        pc.id.reset(new ggml_cuda_pool_alloc<int32_t>(ctx.pool(), (size_t) n_rows*n_used));
-                        ggml_cuda_op_topk_moe_sqrtsp(ctx, dst, cgraph->nodes[i+2]->src[1], cgraph->nodes[i+4], cgraph->nodes[i+8], pc.w->get(), pc.id->get());
-                        pc.cgraph = cgraph; pc.div_index = i + 8; pc.ids = cgraph->nodes[i+4]; pc.weights = cgraph->nodes[i+8];
-                        pc.n_rows = n_rows; pc.n_used = n_used; pc.active = true;
-                        ggml_cuda_op_sqrt_softplus(ctx, dst);
-                    } else if (fusion && ggml_cuda_can_fuse_topk_moe_sqrtsp(cgraph, i)) {
+                    if (fusion && ctx.dsv4_router && ggml_cuda_can_fuse_topk_moe_sqrtsp(cgraph, i)) {
                         if (const int iscale = ggml_cuda_topk_scale_index(cgraph, i + 8); iscale > 0) {
                             // also write the expert_weights_scale GGML_OP_SCALE
                             ggml_cuda_op_topk_moe_sqrtsp(ctx, dst, cgraph->nodes[i+2]->src[1], cgraph->nodes[i+4], cgraph->nodes[i+8],
-                                    nullptr, nullptr, cgraph->nodes[iscale]);
+                                    cgraph->nodes[iscale]);
                             i = iscale;
                         } else {
                             ggml_cuda_op_topk_moe_sqrtsp(ctx, dst, cgraph->nodes[i+2]->src[1], cgraph->nodes[i+4], cgraph->nodes[i+8]);
@@ -4773,7 +4723,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_RMS_NORM:
             // op_params[1] == 1: the graph builder guarantees that the next node is the only consumer
-            if (fusion && dst->op_params[1] == 1 && i + 1 < cgraph->n_nodes &&
+            if (fusion && ctx.dsv4_hc && dst->op_params[1] == 1 && i + 1 < cgraph->n_nodes &&
                 cgraph->nodes[i+1]->op == GGML_OP_MUL_MAT &&
                 ggml_cuda_can_fuse_rms_norm_mul_mat(dst, cgraph->nodes[i+1]) &&
                 !(cgraph->nodes[i+1]->src[0]->buffer && ggml_backend_buft_is_cuda_split(cgraph->nodes[i+1]->src[0]->buffer->buft)) &&
@@ -6331,6 +6281,8 @@ struct cuda_params {
     int  mmq_id_thresh = 32;
     float fa_offset = 0.6931f;
     bool  fabsum = false;
+    bool  dsv4_router = false;
+    bool  dsv4_hc = false;
 #ifdef USE_CUDA_GRAPH
     bool use_cuda_graph = true;
     int  max_graphs = 0;
@@ -6396,6 +6348,12 @@ static cuda_params ggml_cuda_parse_params(const char * params_string) {
             }
             else if (parsed[0] == "enable-p2p") {
                 is_good = read_value(parsed[1], params.enable_p2p);
+            }
+            else if (parsed[0] == "dsv4-router") {
+                is_good = read_value(parsed[1], params.dsv4_router);
+            }
+            else if (parsed[0] == "dsv4-hc") {
+                is_good = read_value(parsed[1], params.dsv4_hc);
             }
             else if (parsed[0] == "fa-offset") {
                 float tmp;
@@ -6468,6 +6426,14 @@ GGML_CALL ggml_backend_t ggml_backend_cuda_init(int device, [[maybe_unused]] con
         if (params.fabsum != ctx->fabsum) {
             GGML_CUDA_LOG_INFO(" =========================== %s: setting fabsum to %d\n", __func__, params.fabsum);
             ctx->fabsum = params.fabsum;
+        }
+        if (params.dsv4_router != ctx->dsv4_router) {
+            GGML_CUDA_LOG_INFO(" =========================== %s: setting dsv4_router to %d\n", __func__, params.dsv4_router);
+            ctx->dsv4_router = params.dsv4_router;
+        }
+        if (params.dsv4_hc != ctx->dsv4_hc) {
+            GGML_CUDA_LOG_INFO(" =========================== %s: setting dsv4_hc to %d\n", __func__, params.dsv4_hc);
+            ctx->dsv4_hc = params.dsv4_hc;
         }
         enable_p2p = params.enable_p2p;
 #ifdef USE_CUDA_GRAPH

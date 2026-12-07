@@ -240,7 +240,7 @@ target_include_directories(test-moe-cache-shares PRIVATE
 add_test(NAME test-moe-cache-shares COMMAND $<TARGET_FILE:test-moe-cache-shares>)
 
 if (GGML_CUDA)
-    # DeepSeek-V4 router fusion vs CPU (see the file for the bitwise check of the scale fusion)
+    # DeepSeek-V4 router fusion (-cuda dsv4-router=1) vs CPU and vs the unfused CUDA path
     add_executable(test-cuda-router-fusion test-cuda-router-fusion.cpp)
     target_link_libraries(test-cuda-router-fusion PRIVATE ggml)
 endif()

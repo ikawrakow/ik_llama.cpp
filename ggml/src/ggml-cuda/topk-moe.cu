@@ -404,8 +404,6 @@ void ggml_cuda_op_topk_moe_sqrtsp(ggml_backend_cuda_context & ctx,
                                   const ggml_tensor *         bias,
                                   ggml_tensor *               ids,
                                   ggml_tensor *               weights,
-                                  float *                     weights_out,
-                                  int32_t *                   ids_out,
                                   ggml_tensor *               scale_node) {
     const ggml_tensor * logits = probs->src[0];
     GGML_ASSERT(logits->type == GGML_TYPE_F32 && ggml_is_contiguous(logits));
@@ -418,15 +416,15 @@ void ggml_cuda_op_topk_moe_sqrtsp(ggml_backend_cuda_context & ctx,
     GGML_ASSERT(ids->ne[0] == n_expert_used && ggml_nrows(weights) == n_rows);
 
     const float * logits_d  = (const float *) logits->data;
-    float *       weights_d = weights_out ? weights_out : (float *) weights->data;
-    int32_t *     ids_d     = ids_out ? ids_out : (int32_t *) ids->data;
+    float *       weights_d = (float *) weights->data;
+    int32_t *     ids_d     = (int32_t *) ids->data;
     const float * bias_d    = (const float *) bias->data;
 
     cudaStream_t stream = ctx.stream();
 
     // the allocator may place weights or ids on the logits; only rows of the same block are read before writing
     ggml_cuda_pool_alloc<float> logits_copy(ctx.pool());
-    if (n_rows > topk_moe_rows_per_block && !weights_out) {
+    if (n_rows > topk_moe_rows_per_block) {
         const size_t nbytes = ggml_nbytes(logits);
         auto overlaps = [logits_d, nbytes](const ggml_tensor * t) {
             const char * l = (const char *) logits_d;
@@ -439,15 +437,15 @@ void ggml_cuda_op_topk_moe_sqrtsp(ggml_backend_cuda_context & ctx,
         }
     }
 
-    const size_t w_stride   = weights_out ? (size_t) n_expert_used : weights->nb[1] / sizeof(float);
-    const size_t ids_stride = ids_out ? (size_t) n_expert_used : ids->nb[1] / sizeof(int32_t);
+    const size_t w_stride   = weights->nb[1] / sizeof(float);
+    const size_t ids_stride = ids->nb[1] / sizeof(int32_t);
 
     dim3 grid_dims((n_rows + topk_moe_rows_per_block - 1) / topk_moe_rows_per_block, 1, 1);
     dim3 block_dims(WARP_SIZE, topk_moe_rows_per_block, 1);
 
     float * scaled_d = nullptr;
     float sc_scale = 1.0f, sc_bias = 0.0f;
-    if (scale_node && !weights_out) {
+    if (scale_node) {
         GGML_ASSERT(scale_node->type == GGML_TYPE_F32 && ggml_is_contiguous(scale_node) &&
                     ggml_nelements(scale_node) == (int64_t) n_rows*n_expert_used);
         scaled_d = (float *) scale_node->data;
@@ -464,46 +462,4 @@ void ggml_cuda_op_topk_moe_sqrtsp(ggml_backend_cuda_context & ctx,
         default: GGML_ABORT("unsupported number of experts");
     }
 #undef SQRTSP_CASE
-}
-
-// Debug (GGML_CUDA_SQRTSP_CHECK=1): compare the fused result against the unfused graph result.
-static __global__ void k_topk_moe_sqrtsp_compare(const float * w_ref, const int32_t * id_ref, size_t w_stride, size_t id_stride,
-        const float * w_new, const int32_t * id_new, int n_rows, int n_used, unsigned int * counters) {
-    const int row = blockIdx.x;
-    const int k   = threadIdx.x;
-    if (row >= n_rows || k >= n_used) return;
-    const int32_t a = id_ref[row*id_stride + k], b = id_new[row*n_used + k];
-    const float   x = w_ref[row*w_stride + k],   y = w_new[row*n_used + k];
-    if (a != b) atomicAdd(counters + 0, 1u);
-    if (__float_as_uint(x) != __float_as_uint(y)) {
-        atomicAdd(counters + 1, 1u);
-        const float d = fabsf(x - y) / fmaxf(fabsf(x), 1e-30f);
-        atomicMax(counters + 2, __float_as_uint(d));
-    }
-    if (a != b && atomicCAS(counters + 3, 0u, 1u) == 0u) {
-        counters[4] = row; counters[5] = k; counters[6] = a; counters[7] = b;
-    }
-}
-
-void ggml_cuda_topk_moe_sqrtsp_compare(ggml_backend_cuda_context & ctx, const ggml_tensor * ids, const ggml_tensor * weights,
-        const float * w_new, const int32_t * id_new, int n_rows, int n_used, const char * tag) {
-    unsigned int * d_cnt = nullptr;
-    CUDA_CHECK(cudaMallocAsync((void **) &d_cnt, 8*sizeof(unsigned int), ctx.stream()));
-    CUDA_CHECK(cudaMemsetAsync(d_cnt, 0, 8*sizeof(unsigned int), ctx.stream()));
-    k_topk_moe_sqrtsp_compare<<<n_rows, WARP_SIZE, 0, ctx.stream()>>>((const float *) weights->data, (const int32_t *) ids->data,
-            weights->nb[1]/sizeof(float), ids->nb[1]/sizeof(int32_t), w_new, id_new, n_rows, n_used, d_cnt);
-    unsigned int h[8];
-    CUDA_CHECK(cudaMemcpyAsync(h, d_cnt, sizeof(h), cudaMemcpyDeviceToHost, ctx.stream()));
-    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-    CUDA_CHECK(cudaFreeAsync(d_cnt, ctx.stream()));
-    float maxrel; memcpy(&maxrel, &h[2], sizeof(float));
-    static int n_reports = 0;
-    if ((h[0] || h[1]) && n_reports < 40) {
-        ++n_reports;
-        fprintf(stderr, "SQRTSP_CHECK %s rows=%d id_mismatch=%u w_mismatch=%u max_rel=%.3g first_id_mismatch(row=%u k=%u ref=%d new=%d)\n",
-                tag, n_rows, h[0], h[1], maxrel, h[4], h[5], (int) h[6], (int) h[7]);
-    }
-    static long n_checked = 0, n_bad = 0;
-    ++n_checked; if (h[0] || h[1]) ++n_bad;
-    if ((n_checked & 1023) == 0) fprintf(stderr, "SQRTSP_CHECK summary: %ld checked, %ld with differences\n", n_checked, n_bad);
 }

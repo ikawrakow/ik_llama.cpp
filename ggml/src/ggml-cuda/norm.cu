@@ -1560,12 +1560,8 @@ bool ggml_cuda_can_fuse_rms_norm_mul_mat_hc(const ggml_tensor * mm, const ggml_t
     return true;
 }
 
+// Different summation order than rms_norm + mul_mat, so opt-in (-cuda dsv4-hc=1, checked by the caller).
 bool ggml_cuda_can_fuse_rms_norm_mul_mat(const ggml_tensor * norm, const ggml_tensor * mm) {
-    static const bool disabled = [] {
-        const char * env = getenv("GGML_CUDA_NO_RMS_MM");
-        return env && atoi(env) != 0;
-    }();
-    if (disabled) return false;
     const ggml_tensor * x = norm->src[0];
     const ggml_tensor * w = mm->src[0];
     if (mm->src[1] != norm || x->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32) return false;
