@@ -1146,11 +1146,22 @@ static ggml_tensor * ds4_build_engram(ggml_context * ctx0, llm_build_context & l
         t = ggml_reshape_3d(ctx0, t, n_embd, hc, nt);
         t = ggml_rms_norm(ctx0, t, hparams.f_norm_rms_eps);
         t = ggml_reshape_2d(ctx0, t, hc_dim, nt);
-        t = ggml_mul(ctx0, t, w);
+        if (w != nullptr) {
+            t = ggml_mul(ctx0, t, w);
+        }
         return ggml_reshape_3d(ctx0, t, n_embd, hc, nt);
     };
-    ggml_tensor * k = grouped_norm(key, as_f32(layer.engram_k, "engram_k"));
-    ggml_tensor * q = grouped_norm(ggml_cont(ctx0, x), as_f32(layer.engram_q, "engram_q"));
+    ggml_tensor * k;
+    ggml_tensor * q;
+    if (layer.engram_gate != nullptr) {
+        // sum(norm(key)*wk * norm(x)*wq) == sum(norm(key) * norm(x)*(wq*wk)): the file stores wq*wk
+        // (unsloth's ple.* layout), so the key side is only normalized and the product scales the query
+        k = grouped_norm(key, nullptr);
+        q = grouped_norm(ggml_cont(ctx0, x), as_f32(layer.engram_gate, "engram_gate"));
+    } else {
+        k = grouped_norm(key, as_f32(layer.engram_k, "engram_k"));
+        q = grouped_norm(ggml_cont(ctx0, x), as_f32(layer.engram_q, "engram_q"));
+    }
 
     ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, k, q));                 // [1, hc, nt]
     s = ggml_scale(ctx0, s, 1.0f/sqrtf((float) n_embd));
@@ -1773,7 +1784,7 @@ ggml_cgraph * llm_build_context::build_deepseek4() {
             // shexp early (MoE cache with overlap only): build the shared expert first and let the overlap path queue it
             // next to the cached GPU experts. Same ops and same final add as below.
             ggml_tensor * ffn_shexp_early = nullptr;
-            if (lctx.moe_cache && llm_moe_cache_detail::overlap_enabled() && llm_moe_cache_detail::shexp_early_enabled()) {
+            if (lctx.moe_cache && llm_moe_cache_detail::shexp_early_enabled()) {
                 ffn_shexp_early = llm_build_ffn(ctx0, lctx, nullptr, cur,
                         model.layers[il].ffn_up_shexp,   nullptr, nullptr,
                         model.layers[il].ffn_gate_shexp, nullptr, nullptr,
@@ -3029,7 +3040,7 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         ggml_tensor * selected_experts = nullptr;
         // shexp early (MoE cache with overlap only): shared expert built first, queued by the MoE overlap path (see build_deepseek4).
         ggml_tensor * ffn_shexp_early = nullptr;
-        if (lctx.moe_cache && llm_moe_cache_detail::overlap_enabled() && llm_moe_cache_detail::shexp_early_enabled()) {
+        if (lctx.moe_cache && llm_moe_cache_detail::shexp_early_enabled()) {
             ffn_shexp_early = llm_build_ffn(ctx0, lctx, nullptr, cur,
                     layer.ffn_up_shexp, nullptr, nullptr,
                     layer.ffn_gate_shexp, nullptr, nullptr,

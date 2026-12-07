@@ -30,13 +30,6 @@ inline void mark_share_split_start(ggml_tensor * t) {
     t->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
 }
 
-// Overlap of the cached GPU experts with the CPU experts of a share-split MoE layer.
-// On by default; LLAMA_MOE_OVERLAP=0 turns it off.
-inline bool overlap_enabled() {
-    static const bool on = [] { const char * e = getenv("LLAMA_MOE_OVERLAP"); return !(e && atoi(e) == 0); }();
-    return on;
-}
-
 // Shared expert of a share-split layer inside the overlap window: queued in the GPU expert split, so it runs on
 // the GPU while the CPU computes its experts. On by default (only acts when the overlap is active);
 // LLAMA_MOE_SHEXP_EARLY=0 keeps the shared expert after the merge as before.
@@ -362,6 +355,7 @@ struct llm_build_context {
     ggml_cgraph * build_internlm2();
 
     ggml_cgraph * build_minicpm();
+    ggml_cgraph * build_minicpm5_moe();
 
     ggml_cgraph * build_gemma();
 

@@ -118,7 +118,8 @@ class Model:
                  use_temp_file: bool = False, eager: bool = False,
                  metadata_override: Path | None = None, model_name: str | None = None,
                  split_max_tensors: int = 0, split_max_size: int = 0, dry_run: bool = False, small_first_shard: bool = False,
-                 target_model_dir: Path | None = None, fp8_dequant: bool = False):
+                 target_model_dir: Path | None = None, fp8_dequant: bool = False,
+                 dflash_target_tap: str | None = None):
         if type(self) is Model:
             raise TypeError(f"{type(self).__name__!r} should not be directly instantiated")
 
@@ -145,6 +146,7 @@ class Model:
         self.model_name = model_name
         self.dir_model_card = dir_model  # overridden in convert_lora_to_gguf.py
         self.target_model_dir = target_model_dir
+        self.dflash_target_tap = dflash_target_tap
         self.fp8_dequant = fp8_dequant
         self._fp8_types: set[gguf.GGMLQuantizationType] = set()
         self._fp8_input_scales: dict[str, Tensor] = {}
@@ -297,6 +299,9 @@ class Model:
         weights: dict[str, Tensor] = {}
         scales: dict[str, Tensor] = {}
         for name, data in self.get_tensors():
+            if isinstance(data, FP8Tensor):
+                yield name, data
+                continue
             if name.endswith(".input_scale"):
                 weight_name = name.removesuffix("input_scale") + "weight"
                 self._fp8_input_scales[weight_name] = data
@@ -2435,6 +2440,81 @@ class MiniCPMModel(Model):
         return [(self.map_tensor_name(name), data_torch)]
 
 
+@Model.register("MiniCPM5MoEForCausalLM")
+class MiniCPM5MoEModel(Model):
+    model_arch = gguf.MODEL_ARCH.MINICPM5_MOE
+
+    # merge experts into the grouped 3d layout
+    _experts: list[dict[str, Tensor]] | None = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.hparams.get("use_gated_attention", False):
+            raise ValueError("MiniCPM5 MoE requires gated attention")
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_vocab_size(self.hparams["vocab_size"])
+        head_dim = self.hparams.get("head_dim", self.hparams["hidden_size"] // self.hparams["num_attention_heads"])
+        self.gguf_writer.add_rope_dimension_count(head_dim)
+        self.gguf_writer.add_expert_count(self.hparams["n_routed_experts"])
+        self.gguf_writer.add_expert_feed_forward_length(self.hparams["moe_intermediate_size"])
+        self.gguf_writer.add_expert_shared_count(self.hparams["n_shared_experts"])
+        self.gguf_writer.add_leading_dense_block_count(self.hparams["first_k_dense_replace"])
+        self.gguf_writer.add_expert_weights_norm(self.hparams.get("norm_topk_prob", True))
+        self.gguf_writer.add_expert_weights_scale(self.hparams["routed_scaling_factor"])
+
+    def set_vocab(self):
+        self._set_vocab_gpt2()
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        del tokenizer  # unused
+        return "minicpm5"
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith("self_attn.q_proj.weight"):
+            n_head = self.hparams["num_attention_heads"]
+            head_dim = self.hparams.get("head_dim", self.hparams["hidden_size"] // n_head)
+            # split per-head Q and gate
+            query, gate = data_torch.reshape(n_head, 2 * head_dim, -1).chunk(2, dim=1)
+            query = query.reshape(n_head * head_dim, -1)
+            gate = gate.reshape(n_head * head_dim, -1)
+            return [
+                (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_Q,    bid), query),
+                (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_GATE, bid), gate),
+            ]
+
+        if ".mlp.experts." in name:
+            n_experts = self.hparams["n_routed_experts"]
+            assert bid is not None
+
+            if self._experts is None:
+                self._experts = [{} for _ in range(self.block_count)]
+
+            self._experts[bid][name] = data_torch
+            if len(self._experts[bid]) >= n_experts * 3:
+                tensors: list[tuple[str, Tensor]] = []
+                for projection in ("gate_proj", "up_proj", "down_proj"):
+                    datas = [
+                        self._experts[bid].pop(f"model.layers.{bid}.mlp.experts.{eid}.{projection}.weight")
+                        for eid in range(n_experts)
+                    ]
+                    merged_name = f"model.layers.{bid}.mlp.experts.{projection}.weight"
+                    tensors.append((self.map_tensor_name(merged_name), torch.stack(datas, dim=0)))
+                return tensors
+            return []
+
+        return [(self.map_tensor_name(name), data_torch)]
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+
+        if self._experts is not None:
+            experts = [k for d in self._experts for k in d.keys()]
+            if len(experts) > 0:
+                raise ValueError(f"Unprocessed experts: {experts}")
+
+
 @Model.register("QWenLMHeadModel")
 class QwenModel(Model):
     model_arch = gguf.MODEL_ARCH.QWEN
@@ -3124,7 +3204,9 @@ class SenseNovaLoopModel(Qwen3_5TextModel):
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
 
-@Model.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+@Model.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
+                "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM",
+                "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
 class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN4EXP
 
@@ -3151,6 +3233,11 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
 
         self.gguf_writer.add_hyper_connection_count(hp["hc_count"])
         self.gguf_writer.add_hyper_connection_low_rank(hp["hc_lowrank"])
+        gate = hp.get("output_gate_type") or hp.get("hidden_act")
+        if gate == "silu":
+            self.gguf_writer.add_ssm_output_gate_silu(True)
+        elif gate != "sigmoid":
+            raise ValueError(f"linear attention output gate {gate!r} is not supported")
 
         n_layer = hp["num_hidden_layers"]
         self.gguf_writer.add_attention_indexer_head_count(hp["indexer_n_heads"])
@@ -3160,11 +3247,11 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
         layer_types = hp["layer_types"]
 
         self.gguf_writer.add_attention_compress_ratios(
-            [ratio if layer_types[i] == "full_attention" else 0 for i in range(n_layer)]
+            [0 if layer_types[i] == "linear_attention" else ratio for i in range(n_layer)]
             + [ratio] * (self.block_count - n_layer)
         )
 
-        ple_layers = [i - 1 for i in hp["ple_layer_ids"]]
+        ple_layers = [i - 1 for i in hp.get("ple_layer_ids") or []]
         if not ple_layers or self.mtp_only:
             return
         self.gguf_writer.add_ple_layers(ple_layers)
@@ -3186,6 +3273,29 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
         self.gguf_writer.add_ple_head_vocab_sizes(
             self._read_hash_constants("ple_embedding.ngram_heads_vocab_sizes"))
 
+    @staticmethod
+    def tokenizer_dir(dir_model: Path) -> Path:
+        compat = dir_model / "tokenizer-compat"
+        if (dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
+            return dir_model
+        return compat
+
+    @staticmethod
+    def vocab_pre(res: str, tokenizer) -> str:
+        if res == "qwen35" and json.loads(tokenizer.backend_tokenizer.to_str())["model"].get("ignore_merges"):
+            return "qwen4"
+        return res
+
+    def set_vocab(self):
+        dir_model, self.dir_model = self.dir_model, self.tokenizer_dir(self.dir_model)
+        try:
+            super().set_vocab()
+        finally:
+            self.dir_model = dir_model
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        return self.vocab_pre(super().get_vocab_base_pre(tokenizer), tokenizer)
+
     def _image_token_id(self) -> int | None:
         img = self.hparams.get("image_token_id")
         return None if img is None else int(img)
@@ -3206,6 +3316,15 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
         if name.endswith("ple_embedding.ngram_heads_offsets"):
             return
         if name.endswith("ple_embedding.ngram_heads_vocab_sizes"):
+            return
+
+        if name.endswith(".mlp.experts.gate_up_proj"):
+            n_ff_exp = self.hparams["moe_intermediate_size"]
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_EXP, bid), data_torch[:, :n_ff_exp])
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_UP_EXP, bid), data_torch[:, n_ff_exp:])
+            return
+        if name.endswith(".mlp.experts.down_proj"):
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_DOWN_EXP, bid), data_torch)
             return
 
         if name.endswith(self._mtp_fc_halves):
@@ -3256,6 +3375,13 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
         if len(halves) == 2:
             del self._merge_parts[(bid, merged)]
             yield (self.format_tensor_name(merged, bid), torch.cat([halves[0], halves[1]], dim=0))
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        qtype = super().tensor_force_quant(name, new_name, bid, n_dims)
+        if qtype is False and any(self.match_model_tensor_name(new_name, t, bid) for t in (
+                gguf.MODEL_TENSOR.FFN_GATE_EXP, gguf.MODEL_TENSOR.FFN_UP_EXP, gguf.MODEL_TENSOR.FFN_DOWN_EXP)):
+            return True
+        return qtype
 
     def prepare_tensors(self):
         super().prepare_tensors()
@@ -3623,6 +3749,19 @@ class DFlash2DraftModel(DFlashDraftModel):
 
     model_arch = gguf.MODEL_ARCH.DFLASH2
 
+    def _causal_attention(self) -> bool:
+        return bool(self.hparams.get("is_causal", False))
+
+    def _target_architectures(self) -> list[str]:
+        return [str(arch) for arch in self._get_target_raw_hparams().get("architectures", [])]
+
+    def _target_is_qwen4exp(self) -> bool:
+        return any(Model._model_classes.get(arch) is Qwen4ExpTextModel for arch in self._target_architectures())
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        res = super().get_vocab_base_pre(tokenizer)
+        return Qwen4ExpTextModel.vocab_pre(res, tokenizer) if self._target_is_qwen4exp() else res
+
     def _set_vocab_tokenizer_json(self, dir_model: Path, vocab_size: int) -> None:
         tokenizer_path = dir_model / "tokenizer.json"
         with open(tokenizer_path, "r", encoding="utf-8") as f:
@@ -3692,7 +3831,11 @@ class DFlash2DraftModel(DFlashDraftModel):
         elif "MuseGlimmerForConditionalGeneration" in target_architectures:
             self._set_vocab_tokenizer_json(target_dir, int(target_hparams["vocab_size"]))
         else:
-            super().set_vocab()
+            if self._target_is_qwen4exp():
+                self._set_vocab_gpt2(dir_model=Qwen4ExpTextModel.tokenizer_dir(target_dir),
+                                     vocab_size=target_hparams.get("vocab_size"))
+            else:
+                super().set_vocab()
             if (bos_token_id := target_hparams.get("bos_token_id")) is not None:
                 self.gguf_writer.add_bos_token_id(int(bos_token_id))
 
@@ -3733,6 +3876,14 @@ class DFlash2DraftModel(DFlashDraftModel):
             raise ValueError("DFlash2DraftModel conversion requires target_layer_ids metadata")
         if len(set(target_layers)) != len(target_layers):
             raise ValueError("DFlash2DraftModel conversion requires unique target_layer_ids metadata")
+
+        tap = self.dflash_target_tap or ("attn_input" if any(
+            arch.startswith(("Qwen4For", "Qwen4MoeFor")) for arch in self._target_architectures()) else "output")
+        if tap == "attn_input" and not self._target_is_qwen4exp():
+            raise ValueError("DFlash2DraftModel: target tap attn_input needs a Qwen4 or Qwen4Exp target")
+        if tap != "output":
+            self.gguf_writer.add_string(f"{self.gguf_writer.arch}.target_tap", tap)
+        logger.info("DFlash2DraftModel: target tap=%s", tap)
 
         self.gguf_writer.add_uint32(f"{self.gguf_writer.arch}.block_size", block_size)
         self.gguf_writer.add_mask_token_id(mask_token_id)
@@ -8723,6 +8874,10 @@ def parse_args() -> argparse.Namespace:
         help="matching target model directory; required for DFlash conversion to reuse tokenizer and infer target feature width",
     )
     parser.add_argument(
+        "--dflash-target-tap", type=str, choices=["output", "attn_input"], default=None,
+        help="DFlash2 target feature: a layer's output, or the next layer's attention input; default from the target architecture",
+    )
+    parser.add_argument(
         "--mtp", action="store_true",
         help="export a standalone DeepSeek-V4 MTP predictor companion",
     )
@@ -9485,7 +9640,8 @@ def main() -> None:
                                      split_max_tensors=args.split_max_tensors,
                                      split_max_size=split_str_to_n_bytes(args.split_max_size), dry_run=args.dry_run,
                                      small_first_shard=args.no_tensor_first_split,
-                                     target_model_dir=args.target_model_dir, fp8_dequant=args.fp8_dequant)
+                                     target_model_dir=args.target_model_dir, fp8_dequant=args.fp8_dequant,
+                                     dflash_target_tap=args.dflash_target_tap)
 
         if args.vocab_only:
             logger.info("Exporting model vocab...")
