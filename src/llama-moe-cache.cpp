@@ -87,8 +87,7 @@ lookup_result lookup(
     const auto share_maps = lctx.moe_cache->get_cpu_share_maps(il, n_tokens, selected_experts->ne[0]);
     if (complete && cache_backend && share_maps.gpu && share_maps.cpu &&
             share_maps.gpu_bias && share_maps.cpu_bias) {
-        const bool direct = allow_direct && llm_moe_cache_detail::overlap_enabled() &&
-                llm_moe_cache_detail::direct_ids_enabled();
+        const bool direct = allow_direct;
         ggml_tensor * direct_lookup_ids = nullptr;
         auto lookup_ids_for = [&]() {
             if (direct && direct_lookup_ids) return direct_lookup_ids;
@@ -137,7 +136,7 @@ lookup_result lookup(
             result.share_cpu_bias_ids = lookup(share_maps.cpu_bias, cache_backend, false);
             result.share_ids_ready = result.share_gpu_ids && result.share_cpu_ids &&
                     result.share_gpu_bias_ids && result.share_cpu_bias_ids;
-            result.overlap = result.share_ids_ready && llm_moe_cache_detail::overlap_enabled();
+            result.overlap = result.share_ids_ready;
         }
     }
     ggml_tensor * slot_map = lctx.moe_cache->get_slot_map(il, n_tokens, n_expert_used);

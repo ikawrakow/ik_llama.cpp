@@ -424,7 +424,12 @@ static bool dsv4_build_raw_context(
             }
             count = (int32_t) live;
         } else {
-            for (uint32_t slot = 0; slot < kv.size; ++slot) {
+            // no cell at or above used_max is in use (find_slot and state_read keep this invariant), so the scan
+            // can stop there instead of walking all kv.size cells every step (524288 cells at -c 524288);
+            // the batch's own cells sit below head + n_tokens
+            const uint32_t scan_end = std::min<uint32_t>(kv.size,
+                    std::max<uint32_t>(kv.used_max, kv.head + (uint32_t) batch.n_tokens));
+            for (uint32_t slot = 0; slot < scan_end; ++slot) {
                 const llama_kv_cell & cell = kv.cells[slot];
                 if (cell.pos < 0 || cell.is_empty()) {
                     continue;

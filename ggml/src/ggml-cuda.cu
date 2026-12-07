@@ -76,6 +76,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -90,6 +91,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string>
+#include <thread>
 #include <vector>
 #include <sstream>
 #include <unordered_set>
@@ -172,16 +174,49 @@ int ggml_cuda_get_device() {
     return id;
 }
 
+#ifdef GGML_USE_HIPBLAS
+static bool ggml_cuda_unified_memory_enabled(int device) {
+    static const bool env_enabled = getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") != nullptr;
+    if (env_enabled) {
+        return true;
+    }
+#if defined(GGML_USE_HIPBLAS)
+    if (getenv("GGML_HIP_NO_UMA") != nullptr) {
+        return false;
+    }
+#if defined(GGML_HIP_UMA)
+    return true;
+#else
+    // Integrated AMD GPUs have no dedicated VRAM, so system RAM is their memory.
+    return device >= 0 && device < ggml_cuda_info().device_count &&
+           ggml_cuda_info().devices[device].integrated;
+#endif // defined(GGML_HIP_UMA)
+#else
+    return false;
+#endif // defined(GGML_USE_HIPBLAS)
+}
+#endif // GGML_USE_HIPBLAS
+
 cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
-#if defined(GGML_USE_HIPBLAS) && defined(GGML_HIP_UMA)
-    auto res = hipMallocManaged(ptr, size);
-    if (res == hipSuccess) {
-        // if error we "need" to know why...
-        CUDA_CHECK(hipMemAdvise(*ptr, size, hipMemAdviseSetCoarseGrain, device));
+#if defined(GGML_USE_HIPBLAS)
+    if (ggml_cuda_unified_memory_enabled(device)) {
+        auto res = hipMallocManaged(ptr, size);
+        if (res == hipSuccess) {
+            // Performance hint only; some APU/iGPU setups reject it.
+            (void) hipMemAdvise(*ptr, size, hipMemAdviseSetCoarseGrain, device);
+            (void) hipGetLastError();
+        } else if (res == hipErrorNotSupported) {
+            static bool warned = false;
+            if (!warned) {
+                GGML_CUDA_LOG_WARN("hipMallocManaged unsupported, falling back to hipMalloc.\n");
+                warned = true;
+            }
+            res = hipMalloc(ptr, size);
+        }
+        return res;
     }
-    return res;
-#else
+#endif // defined(GGML_USE_HIPBLAS)
 
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
     cudaError_t err;
@@ -193,10 +228,18 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     }
     return err;
 #else
-    return cudaMalloc(ptr, size);
+    cudaError_t err = cudaMalloc(ptr, size);
+#if defined(GGML_USE_HIPBLAS)
+    // ROCm can transiently fail to allocate from GTT/TTM while another process
+    // releases memory. Retry briefly instead of aborting the model load.
+    for (int i = 0; i < 20 && err == hipErrorOutOfMemory; ++i) {
+        (void) hipGetLastError();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        err = cudaMalloc(ptr, size);
+    }
+#endif // defined(GGML_USE_HIPBLAS)
+    return err;
 #endif // !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
-
-#endif
 }
 
 static ggml_cuda_device_info ggml_cuda_init() {
@@ -5009,6 +5052,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 ggml_cuda_op_ssm_conv(ctx, dst);
             }
             break;
+        case GGML_OP_INKLING2_CONV:
+            ggml_cuda_op_inkling2_conv(ctx, dst);
+            break;
         case GGML_OP_SSM_SCAN:
             ggml_cuda_op_ssm_scan(ctx, dst);
             break;
@@ -5988,6 +6034,8 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                    op->src[0]->ne[1] == op->src[1]->ne[1] &&
                    op->src[0]->ne[2] == op->src[1]->ne[2] &&
                    op->src[0]->ne[3] == op->src[1]->ne[3];
+        case GGML_OP_INKLING2_CONV:
+            return true;
         case GGML_OP_SSM_CONV:
             if (op->src[3] == nullptr) {
                 // Mamba-2 layout: sx = conv_x {d_conv - 1 + n_t, d_inner, n_s}, c = conv1d.weight.
@@ -6387,10 +6435,64 @@ GGML_CALL void ggml_backend_cuda_get_device_description(int device, char * descr
     snprintf(description, description_size, "%s", prop.name);
 }
 
+#if defined(__linux__) && defined(GGML_USE_HIPBLAS)
+// On integrated AMD GPUs "VRAM" is backed by system RAM (GTT/TTM). hipMemGetInfo
+// reports only the aperture, so the memory reporting is based on MemAvailable
+// from /proc/meminfo instead.
+static size_t ggml_cuda_get_available_host_memory() {
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f == nullptr) {
+        return 0;
+    }
+
+    char line[256];
+    long available_kb = -1;
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        long value = -1;
+        if (sscanf(line, "MemAvailable: %ld kB", &value) == 1) {
+            available_kb = value;
+            break;
+        }
+    }
+    fclose(f);
+
+    if (available_kb <= 0) {
+        return 0;
+    }
+    return (size_t) available_kb * 1024;
+}
+#endif // defined(__linux__) && defined(GGML_USE_HIPBLAS)
+
 GGML_CALL void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total) {
     ggml_cuda_set_device(device);
 
     CUDA_CHECK(cudaMemGetInfo(free, total));
+
+#if defined(__linux__) && defined(GGML_USE_HIPBLAS)
+    // Set GGML_HIP_NO_MEMINFO_CAP=1 to use the driver value as-is (useful on APUs
+    // with a large dedicated VRAM carveout that exceeds system RAM).
+    if (getenv("GGML_HIP_NO_MEMINFO_CAP") == nullptr &&
+        device >= 0 && device < ggml_cuda_info().device_count &&
+        ggml_cuda_info().devices[device].integrated) {
+        const size_t available = ggml_cuda_get_available_host_memory();
+        if (available > 0) {
+            const size_t original_free = *free;
+            if (ggml_cuda_unified_memory_enabled(device)) {
+                // Managed allocations can grow past the GTT aperture into system RAM,
+                // so the budget is what the OS can actually hand to the process.
+                *free = available;
+            } else if (available < *free) {
+                // Plain hipMalloc is limited by GTT, so only lower the driver's value.
+                *free = available;
+            }
+            if (*free != original_free) {
+                GGML_CUDA_LOG_DEBUG("%s: integrated GPU, free memory %.2f GiB -> %.2f GiB (MemAvailable)\n",
+                                    __func__, original_free / (1024.0 * 1024.0 * 1024.0),
+                                    *free / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+    }
+#endif // defined(__linux__) && defined(GGML_USE_HIPBLAS)
 }
 
 GGML_CALL bool ggml_backend_cuda_is_integrated(int device) {
