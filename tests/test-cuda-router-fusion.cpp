@@ -1,12 +1,8 @@
 // CUDA fusion test: DeepSeek-V4 sqrt-softplus top-k router (+ expert_weights_scale).
 //
-// CUDA vs CPU (tolerance), raw CUDA results to argv[1]. The router fusion itself is not bitwise identical on exact
-// ties of the selection value (random inputs practically never have them); the scale fusion is. Bitwise check of
-// the scale fusion: run with it disabled and with the default, then `cmp`:
-//
-//   GGML_CUDA_FUSE_TOPK_SCALE=0 ./test-cuda-router-fusion /tmp/off.bin
-//   ./test-cuda-router-fusion /tmp/on.bin
-//   cmp /tmp/off.bin /tmp/on.bin && echo BITWISE-IDENTICAL
+// The fusion is opt-in (-cuda dsv4-router=1). CUDA vs CPU (tolerance); the selected ids are also compared against
+// the unfused CUDA path. The router fusion is not bitwise identical on exact ties of the selection value (random
+// inputs practically never have them).
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -93,15 +89,14 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const build_f
 }
 
 int main(int argc, char ** argv) {
-    // CPU_ONLY=1: CPU backend on both sides (no GPU), to check the test itself
-    const char * cpu_only = getenv("CPU_ONLY");
-    ggml_backend_t cuda = cpu_only && atoi(cpu_only) ? ggml_backend_cpu_init() : ggml_backend_cuda_init(0, nullptr, nullptr);
-    ggml_backend_t cpu  = ggml_backend_cpu_init();
-    if (!cuda || !cpu) {
+    (void) argc; (void) argv;
+    ggml_backend_t cuda  = ggml_backend_cuda_init(0, "dsv4-router=1", nullptr);
+    ggml_backend_t cuda0 = ggml_backend_cuda_init(0, nullptr, nullptr);
+    ggml_backend_t cpu   = ggml_backend_cpu_init();
+    if (!cuda || !cuda0 || !cpu) {
         fprintf(stderr, "backend init failed\n");
         return 1;
     }
-    FILE * fout = argc > 1 ? fopen(argv[1], "wb") : nullptr;
 
     struct named_case { std::string name; build_fn build; double tol; };
     std::vector<named_case> cases;
@@ -135,9 +130,11 @@ int main(int argc, char ** argv) {
     int n_fail = 0;
     uint32_t seed = 4321;
     for (const auto & c : cases) {
-        auto g = run(cuda, c.build, seed);
-        auto r = run(cpu,  c.build, seed);
+        auto g  = run(cuda,  c.build, seed);
+        auto g0 = run(cuda0, c.build, seed);
+        auto r  = run(cpu,   c.build, seed);
         ++seed;
+        const bool same_ids = g.size() == 2 && g0.size() == 2 && g[1] == g0[1];
         double max_rel = 0;
         for (size_t o = 0; o < g.size(); ++o) {
             double max_ref = 0, max_abs = 0;
@@ -148,16 +145,15 @@ int main(int argc, char ** argv) {
                 max_abs = std::max(max_abs, d);
             }
             max_rel = std::max(max_rel, max_abs / std::max(1.0, max_ref));
-            if (fout) fwrite(g[o].data(), sizeof(float), g[o].size(), fout);
         }
-        const bool ok = max_rel <= c.tol;
+        const bool ok = max_rel <= c.tol && same_ids;
         if (!ok) ++n_fail;
-        printf("%-4s %-50s max_rel_err=%.3g\n", ok ? "OK" : "FAIL", c.name.c_str(), max_rel);
+        printf("%-4s %-50s max_rel_err=%.3g  ids vs unfused: %s\n", ok ? "OK" : "FAIL", c.name.c_str(), max_rel, same_ids ? "same" : "DIFFER");
     }
-    if (fout) fclose(fout);
     printf("%zu cases, %d failed\n", cases.size(), n_fail);
 
     ggml_backend_free(cuda);
+    ggml_backend_free(cuda0);
     ggml_backend_free(cpu);
     return n_fail == 0 ? 0 : 1;
 }
