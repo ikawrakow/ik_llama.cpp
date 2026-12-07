@@ -32,7 +32,7 @@ struct lookup_result {
     ggml_tensor * share_cpu_bias_ids = nullptr;
     bool share_ids_ready = false;
     // The cached GPU experts of this share-split layer may run concurrently with the CPU experts
-    // (default on; LLAMA_MOE_OVERLAP=0 disables it).
+    // (whenever the share ids are ready).
     bool overlap = false;
 };
 

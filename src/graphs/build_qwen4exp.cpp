@@ -313,8 +313,6 @@ static ggml_tensor * qwen4exp_qsa_mask(
     // again: n_tokens consecutive cells span n_tokens/r, plus one when the run straddles
     const int32_t n_win = lctx.qsa_pooled_stale ? n_blocks : std::min(n_blocks, (n_tokens + r - 1)/r + 1);
 
-    const bool pad_bias = n_tokens > GGML_KQ_MASK_PAD;
-
     llama_context::qsa_input * inp = nullptr;
     for (auto & q : lctx.inp_qsa) {
         if (q.ratio == (int32_t) r) {
@@ -327,7 +325,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
         inp = &lctx.inp_qsa.back();
         inp->ratio      = (int32_t) r;
         inp->cell_blk   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
-        inp->bias       = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, pad_bias ? KQ_mask->ne[1] : n_tokens);
+        inp->bias       = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tokens);
         inp->win_blocks = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_win);
         inp->win_cells  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, r*n_win);
         inp->win_pos    = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, GGML_MROPE_SECTIONS*n_win);
@@ -342,19 +340,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
             ggml_set_input(t);
             ggml_build_forward_expand(gf, t);
         }
-        ggml_tensor * cut_mask;
-        if (pad_bias) {
-            cut_mask = ggml_add(ctx0, KQ_mask, inp->bias);
-            cb(cut_mask, "qsa_cut_mask", il);
-            if (cut_mask->ne[1] != n_tokens) {
-                cut_mask = ggml_view_2d(ctx0, cut_mask, n_kv, n_tokens, cut_mask->nb[1], 0);
-            }
-        } else {
-            auto causal = ggml_view_2d(ctx0, KQ_mask, n_kv, n_tokens, KQ_mask->nb[1], 0);
-            cut_mask = ggml_add(ctx0, causal, inp->bias);
-            cb(cut_mask, "qsa_cut_mask", il);
-        }
-        inp->cut_mask = cut_mask;
+        inp->cut_mask = inp->bias;
     }
 
     ggml_tensor * k_all = ggml_view_2d(ctx0, kr_cache, idx_dim, n_kv,
@@ -639,10 +625,14 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 model.layers[il].hc_attn_norm, model.layers[il].hc_attn_down,
                 model.layers[il].hc_attn_up,   model.layers[il].hc_attn_inject,
                 &inject, n_embd, il, cb);
+        if (!is_mtp && lctx.dflash.capture && lctx.dflash.capture->attn_input && il > 0 &&
+                llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il - 1)) {
+            cb(cur, "l_out", il - 1);
+        }
 
         if (hparams.is_recurrent(il)) {
             cur = delta_opt->build_layer_attn_linear(ctx0, gf, cur, nullptr, il, cb, /* external_residual */ true,
-                    GGML_UNARY_OP_SIGMOID);
+                    hparams.ssm_output_gate_silu ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_SIGMOID);
         } else {
             // the indexer reads the same block input as q/k/v, and returns the causal mask
             // itself when the layer carries no compression ratio
@@ -691,30 +681,40 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 model.layers[il].hc_ffn_up,   model.layers[il].hc_ffn_inject,
                 &inject, n_embd, il, cb);
 
-        cur = llm_build_std_moe_ffn(ctx0, lctx, nullptr, cur,
-                model.layers[il].ffn_gate_inp,  nullptr,
-                model.layers[il].ffn_up_exps,   nullptr,
-                model.layers[il].ffn_gate_exps, nullptr,
-                model.layers[il].ffn_down_exps, nullptr,
-                nullptr,
-                model.layers[il].ffn_up_shexp,    nullptr,
-                model.layers[il].ffn_gate_shexp,  nullptr,
-                model.layers[il].ffn_down_shexp,  nullptr,
-                n_expert, n_expert_used,
-                LLM_FFN_SILU, true, false, 0.0f,
-                LLM_EXPERT_GATING_FUNC_SOFTMAX,
-                LLM_FFN_SILU, cb, il, gf, /* add_input */ false, model.layers[il].ffn_up_gate_exps, nullptr,
-                model.layers[il].ffn_gate_inp_shexp);
+        if (model.layers[il].ffn_gate_inp) {
+            cur = llm_build_std_moe_ffn(ctx0, lctx, nullptr, cur,
+                    model.layers[il].ffn_gate_inp,  nullptr,
+                    model.layers[il].ffn_up_exps,   nullptr,
+                    model.layers[il].ffn_gate_exps, nullptr,
+                    model.layers[il].ffn_down_exps, nullptr,
+                    nullptr,
+                    model.layers[il].ffn_up_shexp,    nullptr,
+                    model.layers[il].ffn_gate_shexp,  nullptr,
+                    model.layers[il].ffn_down_shexp,  nullptr,
+                    n_expert, n_expert_used,
+                    LLM_FFN_SILU, true, false, 0.0f,
+                    LLM_EXPERT_GATING_FUNC_SOFTMAX,
+                    LLM_FFN_SILU, cb, il, gf, /* add_input */ false, model.layers[il].ffn_up_gate_exps, nullptr,
+                    model.layers[il].ffn_gate_inp_shexp);
+        } else {
+            cur = llm_build_ffn(ctx0, lctx, nullptr, cur,
+                    model.layers[il].ffn_up,   nullptr, nullptr,
+                    model.layers[il].ffn_gate, nullptr, nullptr,
+                    model.layers[il].ffn_down, nullptr, nullptr,
+                    nullptr,
+                    LLM_FFN_SILU, LLM_FFN_PAR, cb, il, gf);
+        }
 
         res_hc = qwen4exp_hc_combine(ctx0, hparams, res_hc, cur, inject, n_embd, il, cb);
         res_hc = lctx.cvec.apply_to(ctx0, res_hc, il);
-        if (!is_mtp && lctx.dflash.capture &&
-                llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il)) {
+        const bool tap = !is_mtp && lctx.dflash.capture &&
+                llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il);
+        if (tap && !lctx.dflash.capture->attn_input) {
             ggml_tensor * capture = llama_dflash_hc_mean_for_capture(ctx0, res_hc, hparams.dsv4_hc_mult);
             cb(capture, "l_out", il);
             ggml_build_forward_expand(gf, capture);
         } else {
-            cb(res_hc, "l_out", il);
+            cb(res_hc, tap ? "l_hc" : "l_out", il);
         }
     }
 

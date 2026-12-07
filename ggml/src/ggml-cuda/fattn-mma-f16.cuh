@@ -127,7 +127,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_stage_tile(
 }
 
 template<int D, ggml_type type_KV>
-static __device__ __forceinline__ void flash_attn_ext_f16_expand_tile(
+static __device__ __forceinline__ void flash_attn_ext_f16_expand_rows(
         const void * KV, const int stride, const char * raw_KV, half2 * tile_KV) {
     constexpr int D2_padded = D/2 + 4;
     const int i0 = threadIdx.y*tile_A::I + threadIdx.x/16;
@@ -165,7 +165,20 @@ static __device__ __forceinline__ void flash_attn_ext_f16_expand_tile(
             *(uint4 *) (tile_KV + i*D2_padded + k/2) = dst;
         }
     }
-    __syncwarp();
+}
+
+template<int D, ggml_type type_KV, int KQ_per_iter, int nwarps, int np>
+static __device__ __forceinline__ void flash_attn_ext_f16_expand_tile(
+        const void * KV, const int stride, const char * raw_KV, half2 * tile_KV) {
+    constexpr int row_warps = KQ_per_iter/tile_A::I;
+    if (row_warps == nwarps || threadIdx.y < row_warps) {
+        flash_attn_ext_f16_expand_rows<D, type_KV>(KV, stride, raw_KV, tile_KV);
+    }
+    if constexpr (np == nwarps) {
+        __syncwarp();
+    } else {
+        __syncthreads();
+    }
 }
 #endif // CP_ASYNC_AVAILABLE
 
@@ -261,7 +274,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_KV, tile_V, stride_KV);
     } else {
         flash_attn_ext_f16_stage_tile<D, type_KV, KQ_per_iter, nwarps>(V_h2, k_VKQ_0, stride_KV, raw_V);
-        flash_attn_ext_f16_expand_tile<D, type_KV>(K_h2, stride_KV, raw_K, tile_K);
+        flash_attn_ext_f16_expand_tile<D, type_KV, KQ_per_iter, nwarps, np>(K_h2, stride_KV, raw_K, tile_K);
     }
 #else
     half2 * tile_V = tile_K;
@@ -538,7 +551,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
     if constexpr (type_KV != GGML_TYPE_F16) {
-        flash_attn_ext_f16_expand_tile<D, type_KV>(V_h2, stride_KV, raw_V, tile_V);
+        flash_attn_ext_f16_expand_tile<D, type_KV, KQ_per_iter, nwarps, np>(V_h2, stride_KV, raw_V, tile_V);
     }
 #else
     flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_KV, tile_V, stride_KV);
@@ -1736,6 +1749,26 @@ DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 8, GGML_TYPE_Q8_0)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 8, GGML_TYPE_Q4_0)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 8, GGML_TYPE_Q8_0)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 8, GGML_TYPE_Q4_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 16, GGML_TYPE_Q8_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 16, GGML_TYPE_Q4_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 16, GGML_TYPE_Q8_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 16, GGML_TYPE_Q4_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 32, GGML_TYPE_Q8_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 32, GGML_TYPE_Q4_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 32, GGML_TYPE_Q8_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 32, GGML_TYPE_Q4_0)
+extern DECL_FATTN_MMA_F16_CASE_T(128, 32, 2, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE_T(128, 16, 4, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE_T(128, 8, 8, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE_T(128, 32, 2, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_F16_CASE_T(128, 16, 4, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_F16_CASE_T(128, 8, 8, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_F16_CASE_T(256, 32, 2, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE_T(256, 16, 4, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE_T(256, 8, 8, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE_T(256, 32, 2, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_F16_CASE_T(256, 16, 4, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_F16_CASE_T(256, 8, 8, GGML_TYPE_Q4_0);
 
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 64,   8)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 80,   8)

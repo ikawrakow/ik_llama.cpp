@@ -76,7 +76,7 @@ private:
             ggml_tensor * per_step_ssm = nullptr, ggml_tensor * per_step_conv = nullptr,
             ggml_tensor * rda_delta = nullptr);
 
-    // gate_op selects the output gate: SiLU for the Qwen3-Next family, SIGMOID for qwen4exp
+    // gate_op selects the output gate: SiLU for the Qwen3-Next family, set by the GGUF for qwen4exp
     static ggml_tensor * build_gated_output(llama_context & lctx, ggml_context * ctx0, ggml_tensor * ssm_norm, ggml_tensor * ssm_out,
             ggml_tensor * output, ggml_tensor * z, int64_t head_v_dim, int64_t num_v_heads, int64_t n_tok, int il, const llm_build_cb & cb,
             ggml_unary_op gate_op = GGML_UNARY_OP_SILU);

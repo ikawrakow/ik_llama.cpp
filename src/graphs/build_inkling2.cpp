@@ -82,13 +82,22 @@ static ggml_tensor * inkling_conv(llm_build_context & llm, ggml_cgraph * gf, int
         return ggml_view_2d(ctx, state, history, channels, history * sizeof(float),
                 seq * state->nb[1] + (size_t) channel_offset * history * sizeof(float));
     };
+    const int sequences = batch.n_seq_id ? batch.n_seq_id[0] : 1;
+    const int seq_id0   = batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id;
+    if (sequences == 1 && seq_id0 == 0 && llm.kv_self.ckpt.conv_offset < 0) { // && delta == nullptr) {
+        bool first_token = batch.pos && batch.pos[0] == 0;
+        auto sview = state_view(seq_id0);
+        auto result = ggml_ssm_conv_ink2(ctx, sview, x, weight, delta, 1.0f / std::sqrt(float((delta ? 2 : 1) * kernel + 1)));
+        llm.cb(result, "conv", il);
+        if (first_token) result->op_params[1] = 1;
+        return result;
+    }
     auto past = state_view(batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id);
     if (batch.pos && batch.pos[0] == 0) {
         past = ggml_fill(ctx, past, 0.0f);
     }
     auto window = llm.build_conv_window(gf, past, x, il, channel_offset);
     auto tail = ggml_view_2d(ctx, window, history, channels, window->nb[1], tokens * window->nb[0]);
-    const int sequences = batch.n_seq_id ? batch.n_seq_id[0] : 1;
     for (int i = 0; i < sequences; ++i) {
         const llama_seq_id seq = batch.seq_id ? batch.seq_id[0][i] : batch.all_seq_id;
         ggml_build_forward_expand(gf, ggml_cpy(ctx, tail, state_view(seq)));
@@ -271,12 +280,18 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
         lctx.inp_rel_pos_swa = compact ? input(swa_mask->ne[0], n_tokens, "inp_rel_pos_swa") : nullptr;
     }
 
+    auto make_tensor = [ctx0 = this->ctx0] (ggml_tensor * t) {
+        auto tnew = ggml_view_3d(ctx0, t, t->ne[0], t->ne[1], t->ne[2], t->nb[1], t->nb[2], 0);
+        tnew->buffer = t->buffer;
+        ggml_set_name(tnew, t->name); // LoRA and imatrix find the weight by its name
+        return tnew;
+    };
+
     auto inp_out_ids = n_tokens > 1 ? build_inp_out_ids() : nullptr;
     auto x = llm_build_inp_embd(ctx0, lctx, hparams, batch, model.tok_embd, cb);
     if (batch.token) {
         x = ggml_fused_rms_norm(ctx0, x, model.tok_norm, norm_rms_eps);
     }
-    std::unordered_map<int, ggml_tensor *> ffn_down_map, ffn_up_gate_map;
     inkling_stack blocks, pre_blocks, bank;
     ggml_tensor * pre = nullptr;
     inkling_shared shared;
@@ -336,21 +351,15 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
             residual = ggml_add(ctx0, x, residual);
         }
 
-        auto make_tensor = [ctx0 = this->ctx0] (ggml_tensor * t, int ip) {
-            auto tnew = ggml_view_3d(ctx0, t, t->ne[0], t->ne[1], t->ne[2], t->nb[1], t->nb[2], 0);
-            tnew->buffer = t->buffer;
-            ggml_format_name(tnew, (std::string{t->name} + "_%d").c_str(), ip);
-            return tnew;
-        };
-
-        auto pair = n_layer*ip + il;
-        auto & ffn_down_exps = ffn_down_map[pair];
-        if (!ffn_down_exps) {
-            ffn_down_exps = make_tensor(layer.ffn_down_exps, ip);
-        }
-        auto & ffn_up_gate_exps = ffn_up_gate_map[pair];
-        if (!ffn_up_gate_exps) {
-            ffn_up_gate_exps = make_tensor(layer.ffn_up_gate_exps, ip);
+        auto ffn_up_gate_exps = layer.ffn_up_gate_exps;
+        auto ffn_down_exps    = layer.ffn_down_exps;
+        if (ip >= hparams.loop_start && ip < hparams.loop_end && ip != il) {
+            if (ggml_backend_buffer_is_host(ffn_up_gate_exps->buffer)) {
+                ffn_up_gate_exps = make_tensor(ffn_up_gate_exps);
+            }
+            if (ggml_backend_buffer_is_host(ffn_down_exps->buffer)) {
+                ffn_down_exps = make_tensor(ffn_down_exps);
+            }
         }
 
         auto ffn_input = inkling_row(ctx0, inkling_mix(ctx0, blocks, residual, layer.ffn_res_query), 0);
