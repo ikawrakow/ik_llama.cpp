@@ -1,12 +1,8 @@
 // CUDA fusion test: mul_multi_add + fused_rms_norm in one kernel, and the register-cached fused_rms_norm.
 //
-// Runs the shapes of DeepSeek-V4 decode/small batches on CUDA and on the CPU backend, prints
-// max abs / relative error vs CPU and writes the raw CUDA results to argv[1] (if given).
-// Bitwise check: run once with the fused kernels disabled and once with the defaults, then `cmp`:
-//
-//   GGML_CUDA_FUSE_HC_NORM=0 GGML_CUDA_RMS_NORM_REG=0 ./test-cuda-rms-norm-fusion /tmp/off.bin
-//   ./test-cuda-rms-norm-fusion /tmp/on.bin
-//   cmp /tmp/off.bin /tmp/on.bin && echo BITWISE-IDENTICAL
+// Runs the shapes of DeepSeek-V4 decode/small batches on CUDA and on the CPU backend and prints
+// max abs / relative error vs CPU. The CUDA results are also compared bitwise against a second CUDA backend
+// with -cuda fusion=0 (separate mul_multi_add and fused_rms_norm kernels).
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -85,13 +81,14 @@ static std::vector<float> run_case(ggml_backend_t backend, const sk_case & c, ui
 }
 
 int main(int argc, char ** argv) {
-    ggml_backend_t cuda = ggml_backend_cuda_init(0, nullptr, nullptr);
-    ggml_backend_t cpu  = ggml_backend_cpu_init();
-    if (!cuda || !cpu) {
+    (void) argc; (void) argv;
+    ggml_backend_t cuda  = ggml_backend_cuda_init(0, nullptr, nullptr);
+    ggml_backend_t cuda0 = ggml_backend_cuda_init(0, "fusion=0", nullptr);
+    ggml_backend_t cpu   = ggml_backend_cpu_init();
+    if (!cuda || !cuda0 || !cpu) {
         fprintf(stderr, "backend init failed\n");
         return 1;
     }
-    FILE * fout = argc > 1 ? fopen(argv[1], "wb") : nullptr;
 
     std::vector<sk_case> cases;
     for (int nrows : {1, 2, 3, 8, 17, 32}) {
@@ -109,9 +106,11 @@ int main(int argc, char ** argv) {
     int n_fail = 0;
     uint32_t seed = 1234;
     for (const auto & c : cases) {
-        std::vector<float> mm_gpu, mm_cpu;
-        auto g = run_case(cuda, c, seed, &mm_gpu);
-        auto r = run_case(cpu,  c, seed, &mm_cpu);
+        std::vector<float> mm_gpu, mm_gpu0, mm_cpu;
+        auto g  = run_case(cuda,  c, seed, &mm_gpu);
+        auto g0 = run_case(cuda0, c, seed, &mm_gpu0);
+        auto r  = run_case(cpu,   c, seed, &mm_cpu);
+        const bool bitwise = g == g0 && mm_gpu == mm_gpu0;
         ++seed;
         double max_abs = 0, max_ref = 0;
         for (size_t k = 0; k < g.size(); ++k) {
@@ -123,19 +122,16 @@ int main(int argc, char ** argv) {
         for (size_t k = 0; k < mm_gpu.size() && k < mm_cpu.size(); ++k) {
             mm_abs = std::max(mm_abs, (double) std::fabs(mm_gpu[k] - mm_cpu[k]));
         }
-        const bool ok = max_abs <= 1e-4*std::max(1.0, max_ref) && mm_abs <= 1e-4 && mm_gpu.size() == mm_cpu.size();
+        const bool ok = max_abs <= 1e-4*std::max(1.0, max_ref) && mm_abs <= 1e-4 && mm_gpu.size() == mm_cpu.size() && bitwise;
         if (!ok) ++n_fail;
-        printf("%-4s kind=%d ncols=%5d nused=%d nrows=%2d mm_out=%d  max_abs=%.3g (ref max %.3g) mm_abs=%.3g\n",
-                ok ? "OK" : "FAIL", c.kind, c.ncols, c.nused, c.nrows, (int) c.mm_out, max_abs, max_ref, mm_abs);
-        if (fout) {
-            fwrite(g.data(), sizeof(float), g.size(), fout);
-            fwrite(mm_gpu.data(), sizeof(float), mm_gpu.size(), fout);
-        }
+        printf("%-4s kind=%d ncols=%5d nused=%d nrows=%2d mm_out=%d  max_abs=%.3g (ref max %.3g) mm_abs=%.3g  fusion=0: %s\n",
+                ok ? "OK" : "FAIL", c.kind, c.ncols, c.nused, c.nrows, (int) c.mm_out, max_abs, max_ref, mm_abs,
+                bitwise ? "bitwise" : "DIFFERS");
     }
-    if (fout) fclose(fout);
     printf("%zu cases, %d failed\n", cases.size(), n_fail);
 
     ggml_backend_free(cuda);
+    ggml_backend_free(cuda0);
     ggml_backend_free(cpu);
     return n_fail == 0 ? 0 : 1;
 }

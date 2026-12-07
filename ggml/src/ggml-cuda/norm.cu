@@ -697,21 +697,14 @@ static bool sk_rms_norm_reg_launch(const float * x,
     return true;
 }
 
-// on by default; NAME=0 disables (for A/B comparisons)
-static bool sk_env_flag(const char * name, bool def) {
-    const char * e = getenv(name);
-    return e ? atoi(e) != 0 : def;
-}
-
 template <typename src_t>
 static void fused_rms_norm_f32_cuda(const src_t * x, const float * y, float * dst,
         const int ncols, const int nrows, const float eps, bool is_norm, cudaStream_t stream) {
     constexpr int kBlockSize = 256;
     GGML_ASSERT(ncols % WARP_SIZE == 0);
     if constexpr (std::is_same_v<src_t, float>) {
-        // register-cached variant (bitwise identical), see k_sk_rms_norm_reg; GGML_CUDA_RMS_NORM_REG=0 disables it
-        static const bool use_reg = sk_env_flag("GGML_CUDA_RMS_NORM_REG", true);
-        if (use_reg && !is_norm && sk_rms_norm_reg_launch(x, nullptr, 0, 0, nullptr, 0, 0, 0, nullptr, 0,
+        // register-cached variant (bitwise identical), see k_sk_rms_norm_reg
+        if (!is_norm && sk_rms_norm_reg_launch(x, nullptr, 0, 0, nullptr, 0, 0, 0, nullptr, 0,
                     y, dst, ncols, nrows, eps, stream)) {
             return;
         }
@@ -1503,11 +1496,6 @@ void ggml_cuda_op_fused_rms_add(ggml_backend_cuda_context & ctx, ggml_tensor * a
 
 // mul_multi_add (DeepSeek-V4 hyper-connection weighted sum) followed by
 // fused_rms_norm of its result -> one kernel. Writes both the mul_multi_add result and the norm.
-bool ggml_cuda_fuse_hc_norm_enabled() {
-    static const bool on = sk_env_flag("GGML_CUDA_FUSE_HC_NORM", true);
-    return on;
-}
-
 bool ggml_cuda_op_mul_multi_add_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * mmadd, ggml_tensor * norm) {
     if (mmadd->op != GGML_OP_MUL_MULTI_ADD || norm->op != GGML_OP_FUSED_RMS_NORM) return false;
     const ggml_tensor * src0 = mmadd->src[0];

@@ -4428,7 +4428,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_ADD:
             // MoE merge: ADD(GPU experts, CPU experts) -> MUL_MULTI_ADD [-> ADD(shared expert)] in one kernel
-            if (fusion && ggml_cuda_fuse_moe_merge_enabled() && i + 1 < cgraph->n_nodes &&
+            if (fusion && i + 1 < cgraph->n_nodes &&
                 cgraph->nodes[i+1]->op == GGML_OP_MUL_MULTI_ADD && cgraph->nodes[i+1]->src[0] == dst) {
                 ggml_tensor * add2 = nullptr;
                 if (i + 2 < cgraph->n_nodes && cgraph->nodes[i+2]->op == GGML_OP_ADD &&
@@ -4508,7 +4508,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_MUL_MULTI_ADD:
             // mul_multi_add + fused_rms_norm in one kernel (DeepSeek-V4 hyper-connection sum -> attn/ffn norm)
-            if (fusion && ggml_cuda_fuse_hc_norm_enabled() && i + 1 < cgraph->n_nodes &&
+            if (fusion && i + 1 < cgraph->n_nodes &&
                 cgraph->nodes[i+1]->op == GGML_OP_FUSED_RMS_NORM &&
                 cgraph->nodes[i+1]->src[0] == dst &&
                 ops_are_same_device(cgraph, i, i+1) &&

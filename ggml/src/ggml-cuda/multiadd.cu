@@ -192,7 +192,7 @@ void ggml_cuda_op_mul_multi_add(ggml_backend_cuda_context & ctx, ggml_tensor * d
 }
 
 // ---------------------------------------------------------------------------------------------
-// MoE merge (on by default, GGML_CUDA_FUSE_MOE_MERGE=0 disables):
+// MoE merge (bitwise identical, part of the regular fusion path):
 //   experts = ADD(a, b)                       (GPU + CPU expert results of a share-split MoE layer)
 //   moe     = MUL_MULTI_ADD(experts, w [, scales, ids])
 //   out     = ADD(moe, s)  or ADD(s, moe)     (optional: + shared expert)
@@ -239,11 +239,6 @@ static bool sk_overlap(const ggml_tensor * x, const ggml_tensor * y) {
 
 static bool sk_same_layout(const ggml_tensor * x, const ggml_tensor * y) {
     return x->data == y->data && ggml_are_same_shape(x, y) && x->nb[1] == y->nb[1] && x->nb[2] == y->nb[2] && x->nb[3] == y->nb[3];
-}
-
-bool ggml_cuda_fuse_moe_merge_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_MOE_MERGE"); return !e || atoi(e) != 0; }();
-    return on;
 }
 
 bool ggml_cuda_op_sk_moe_merge(ggml_backend_cuda_context & ctx, ggml_tensor * add1, ggml_tensor * mmadd, ggml_tensor * add2) {
