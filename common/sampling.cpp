@@ -588,11 +588,6 @@ static llama_token llama_sampling_sample_impl(
     float * logits = llama_get_logits_ith(ctx_main, idx);
     // apply reasoning budget first
     common_reasoning_budget_apply(rbudget, &cur_p);
-    // Sample grammar first for resampling
-    if (ctx_sampling->grammar != NULL && grammar_first && grammar_should_apply(ctx_sampling)) {
-        // Apply grammar constraints to all candidates
-        llama_grammar_apply(ctx_sampling->grammar, ctx_main, &cur_p);
-    }
 
     // llama_sampler_apply
     if (temp < 0.0) {
