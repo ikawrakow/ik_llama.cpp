@@ -20,7 +20,7 @@
 #define FATTN_KQ_STRIDE 256
 
 static inline bool mma_better_than_turing(const int cc) {
-    return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) > CC_TURING;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) > GGML_CUDA_CC_TURING;
 }
 
 // On GPUs without fp16 MMA (Pascal/sm_60), the MLA absorbed head sizes 576/512 are asymmetric, so the f16
@@ -33,7 +33,7 @@ static inline bool is_pascal_mla_absorbed_decode(const ggml_tensor * Q, const gg
 
 // Pascal has no other kernel for head size 512 (the Gemma-4 global layers), in prefill or decode.
 static inline bool is_pascal_hs512(const int cc, const ggml_tensor * K, const ggml_tensor * V) {
-    return cc >= CC_PASCAL && cc < CC_VOLTA && K->ne[0] == 512 && V->ne[0] == 512;
+    return cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_VOLTA && K->ne[0] == 512 && V->ne[0] == 512;
 }
 
 static __global__ void k_index_to_mask(const int * __restrict__ idx, half * __restrict__ mask, const int n_idx, const int s1, const int n_kv) {
@@ -142,17 +142,17 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             return;
         }
         // With GQA the vec kernel reads every K/V row once per Q head. The tile kernel packs 4 or 8 Q heads per K/V head.
-        if (!dst->src[6] && cc == CC_PASCAL && Q->ne[1] == 1 && (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0) && V->type == K->type &&
+        if (!dst->src[6] && cc == GGML_CUDA_CC_PASCAL && Q->ne[1] == 1 && (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0) && V->type == K->type &&
             ggml_cuda_fattn_tile_new_is_supported(ctx, dst)) {
             ggml_cuda_flash_attn_ext_tile_new(ctx, dst);
             return;
         }
         if (precision == GGML_PREC_DEFAULT) {
             if (Q->ne[1] <= 8) {
-                // P100 (sm_60/CC_PASCAL): the fp16 vec kernel accumulates the online-softmax
+                // P100 (sm_60/GGML_CUDA_CC_PASCAL): the fp16 vec kernel accumulates the online-softmax
                 // denominator and the P*V product in fp16, flipping ~3-4% of decode top-1 tokens
                 // vs fp32 (llama.cpp#25593). Decode is bandwidth-bound on P100 so vec_f32 is free.
-                if (cc == CC_PASCAL) {
+                if (cc == GGML_CUDA_CC_PASCAL) {
                     ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
                 } else {
                     ggml_cuda_flash_attn_ext_vec_f16(ctx, dst);
@@ -197,10 +197,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
     const bool gqa_opt_applies = ((Q->ne[2] / K->ne[2]) % 2 == 0) && mask; // The mma-based kernels have GQA-specific optimizations
-    // So, not sure why in mainline they thought that for CC_ADA_LOVELACE or when KV cache is not f16 the vector kernels are faster.
+    // So, not sure why in mainline they thought that for GGML_CUDA_CC_ADA_LOVELACE or when KV cache is not f16 the vector kernels are faster.
     // On my GPU (RTX-4080) MMA is definitely faster for GQA, both for f16 and for quantized KV cache.
     //const bool mma_needs_data_conversion = K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16;
-    //const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies && cc < CC_ADA_LOVELACE && !mma_needs_data_conversion;
+    //const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies && cc < GGML_CUDA_CC_ADA_LOVELACE && !mma_needs_data_conversion;
     const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies && !(Q->ne[1] == 1 && n_swa > 0 && K->ne[0] == V->ne[0]);
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && K->ne[0] == V->ne[0] && Q->ne[0] % (2*WARP_SIZE) == 0;
     if (Q->ne[1] == 1 && can_use_vector_kernel && !mma_faster_for_bs1 && !ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
@@ -277,7 +277,7 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
         }
         if (precision == GGML_PREC_DEFAULT) {
             if (Q->ne[1] <= 8) {
-                if (cc == CC_PASCAL) {
+                if (cc == GGML_CUDA_CC_PASCAL) {
                     return ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);
                 }
                 return ggml_cuda_fattn_vec_f16_is_supported(ctx, dst);
@@ -296,10 +296,10 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
     }
 
     const bool gqa_opt_applies = ((Q->ne[2] / K->ne[2]) % 2 == 0) && mask; // The mma-based kernels have GQA-specific optimizations
-    // So, not sure why in mainline they thought that for CC_ADA_LOVELACE or when KV cache is not f16 the vector kernels are faster.
+    // So, not sure why in mainline they thought that for GGML_CUDA_CC_ADA_LOVELACE or when KV cache is not f16 the vector kernels are faster.
     // On my GPU (RTX-4080) MMA is definitely faster for GQA, both for f16 and for quantized KV cache.
     //const bool mma_needs_data_conversion = K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16;
-    //const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies && cc < CC_ADA_LOVELACE && !mma_needs_data_conversion;
+    //const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies && cc < GGML_CUDA_CC_ADA_LOVELACE && !mma_needs_data_conversion;
     const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies && !(Q->ne[1] == 1 && n_swa > 0 && K->ne[0] == V->ne[0]);
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && K->ne[0] == V->ne[0] && Q->ne[0] % (2*WARP_SIZE) == 0;
     if (Q->ne[1] == 1 && can_use_vector_kernel && !mma_faster_for_bs1 && !ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {

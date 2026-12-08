@@ -63,11 +63,11 @@ The code paths depend on these checks (`ggml/src/ggml-cuda/common.cuh`):
 | check | sm_60 | sm_61 | sm_70 | used for |
 |---|---|---|---|---|
 | `fast_fp16_available` | yes | no | yes | fp16 FA kernels |
-| `__dp4a` (cc >= `MIN_CC_DP4A` = 610) | no | yes | yes | MMQ |
+| `__dp4a` (cc >= `GGML_CUDA_MIN_CC_DP4A` = 610) | no | yes | yes | MMQ |
 | `fp16_mma_available` (cc >= 700) | no | no | yes | wmma FA kernel |
 | `new_mma_available` (Turing and newer) | no | no | no | mma FA kernels |
 
-CUDA graphs are not used below Ampere (`cc < CC_AMPERE` in `ggml-cuda.cu`).
+CUDA graphs are not used below Ampere (`cc < GGML_CUDA_CC_AMPERE` in `ggml-cuda.cu`).
 
 ## Matrix multiplication
 
@@ -80,7 +80,7 @@ Quantized weights, `MUL_MAT`. n is the number of activation columns (the number 
 
 - MMVQ covers the types in `ggml_cuda_mmvq_type_supported` (`mmvq.cu`). MMQ covers the types in
   `ggml_cuda_should_use_mmq` (`mmq.cu`). A quantized type that is not in the list for its n goes to cuBLAS.
-- `ggml_cuda_should_use_mmq` returns false below cc 610 (`MIN_CC_DP4A`), so sm_60 never takes MMQ.
+- `ggml_cuda_should_use_mmq` returns false below cc 610 (`GGML_CUDA_MIN_CC_DP4A`), so sm_60 never takes MMQ.
   `GGML_CUDA_FORCE_MMQ` does not change this, because this check comes first. On sm_61 and sm_70, MMQ is used
   for every n > 8.
 - The code uses fp16 cuBLAS (`CUBLAS_COMPUTE_16F`) only at cc >= 700 and with `GGML_PREC_DEFAULT`. On Pascal,

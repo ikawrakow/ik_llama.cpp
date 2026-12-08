@@ -63,7 +63,7 @@ static __global__ void flash_attn_ext_f16(
         return;
     }
     // ggml_cuda_flash_attn_ext picks this kernel only below Turing, and on Turing only for Dk != Dv.
-    if (use_sinks && (__CUDA_ARCH__ >= CC_AMPERE || (__CUDA_ARCH__ >= CC_TURING && Dk == Dv))) {
+    if (use_sinks && (__CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE || (__CUDA_ARCH__ >= GGML_CUDA_CC_TURING && Dk == Dv))) {
         NO_DEVICE_CODE;
         return;
     }

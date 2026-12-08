@@ -1559,7 +1559,7 @@ void launch_fattn_mma(
 
         const int nblocks_stream_k = max_blocks;
 
-        //const bool use_stream_k = cc >= CC_ADA_LOVELACE || tiles_efficiency_percent < 75;
+        //const bool use_stream_k = cc >= GGML_CUDA_CC_ADA_LOVELACE || tiles_efficiency_percent < 75;
         //  On my RTX-4080 the above is slightly slower for PP. It would be useful to try and see what happens on Blackwell
         const bool use_stream_k = tiles_efficiency_percent < 75 || Q->ne[1] > 2048;
 

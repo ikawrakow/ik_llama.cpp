@@ -15,7 +15,7 @@ static __global__ void k_add(int nelem, const T * __restrict__ src, T * __restri
     int i = blockIdx.x*block_size + threadIdx.x;
     if (i >= nelem) return;
     if constexpr (std::is_same_v<T, nv_bfloat16>) {
-#if __CUDA_ARCH__ >= CC_AMPERE
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
         dst[i] += src[i];
 #else
         dst[i] = __float2bfloat16((float)src[i] + (float)dst[i]);
@@ -148,7 +148,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
     // It does not work at all if not all GPUs participate in the reduce op, and we
     // get suboptimal prompt processing performance when we have more than 2 GPUs.
     // Hence, if enabled, we use NCCL only for the cases where it works and performs well.
-#if __CUDA_ARCH__ >= CC_AMPERE
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     constexpr bool bf16_supported = true;
 #else
     constexpr bool bf16_supported = false;

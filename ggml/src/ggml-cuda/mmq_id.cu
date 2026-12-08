@@ -661,7 +661,7 @@ bool ggml_cuda_can_use_mmq_id(enum ggml_type type, int cc, int64_t ne11) {
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         // Match the plain MMQ policy: use MMQ for pre-Turing NVIDIA, including
         // Volta, so indexed/expert matmuls avoid the fp16 cuBLAS fallback.
-        return cc < CC_TURING || ne11 < MMQ_DP4A_MAX_BATCH_SIZE;
+        return cc < GGML_CUDA_CC_TURING || ne11 < MMQ_DP4A_MAX_BATCH_SIZE;
     }
 
    if (amd_mfma_available(cc)) {

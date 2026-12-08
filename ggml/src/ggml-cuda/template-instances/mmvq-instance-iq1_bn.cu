@@ -10,7 +10,7 @@ __device__ __forceinline__ void vec_dot_iq1_bn_q8_1(
     // iqs is 0 or 1
 
     int sumi = 0;
-#if __CUDA_ARCH__ >= MIN_CC_DP4A // lowest compute capability for integer intrinsics
+#if __CUDA_ARCH__ >= GGML_CUDA_MIN_CC_DP4A // lowest compute capability for integer intrinsics
     uint16_t mult[2];
     mult[1] = iqs == 0 ? 27 : 3;
     mult[0] = mult[1] + (mult[1] << 1);

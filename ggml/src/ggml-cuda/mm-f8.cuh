@@ -38,7 +38,7 @@ using f8_activation = std::conditional_t<G == 0, half, uint8_t>;
 
 static bool f8_mma_available(int cc) {
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
-    return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= CC_ADA_LOVELACE;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_ADA_LOVELACE;
 #else
     GGML_UNUSED(cc);
     return false;
@@ -538,7 +538,7 @@ static void launch_f8_pp(int n, int rows, int cols, int ldc, const char * x, con
 template <typename layout>
 static void launch_f8_pp(int cc, int n, int rows, int cols, int ldc, const char * x, const half * y, float * z, cudaStream_t stream) {
     constexpr bool blocked = std::is_same_v<layout, ggml_cuda_f8_block>;
-    if (cc >= CC_ADA_LOVELACE && n%128 == 0) {
+    if (cc >= GGML_CUDA_CC_ADA_LOVELACE && n%128 == 0) {
         if (cols <= 64) {
             return launch_f8_pp<layout, 32, 4, blocked ? 1 : 2, 128>(n, rows, cols, ldc, x, y, z, stream);
         }

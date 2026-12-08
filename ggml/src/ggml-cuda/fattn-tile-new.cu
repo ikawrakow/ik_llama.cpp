@@ -58,11 +58,11 @@ static constexpr __host__ __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const
 // Mainline keeps these helpers in common.cuh.
 
 static constexpr __device__ int ggml_cuda_get_max_cpy_bytes() {
-#if __CUDA_ARCH__ >= CC_VOLTA
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
     return 16;
 #else
     return 8;
-#endif // __CUDA_ARCH__ >= CC_VOLTA
+#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
 }
 
 // Aligned memory transfers of 8/16 bytes can be faster than 2 transfers with 4 bytes, especially on AMD.

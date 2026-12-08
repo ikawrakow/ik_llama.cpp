@@ -311,7 +311,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11) {
         return false;
     }
 
-    if (cc < MIN_CC_DP4A) {
+    if (cc < GGML_CUDA_MIN_CC_DP4A) {
         return false;
     }
 
@@ -322,7 +322,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11) {
     if (cc < CC_OFFSET_AMD) {
         // On Volta, large-batch quantized matmuls otherwise fall back through
         // fp16 cuBLAS temporaries. Keep using MMQ for pre-Turing NVIDIA.
-        return cc < CC_TURING || ne11 < MMQ_DP4A_MAX_BATCH_SIZE;
+        return cc < GGML_CUDA_CC_TURING || ne11 < MMQ_DP4A_MAX_BATCH_SIZE;
     }
 
     return cc < CC_RDNA3 || ne11 < MMQ_DP4A_MAX_BATCH_SIZE;

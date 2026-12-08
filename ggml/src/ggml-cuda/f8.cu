@@ -20,7 +20,7 @@ static void f8_w8a16_notice(int device, const ggml_tensor * weight) {
     if (f8_mma_available(cc) || !ggml_cuda_log_callback) return;
     char msg[160];
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
-    if (cc >= CC_ADA_LOVELACE) {
+    if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
         snprintf(msg, sizeof(msg), "FP8: W8A8 requested, device %d uses W8A16: this build has no code for compute capability 8.9 or higher\n", device);
     } else {
         snprintf(msg, sizeof(msg), "FP8: W8A8 requested, device %d uses W8A16: W8A8 needs compute capability 8.9, the device has %d.%d\n",

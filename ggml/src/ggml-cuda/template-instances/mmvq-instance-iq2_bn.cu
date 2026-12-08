@@ -8,7 +8,7 @@ __device__ __forceinline__ void vec_dot_iq2_bn_q8_1(
 
     // iqs is 0 or 1
 
-#if __CUDA_ARCH__ >= MIN_CC_DP4A // lowest compute capability for integer intrinsics
+#if __CUDA_ARCH__ >= GGML_CUDA_MIN_CC_DP4A // lowest compute capability for integer intrinsics
     auto qs  = (const int *)bq2->qs + 2*iqs;
     auto q8l = (const int *)bq8_1[0].qs + 2*iqs;
     auto q8h = (const int *)bq8_1[1].qs + 2*iqs;
@@ -51,7 +51,7 @@ __device__ __forceinline__ void vec_dot_pq2_0_q8_1(
     const int16_t   * qs = (const int16_t *) bq->qs + iqs * 4;
     const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
 
-#if __CUDA_ARCH__ >= MIN_CC_DP4A // lowest compute capability for integer intrinsics
+#if __CUDA_ARCH__ >= GGML_CUDA_MIN_CC_DP4A // lowest compute capability for integer intrinsics
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {

@@ -252,19 +252,19 @@ struct fattn_mma_f16_config<256, 256> {
     }
 
     static int get_nbatch_combine_host(const int cc, const int ncols) {
-        if (ggml_cuda_highest_compiled_arch(cc) == CC_TURING) {
+        if (ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) {
             return ncols <= 16 ? 128 : 64;
         }
         return 64;
     }
 
     static constexpr __device__ int get_nbatch_combine_device(int ncols) {
-#if __CUDA_ARCH__ == CC_TURING
+#if __CUDA_ARCH__ == GGML_CUDA_CC_TURING
         return ncols <= 16 ? 128 : 64;
 #else
         GGML_UNUSED(ncols);
         return 128;
-#endif // __CUDA_ARCH__ == CC_TURING
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
     }
 };
 
@@ -372,33 +372,33 @@ struct fattn_mma_f16_config<512, 512> {
     static constexpr int  nstages_target = 1;
 
     static int get_nbatch_K2_host(const int cc, const int ncols) {
-        if (ggml_cuda_highest_compiled_arch(cc) == CC_TURING) {
+        if (ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) {
             return ncols <= 16 ? 96 : 128;
         }
         return ncols <= 16 ? 256 : 128;
     }
 
     static constexpr __device__ int get_nbatch_K2_device(int ncols) {
-#if __CUDA_ARCH__ == CC_TURING
+#if __CUDA_ARCH__ == GGML_CUDA_CC_TURING
         return ncols <= 16 ? 96 : 128;
 #else
         return ncols <= 16 ? 256 : 128;
-#endif // __CUDA_ARCH__ == CC_TURING
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
     }
 
     static int get_nbatch_V2_host(const int cc, const int ncols) {
-        if (ggml_cuda_highest_compiled_arch(cc) == CC_TURING) {
+        if (ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) {
             return ncols <= 16 ? 64 : 128;
         }
         return ncols <= 16 ? 256 : 128;
     }
 
     static constexpr __device__ int get_nbatch_V2_device(int ncols) {
-#if __CUDA_ARCH__ == CC_TURING
+#if __CUDA_ARCH__ == GGML_CUDA_CC_TURING
         return ncols <= 16 ? 64 : 128;
 #else
         return ncols <= 16 ? 256 : 128;
-#endif // __CUDA_ARCH__ == CC_TURING
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
     }
 
     static int get_nbatch_combine_host(const int /*cc*/, const int /*ncols*/) {
@@ -418,33 +418,33 @@ struct fattn_mma_f16_config<576, 512> {
     static constexpr int  nstages_target = 1;
 
     static int get_nbatch_K2_host(const int cc, const int ncols) {
-        if (ggml_cuda_highest_compiled_arch(cc) == CC_TURING) {
+        if (ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) {
             return ncols <= 16 ? 96 : 160;
         }
         return ncols <= 16 ? 288 : 160;
     }
 
     static constexpr __device__ int get_nbatch_K2_device(int ncols) {
-#if __CUDA_ARCH__ == CC_TURING
+#if __CUDA_ARCH__ == GGML_CUDA_CC_TURING
         return ncols <= 16 ? 96 : 160;
 #else
         return ncols <= 16 ? 288 : 160;
-#endif // __CUDA_ARCH__ == CC_TURING
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
     }
 
     static int get_nbatch_V2_host(const int cc, const int ncols) {
-        if (ggml_cuda_highest_compiled_arch(cc) == CC_TURING) {
+        if (ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) {
             return ncols <= 16 ? 64 : 128;
         }
         return ncols <= 16 ? 256 : 128;
     }
 
     static constexpr __device__ int get_nbatch_V2_device(int ncols) {
-#if __CUDA_ARCH__ == CC_TURING
+#if __CUDA_ARCH__ == GGML_CUDA_CC_TURING
         return ncols <= 16 ? 64 : 128;
 #else
         return ncols <= 16 ? 256 : 128;
-#endif // __CUDA_ARCH__ == CC_TURING
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
     }
 
     static int get_nbatch_combine_host(const int /*cc*/, const int /*ncols*/) {
@@ -1638,12 +1638,12 @@ static __global__ void flash_attn_ext_f16(
         NO_DEVICE_CODE;
         return;
     }
-#if __CUDA_ARCH__ == CC_TURING
+#if __CUDA_ARCH__ == GGML_CUDA_CC_TURING
     if constexpr (ncols1*ncols2 > 32) {
         NO_DEVICE_CODE;
         return;
     }
-#endif __CUDA_ARCH__ == CC_TURING
+#endif __CUDA_ARCH__ == GGML_CUDA_CC_TURING
 
     static_assert(!mla || DKQ >= DV, "MLA needs DKQ >= DV");
 
@@ -2031,7 +2031,7 @@ static void launch_fattn_new_mma(
     const int cc  = ggml_cuda_info().devices[id].cc;
     const int nsm_actual = ggml_cuda_info().devices[id].nsm;
     int nsm = 1; while (nsm*2 <= nsm_actual) nsm *= 2;
-    if (cc >= CC_ADA_LOVELACE && Q->ne[1] >= 512 && K->ne[2] == 1) nsm = nsm_actual;
+    if (cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] >= 512 && K->ne[2] == 1) nsm = nsm_actual;
 
     if (Q->ne[1] ==  1 && n_kv <= 4096 && nsm > 32) nsm /= 2;
     if (Q->ne[1] >= 32 && n_kv >= 4096) nsm *= 2;
@@ -2139,7 +2139,7 @@ static void launch_fattn_new_mma(
 
         const int nblocks_stream_k = max_blocks;
 
-        const bool use_stream_k = cc >= CC_ADA_LOVELACE || tiles_efficiency_percent < 75;
+        const bool use_stream_k = cc >= GGML_CUDA_CC_ADA_LOVELACE || tiles_efficiency_percent < 75;
 
         blocks_num.x = use_stream_k ? nblocks_stream_k : ntiles_total;
         blocks_num.y = 1;
@@ -2526,7 +2526,7 @@ void ggml_cuda_flash_attn_ext_mma_new(ggml_backend_cuda_context & ctx, ggml_tens
     }
     GGML_ASSERT(Q->ne[0] == 576 && K->ne[0] == 576 && V->ne[0] == 512);
     if (gqa_ratio == 20 && Q->ne[1] <= 4 && K->ne[1] >= 2048) {
-        if (ggml_cuda_info().devices[ctx.device].cc >= CC_ADA_LOVELACE) {
+        if (ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_ADA_LOVELACE) {
             ggml_cuda_flash_attn_ext_mma_f16_case<576, 512, 1, 16>(ctx, dst);
         } else {
             ggml_cuda_flash_attn_ext_mma_f16_case<576, 512, 1, 32>(ctx, dst);
