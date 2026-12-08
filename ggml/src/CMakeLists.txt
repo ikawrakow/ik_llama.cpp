@@ -1161,7 +1161,7 @@ if (CMAKE_OSX_ARCHITECTURES      STREQUAL "arm64" OR
                 list(APPEND ARCH_FLAGS -march=native)
             endif()
             list(APPEND ARCH_FLAGS -flax-vector-conversions)
-        elseif (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND GGML_NATIVE AND NOT APPLE)
+        elseif (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND GGML_NATIVE)
             list(APPEND ARCH_FLAGS -mcpu=native)
         endif()
     endif()
