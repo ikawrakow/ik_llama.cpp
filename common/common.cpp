@@ -3691,7 +3691,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --moe-cache-policy NAME", "MoE cache replacement policy: lru (default) or classlru"});
     options.push_back({ "*",           "       --moe-cache-cpu-share N", "fixed fraction of unique MoE cache misses assigned to CPU (default: 0, range: 0..1)"});
     options.push_back({ "*",           "       --moe-cache-lazy N",      "single-token decode: a cache fill runs on the CPU first and its upload is published at the next token,\n"
-                                                                         "at most N fills per step (default: 0 = off; one CUDA device with a MoE cache and --moe-cache-cpu-share < 1)"});
+                                                                         "soft budget of N fills per step (default: 0 = off; one CUDA device with a MoE cache and\n"
+                                                                         "0 < --moe-cache-cpu-share < 1; periodic cache maintenance pauses it)"});
     options.push_back({ "*",           "-thp,   --transparent-huge-pages", "use transparent huge pages on Linux"});
     options.push_back({ "*",           "-dexp,  --defer-experts",        "defer expert mmap residency on Linux to reduce model load time"});
     options.push_back({ "*",           "-dple,  --defer-ple",            "keep sparse tables (PLE, engram) on the file instead of resident in memory (Linux, Windows)"});
