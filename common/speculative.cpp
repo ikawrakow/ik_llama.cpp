@@ -107,6 +107,7 @@ static bool common_speculative_are_compatible(
     }
 
     if (!llama_model_is_gemma4_mtp_assistant(model_dft) &&
+        llama_model_mtp_package(model_dft) != LLAMA_MTP_PACKAGE_COMPANION &&
        (llama_vocab_get_add_bos(vocab_tgt) != llama_vocab_get_add_bos(vocab_dft) ||
         llama_vocab_get_add_eos(vocab_tgt) != llama_vocab_get_add_eos(vocab_dft) ||
         llama_vocab_bos(vocab_tgt) != llama_vocab_bos(vocab_dft) ||
