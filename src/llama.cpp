@@ -4572,14 +4572,12 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
         int amb, int worst_case_tokens, bool flash_attn, bool swa_compress,
         std::vector<expert_tensors> & experts) {
     int n_layer = model.hparams.n_layer;
-    // looped models have one KV slot per logical layer
-    const double kv_loops = model.hparams.n_layer_all > (uint32_t) n_layer
-        ? double(model.hparams.n_layer_all) / n_layer : 1.0;
-    std::vector<int> inkling_visits;
-    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
-        inkling_visits.resize(n_layer);
+    // Exact per-layer visit counts for looped models.
+    std::vector<int> loop_visits;
+    if (model.hparams.n_layer_phys > 0 && model.hparams.n_layer_all > model.hparams.n_layer_phys) {
+        loop_visits.assign(n_layer, 0);
         for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
-            ++inkling_visits[model.hparams.phys_layer(il)];
+            ++loop_visits[model.hparams.phys_layer(il)];
         }
     }
     std::vector<double> result(n_layer+1, 0);
@@ -4830,7 +4828,7 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
     LLAMA_LOG_INFO("------------------- Layer sizes:\n");
     double tot_model = 0, tot_cache = 0, max_compute = 0;
     for (int il = 0; il < n_layer; ++il) {
-        const double kv_visits = model.arch == LLM_ARCH_INKLING2_LOOP ? inkling_visits[il] : kv_loops;
+        const double kv_visits = loop_visits.empty() ? 1.0 : loop_visits[il];
         auto kv_size = kv_visits * model.cache_size(il, cache_type_k, cache_type_v, idx_type_k, max_ctx_size + n_reserved, mla_attn, n_seq_max, flash_attn,
                                         swa_compress, (uint32_t) n_ubatch);
         LLAMA_LOG_INFO("Layer %2d: %9.2f, %9.2f, %9.2f   %9.2f  MiB\n", il, result[il]/1024./1024., kv_size/1024./1024., (result[il] + kv_size)/1024./1024., compute[il]/1024./1024.);
@@ -10012,6 +10010,12 @@ struct llama_context * llama_init_from_model(
     // so --dsa would silently run dense MLA. Warn instead of degrading silently.
     if (cparams.dsa && model->arch != LLM_ARCH_MINIMAX_M3 && model->split_mode == LLAMA_SPLIT_MODE_GRAPH) {
         LLAMA_LOG_WARN("%s: --dsa is not active under -sm graph/attn (tensor-parallel attention has no indexer); running dense MLA\n", __func__);
+    }
+    // The loop gate needs the full residual stream; TP split is unsupported.
+    if (hparams.n_layer_phys > 0 && hparams.n_layer_all > hparams.n_layer_phys && model->split_mode == LLAMA_SPLIT_MODE_GRAPH) {
+        LLAMA_LOG_ERROR("%s: looped models are not supported with split mode 'graph' yet; use split mode 'layer'\n", __func__);
+        llama_free(ctx);
+        return nullptr;
     }
     cparams.prefetch_experts = params.prefetch_experts;
     cparams.k_cache_hadamard = params.k_cache_hadamard;
