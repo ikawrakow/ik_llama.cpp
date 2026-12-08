@@ -17,6 +17,11 @@
 #include <string>
 #include <vector>
 
+// byte comparison: float == would treat +0 and -0 as equal
+static bool same_bits(const std::vector<float> & a, const std::vector<float> & b) {
+    return a.size() == b.size() && (a.empty() || memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0);
+}
+
 struct sk_inputs {
     std::vector<std::pair<ggml_tensor *, std::vector<char>>> data;
 };
@@ -137,7 +142,10 @@ int main(int argc, char ** argv) {
         auto g0 = run(cuda0, c.build, seed);
         auto r  = run(cpu,   c.build, seed);
         ++seed;
-        const bool bitwise = g == g0;
+        bool bitwise = g.size() == g0.size();
+        for (size_t o = 0; bitwise && o < g.size(); ++o) {
+            bitwise = same_bits(g[o], g0[o]);
+        }
         double max_rel = 0;
         for (size_t o = 0; o < g.size(); ++o) {
             double max_ref = 0, max_abs = 0;

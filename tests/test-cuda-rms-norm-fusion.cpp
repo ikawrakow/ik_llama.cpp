@@ -15,6 +15,11 @@
 #include <random>
 #include <vector>
 
+// byte comparison: float == would treat +0 and -0 as equal
+static bool same_bits(const std::vector<float> & a, const std::vector<float> & b) {
+    return a.size() == b.size() && (a.empty() || memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0);
+}
+
 struct sk_case {
     int  kind;      // 0: mul_multi_add + fused_rms_norm, 1: fused_rms_norm only
     int  ncols;
@@ -110,7 +115,7 @@ int main(int argc, char ** argv) {
         auto g  = run_case(cuda,  c, seed, &mm_gpu);
         auto g0 = run_case(cuda0, c, seed, &mm_gpu0);
         auto r  = run_case(cpu,   c, seed, &mm_cpu);
-        const bool bitwise = g == g0 && mm_gpu == mm_gpu0;
+        const bool bitwise = same_bits(g, g0) && same_bits(mm_gpu, mm_gpu0);
         ++seed;
         double max_abs = 0, max_ref = 0;
         for (size_t k = 0; k < g.size(); ++k) {

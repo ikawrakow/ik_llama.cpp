@@ -699,12 +699,12 @@ static bool sk_rms_norm_reg_launch(const float * x,
 
 template <typename src_t>
 static void fused_rms_norm_f32_cuda(const src_t * x, const float * y, float * dst,
-        const int ncols, const int nrows, const float eps, bool is_norm, cudaStream_t stream) {
+        const int ncols, const int nrows, const float eps, bool is_norm, bool use_reg, cudaStream_t stream) {
     constexpr int kBlockSize = 256;
     GGML_ASSERT(ncols % WARP_SIZE == 0);
     if constexpr (std::is_same_v<src_t, float>) {
         // register-cached variant (bitwise identical), see k_sk_rms_norm_reg
-        if (!is_norm && sk_rms_norm_reg_launch(x, nullptr, 0, 0, nullptr, 0, 0, 0, nullptr, 0,
+        if (!is_norm && use_reg && sk_rms_norm_reg_launch(x, nullptr, 0, 0, nullptr, 0, 0, 0, nullptr, 0,
                     y, dst, ncols, nrows, eps, stream)) {
             return;
         }
@@ -941,13 +941,13 @@ void ggml_cuda_op_fused_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (ggml_is_contiguous(src0)) {
         const int64_t nrows = ggml_nrows(src0);
         if (src0->type == GGML_TYPE_F32) {
-            fused_rms_norm_f32_cuda(src0_d, src1_d, dst_d, ne00, nrows, eps, is_norm, stream);
+            fused_rms_norm_f32_cuda(src0_d, src1_d, dst_d, ne00, nrows, eps, is_norm, ctx.fusion != 0, stream);
         } else if (src0->type == GGML_TYPE_F16) {
-            fused_rms_norm_f32_cuda((const half *)src0_d, src1_d, dst_d, ne00, nrows, eps, is_norm, stream);
+            fused_rms_norm_f32_cuda((const half *)src0_d, src1_d, dst_d, ne00, nrows, eps, is_norm, ctx.fusion != 0, stream);
         } else if (src0->type == GGML_TYPE_Q8_0) {
-            fused_rms_norm_f32_cuda((const block_q8_0 *)src0_d, src1_d, dst_d, ne00, nrows, eps, is_norm, stream);
+            fused_rms_norm_f32_cuda((const block_q8_0 *)src0_d, src1_d, dst_d, ne00, nrows, eps, is_norm, ctx.fusion != 0, stream);
         } else {
-            fused_rms_norm_f32_cuda((const nv_bfloat16 *)src0_d, src1_d, dst_d, ne00, nrows, eps, is_norm, stream);
+            fused_rms_norm_f32_cuda((const nv_bfloat16 *)src0_d, src1_d, dst_d, ne00, nrows, eps, is_norm, ctx.fusion != 0, stream);
         }
     } else {
         if (is_norm) {
