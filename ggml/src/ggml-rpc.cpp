@@ -1180,6 +1180,7 @@ static ggml_backend_i ggml_backend_rpc_interface = {
     /* .event_record            = */ ggml_backend_rpc_event_record,
     /* .event_wait              = */ ggml_backend_rpc_event_wait,
     /* .event_synchronize       = */ ggml_backend_rpc_device_event_synchronize,
+    /* .cpy_all_inputs          = */ NULL,
 };
 
 GGML_API GGML_CALL ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device) {

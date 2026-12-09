@@ -1,7 +1,12 @@
 #include "llama-moe-cache.h"
 
-#include "llama-impl.h"
+#include <random>
+
+#include "llama-build-context.h"
+#include "llama-hparams.h"
+#include "llama-cparams.h"
 #include "llama-model.h"
+#include "llama-context.h"
 #include "llama-moe-cache-share.h"
 #include "llama-moe-cache-policy.h"
 
@@ -57,6 +62,107 @@ static const ggml_tensor * weight_of(const ggml_tensor * t) {
 }
 
 } // namespace
+
+namespace llama_moe_cache_graph_detail {
+
+lookup_result lookup(
+        ggml_context * ctx, llama_context & lctx,
+        const std::function<void(ggml_tensor *, const char *, int)> & cb, int il,
+        int64_t n_tokens, int64_t n_expert_used, ggml_tensor * selected_experts,
+        ggml_tensor * up_gate_exps, ggml_tensor * up_exps, ggml_tensor * gate_exps,
+        ggml_tensor * down_exps) {
+    lookup_result result;
+    if (!lctx.moe_cache || !lctx.lora_adapters.empty()) {
+        return result;
+    }
+
+    result.cached_up_gate = lctx.moe_cache->get_experts(up_gate_exps);
+    result.cached_up = lctx.moe_cache->get_experts(up_exps);
+    result.cached_gate = lctx.moe_cache->get_experts(gate_exps);
+    result.cached_down = lctx.moe_cache->get_experts(down_exps);
+    const bool complete = (up_gate_exps ? result.cached_up_gate != nullptr :
+            (up_exps ? result.cached_up != nullptr : true) && (gate_exps ? result.cached_gate != nullptr : true)) &&
+            (down_exps ? result.cached_down != nullptr : true);
+    const ggml_backend_t cache_backend = lctx.moe_cache->backend(il);
+    const auto share_maps = lctx.moe_cache->get_cpu_share_maps(il, n_tokens, selected_experts->ne[0]);
+    if (complete && cache_backend && share_maps.gpu && share_maps.cpu &&
+            share_maps.gpu_bias && share_maps.cpu_bias) {
+        auto lookup = [&](ggml_tensor * map, ggml_backend_t backend) {
+            ggml_tensor * lookup_ids = ggml_is_contiguous(selected_experts) ? selected_experts :
+                    ggml_cont(ctx, selected_experts);
+            if (n_tokens > 1) lookup_ids = ggml_reshape_1d(ctx, lookup_ids, ggml_nelements(lookup_ids));
+            ggml_tensor * ids = ggml_get_rows(ctx, map, lookup_ids);
+            llama_moe_cache_policy_detail::set_lookup_geometry(ids, n_expert_used);
+            cb(ids, "lru_ids", il);
+            const bool supported = ggml_backend_supports_op(backend, ids);
+            if (supported) {
+                if (map == share_maps.cpu) {
+                    llm_moe_cache_detail::mark_share_lookup_boundary(ids);
+                }
+                ggml_backend_sched_set_tensor_backend(lctx.sched, ids, backend);
+                return ggml_reshape_2d(ctx, ids, n_expert_used, n_tokens);
+            }
+            return (ggml_tensor *) nullptr;
+        };
+        ggml_backend_t cpu_backend = lctx.backend_cpu;
+        if (cpu_backend) {
+            result.share_gpu_ids = lookup(share_maps.gpu, cache_backend);
+            // Keep map lookups on the cache backend so CPU work waits for planning.
+            result.share_cpu_ids = lookup(share_maps.cpu, cache_backend);
+            result.share_gpu_bias_ids = lookup(share_maps.gpu_bias, cache_backend);
+            result.share_cpu_bias_ids = lookup(share_maps.cpu_bias, cache_backend);
+            result.share_ids_ready = result.share_gpu_ids && result.share_cpu_ids &&
+                    result.share_gpu_bias_ids && result.share_cpu_bias_ids;
+            result.overlap = result.share_ids_ready;
+        }
+    }
+    ggml_tensor * slot_map = lctx.moe_cache->get_slot_map(il, n_tokens, n_expert_used);
+    if (slot_map && complete) {
+        ggml_tensor * cache_slot_ids = nullptr;
+        if (lctx.moe_cache->requires_token_geometry_maps()) {
+            ggml_tensor * lookup_ids = ggml_is_contiguous(selected_experts) ? selected_experts :
+                    ggml_cont(ctx, selected_experts);
+            if (n_tokens > 1) lookup_ids = ggml_reshape_1d(ctx, lookup_ids, ggml_nelements(lookup_ids));
+            cache_slot_ids = ggml_get_rows(ctx, slot_map, lookup_ids);
+            llama_moe_cache_policy_detail::set_lookup_geometry(cache_slot_ids, n_expert_used);
+            cb(cache_slot_ids, "lru_cache_slot_ids", il);
+        } else {
+            ggml_tensor * cache_lookup_ids = ggml_is_contiguous(selected_experts) ? selected_experts :
+                    ggml_cont(ctx, selected_experts);
+            cache_lookup_ids = ggml_reshape_1d(ctx, cache_lookup_ids, ggml_nelements(cache_lookup_ids));
+            cache_slot_ids = ggml_get_rows(ctx, slot_map, cache_lookup_ids);
+            cb(cache_slot_ids, "lru_cache_slot_ids", il);
+        }
+        if (cache_slot_ids && ggml_backend_supports_op(cache_backend, cache_slot_ids)) {
+            ggml_backend_sched_set_tensor_backend(lctx.sched, cache_slot_ids, cache_backend);
+            result.cache_ids = ggml_reshape_2d(ctx, cache_slot_ids, n_expert_used, n_tokens);
+        }
+    }
+    if (!result.share_ids_ready && !result.cache_ids) {
+        result.cached_up_gate = result.cached_up = result.cached_gate = result.cached_down = nullptr;
+    }
+    return result;
+}
+
+placement::placement(ggml_backend_sched_t sched) : sched(sched) {}
+
+bool placement::force_op(ggml_backend_t backend, ggml_tensor * op, std::vector<ggml_tensor *> & ops) {
+    if (!op) return false;
+    if (op->op != GGML_OP_NONE) {
+        ggml_backend_sched_set_tensor_backend(sched, op, backend);
+        ops.push_back(op);
+    }
+    return ggml_backend_supports_op(backend, op);
+}
+
+bool placement::supports_all(ggml_backend_t gpu_backend, ggml_backend_t cpu_backend) const {
+    bool supported = true;
+    for (ggml_tensor * op : gpu_ops) supported &= ggml_backend_supports_op(gpu_backend, op);
+    for (ggml_tensor * op : cpu_ops) supported &= ggml_backend_supports_op(cpu_backend, op);
+    return supported;
+}
+
+} // namespace llama_moe_cache_graph_detail
 
 struct llama_moe_cache::impl {
     struct device {
@@ -587,7 +693,7 @@ struct llama_moe_cache::impl {
     }
 
     ggml_tensor * get_experts(const ggml_tensor * t) const {
-        auto it = bindings.find(t);
+        auto it = bindings.find(t ? weight_of(t) : t);
         return it == bindings.end() ? nullptr : it->second.cached;
     }
 
@@ -596,7 +702,7 @@ struct llama_moe_cache::impl {
 #ifdef GGML_USE_CUDA
         if (!backend || !src || !dst || !src->buffer || !dst->buffer ||
                 !ggml_backend_is_cuda(backend) || n_tokens <= max_batch) return 0;
-        auto it_binding = bindings.find(src);
+        auto it_binding = bindings.find(weight_of(src));
         if (it_binding == bindings.end()) return 0;
         const binding & b = it_binding->second;
         if (b.layer < 0 || (size_t) b.layer >= layers.size()) return 0;

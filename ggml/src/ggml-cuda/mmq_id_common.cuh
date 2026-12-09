@@ -6,6 +6,7 @@
 #include "iqk_cuda_common.h"
 #include "tq.cuh"
 
+#include <algorithm>
 #include <vector>
 #include <climits>
 #include <cstdint>
@@ -15,6 +16,8 @@ using namespace ggml_cuda_mma;
 #define MMQ_DP4A_MAX_BATCH_SIZE 64 // Max. batch size to use for dp4a MMQ kernels when FP16 tensor cores are available.
 #define MMQ_ITER_K 256
 #define MMQ_NWARPS 8
+
+static constexpr int MMQ_ID_NARROW_TILE = 32;
 
 typedef void (*load_tiles_mmq_t)(const char * __restrict__ x, int * x_tile, const int kbx0, const int i_max, const int stride, int blocks_per_ne00);
 typedef void (*vec_dot_mmq_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
@@ -80,6 +83,9 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_S_R4:
+        case GGML_TYPE_IQ2_S_R4:
+        case GGML_TYPE_IQ3_XXS_R4:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_S_R4:
@@ -408,6 +414,9 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_IQ2_S:   return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_IQ3_XXS: return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ3_S:   return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_IQ3_S_R4: return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_IQ2_S_R4: return MMQ_DP4A_TXS_Q8_0_16;
+        case GGML_TYPE_IQ3_XXS_R4: return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ1_S:   return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ1_S_R4:return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ4_XS:  return MMQ_DP4A_TXS_Q8_0;
@@ -493,6 +502,9 @@ static constexpr __host__ __device__ int mmq_get_mma_tile_x_k(ggml_type type) {
         case GGML_TYPE_IQ2_S:   return MMQ_MMA_TILE_X_K_Q3_K;
         case GGML_TYPE_IQ3_XXS: return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ3_S:   return MMQ_MMA_TILE_X_K_Q8_0;
+        case GGML_TYPE_IQ3_S_R4: return MMQ_MMA_TILE_X_K_Q8_0;
+        case GGML_TYPE_IQ2_S_R4: return MMQ_MMA_TILE_X_K_Q3_K;
+        case GGML_TYPE_IQ3_XXS_R4: return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ1_S:   return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ1_S_R4:return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ4_XS:  return MMQ_MMA_TILE_X_K_Q8_0;
@@ -4053,7 +4065,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile_id(
 
 // The mul_mat_q_id kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
-template <ggml_type type, int mmq_x, bool need_check, bool has_tail>
+template <ggml_type type, int mmq_x, bool need_check, bool has_tail, bool xy_tiling = false>
 #if defined(GGML_USE_HIP)
 #if defined(RDNA4) || defined(RDNA3) || defined(RDNA2) || defined(CDNA) || defined(GCN)
     __launch_bounds__(ggml_cuda_get_physical_warp_size()*mmq_get_nwarps_device(), 2)
@@ -4092,40 +4104,56 @@ static __global__ void mul_mat_q_id(
     // For regular matrix multiplications this is never changed.
     // For MoE the correct indices are loaded from ids_dst.
     extern __shared__ int ids_dst_shared[]; // Stored at beginning of shared memory.
+    if (!xy_tiling || !ids_dst) {
 #pragma unroll
-    for (int j0 = 0; j0 < mmq_x; j0 += nwarps*warp_size) {
-        const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
+        for (int j0 = 0; j0 < mmq_x; j0 += nwarps*warp_size) {
+            const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
 
-        if (j0 + nwarps*warp_size > mmq_x && j >= mmq_x) {
-            break;
+            if (j0 + nwarps*warp_size > mmq_x && j >= mmq_x) {
+                break;
+            }
+
+            ids_dst_shared[j] = j;
         }
-
-        ids_dst_shared[j] = j;
+        __syncthreads();
     }
-    __syncthreads();
 
-    // On non-CDNA AMD or old CUDA the performance with stream-k was worse, use conventional tiling instead:
-#if (defined(GGML_USE_HIP) && !defined(CDNA)) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
-    {
-        const int wt = blockIdx.z / nchannels_y;
-        const int zt = blockIdx.z - wt*nchannels_y;
-        const int jt = blockIdx.y;
-        const int it = blockIdx.x;
+    if (xy_tiling) {
+        const int wt = ids_dst ? blockIdx.z : blockIdx.z / nchannels_y;
+        int zt = ids_dst ? 0 : blockIdx.z - wt*nchannels_y;
+        int jt = blockIdx.y;
+        int it = blockIdx.x;
 
         // Defaults for regular matrix multiplication:
         int col_low    = 0;
         int col_high   = ncols_dst;
         int col_diff   = ncols_dst;
-        int offset_y   = wt*stride_sample_y   + zt*stride_channel_y;
-        int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*mmq_x*stride_col_dst;
+        int offset_y   = 0;
+        int offset_dst = 0;
 
         if (ids_dst) {
-            col_low  = expert_bounds[zt + 0];
+            jt = gridDim.y == 1 ? blockIdx.x / nty : blockIdx.x;
+            it = gridDim.y == 1 ? blockIdx.x % nty : blockIdx.y;
+
+            if (ntx == 1) {
+                zt = jt;
+            } else {
+                // Expert e starts at tile e + floor(expert_bounds[e] / mmq_x), leaving room for a partial tile.
+                int hi = nchannels_y;
+                while (zt + 1 < hi) {
+                    const int mid = (zt + hi) / 2;
+                    if (mid + expert_bounds[mid] / mmq_x <= jt) {
+                        zt = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+            col_low  = expert_bounds[zt];
             col_high = expert_bounds[zt + 1];
             col_diff = col_high - col_low;
 
-            offset_y   = 0;
-            offset_dst = 0;
+            jt = ntx == 1 ? 0 : jt - zt - col_low / mmq_x;
 
             if (jt*mmq_x >= col_diff) {
                 return;
@@ -4136,13 +4164,16 @@ static __global__ void mul_mat_q_id(
             for (int j0 = 0; j0 < mmq_x; j0 += nwarps*warp_size) {
                 const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
 
-                if (j0 + nwarps*warp_size > mmq_x && j >= mmq_x) {
+                if (j >= mmq_x || jt*mmq_x + j >= col_diff) {
                     break;
                 }
 
                 ids_dst_shared[j] = ids_dst[col_low + jt*mmq_x + j];
             }
             __syncthreads();
+        } else {
+            offset_y   = wt*stride_sample_y   + zt*stride_channel_y;
+            offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*mmq_x*stride_col_dst;
         }
 
         offset_y   += (col_low + jt*mmq_x)*(sizeof(block_q8_1_mmq)/sizeof(int));
@@ -4160,7 +4191,6 @@ static __global__ void mul_mat_q_id(
              tile_x_max_i, tile_y_max_j, 0, (ncols_x + qk - 1)/qk);
         return;
     }
-#endif // (defined(GGML_USE_HIP) && !defined(CDNA3)) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
 
     const     int64_t blocks_per_ne00 = (ncols_x + qk - 1) / qk;
     constexpr int     blocks_per_iter = MMQ_ITER_K / qk;
@@ -4219,7 +4249,7 @@ static __global__ void mul_mat_q_id(
             for (int j0 = 0; j0 < mmq_x; j0 += nwarps*warp_size) {
                 const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
 
-                if (j0 + nwarps*warp_size > mmq_x && j >= mmq_x) {
+                if (j >= mmq_x || jt*mmq_x + j >= col_diff) {
                     break;
                 }
 
@@ -4432,7 +4462,7 @@ static __global__ void mul_mat_q_stream_k_fixup_id(
     const int col_high = expert_bounds[zt + 1];
     const int col_diff = col_high - col_low;
 
-    for (int j = threadIdx.y*warp_size + threadIdx.x; j < mmq_x; j += nwarps*warp_size) {
+    for (int j = threadIdx.y*warp_size + threadIdx.x; j < mmq_x && jt*mmq_x + j < col_diff; j += nwarps*warp_size) {
         ids_dst_shared[j] = ids_dst[col_low + jt*mmq_x + j];
     }
     __syncthreads();
@@ -4501,21 +4531,29 @@ static void launch_mul_mat_q_id_impl(ggml_backend_cuda_context & ctx, const mmq_
 
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_id<type, mmq_x, false, has_tail>), nbytes_shared);
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_id<type, mmq_x,  true, has_tail>), nbytes_shared);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_id<type, mmq_x, false, has_tail, true>), nbytes_shared);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_id<type, mmq_x,  true, has_tail, true>), nbytes_shared);
 
     const int nty  = (args.nrows_x   + mmq_y - 1) / mmq_y;
     const int ntx  = (args.ncols_max + mmq_x - 1) / mmq_x;
     const int ntzw = args.nchannels_y * args.nsamples_y;
-    const dim3 block_nums_xy_tiling(nty, ntx, ntzw);
 
     GGML_ASSERT(args.nchannels_y % args.nchannels_x == 0);
     GGML_ASSERT(args.nsamples_y  % args.nsamples_x  == 0);
     const int channel_ratio = args.nchannels_y / args.nchannels_x;
     const int sample_ratio  = args.nsamples_y  / args.nsamples_x;
 
-    if (!args.use_stream_k) {
+    if (!args.use_stream_k || (args.ids_dst && nty*ntzw >= nsm)) {
+        dim3 block_nums_xy_tiling(nty, ntx, ntzw);
+        if (args.ids_dst) {
+            const int col_tiles = args.nchannels_y + (ntx == 1 ? 0 : args.ncols_dst / mmq_x);
+            block_nums_xy_tiling = mmq_x <= MMQ_ID_NARROW_TILE && nty <= 65535
+                ? dim3(col_tiles, nty, args.nsamples_y)
+                : dim3(nty*col_tiles, 1, args.nsamples_y);
+        }
         if (args.nrows_x % mmq_y == 0) {
             constexpr bool need_check = false;
-            mul_mat_q_id<type, mmq_x, need_check, has_tail><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+            mul_mat_q_id<type, mmq_x, need_check, has_tail, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
                 (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr,
                  args.ncols_x, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
                  channel_ratio, args.nchannels_y, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -4523,7 +4561,7 @@ static void launch_mul_mat_q_id_impl(ggml_backend_cuda_context & ctx, const mmq_
                  args.ncols_max);
         } else {
             constexpr bool need_check = true;
-            mul_mat_q_id<type, mmq_x, need_check, has_tail><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+            mul_mat_q_id<type, mmq_x, need_check, has_tail, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
                 (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr,
                  args.ncols_x, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
                  channel_ratio, args.nchannels_y, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -4608,6 +4646,13 @@ void mul_mat_q_case_id(ggml_backend_cuda_context & ctx, const mmq_args_id & args
 
     int mmq_x_best  = 0;
     int ntiles_x_best = INT_MAX;
+    int ncols = args.ncols_max;
+    if (args.ids_dst) {
+        ncols = (args.ncols_dst + args.nchannels_x - 1) / args.nchannels_x;
+        if (ncols < MMQ_ID_NARROW_TILE) {
+            ncols = std::min<int64_t>(MMQ_ID_NARROW_TILE, args.ncols_max);
+        }
+    }
 
     for (int mmq_x = 8; mmq_x <= mmq_x_max && ntiles_x_best > 1; mmq_x += 8) {
         const int granularity = mmq_get_granularity_host(mmq_x, cc);
@@ -4616,7 +4661,7 @@ void mul_mat_q_case_id(ggml_backend_cuda_context & ctx, const mmq_args_id & args
             continue;
         }
 
-        const int ntiles_x = (args.ncols_max + mmq_x - 1) / mmq_x;
+        const int ntiles_x = (ncols + mmq_x - 1) / mmq_x;
 
         if (ntiles_x < ntiles_x_best) {
             mmq_x_best = mmq_x;
@@ -4702,6 +4747,9 @@ extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XS);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ2_S);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ3_XXS);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ3_S);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ3_S_R4);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ2_S_R4);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ3_XXS_R4);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S_R4);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ4_NL);

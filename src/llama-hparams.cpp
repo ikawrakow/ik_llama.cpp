@@ -490,6 +490,40 @@ void llm_load_hparams(
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_MINICPM5_MOE:
+            {
+                if (hparams.n_embd_head_k_full != hparams.n_embd_head_v_full) {
+                    throw std::runtime_error("minicpm5_moe: key and value head sizes must match");
+                }
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead);
+                // scalar or per-layer array
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer, false);
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    if (hparams.n_ff_exp_arr[i] > hparams.n_ff_exp) {
+                        hparams.n_ff_exp = hparams.n_ff_exp_arr[i];
+                    }
+                }
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm, false);
+                // default sigmoid (key omitted when it matches)
+                hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SIGMOID;
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,          hparams.expert_gating_func, false);
+
+                if (hparams.expert_gating_func == LLM_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SIGMOID;
+                }
+                if (hparams.n_ff_shexp == 0 && hparams.n_expert_shared > 0) {
+                    hparams.n_ff_shexp = hparams.n_ff_exp;
+                }
+
+                switch (hparams.n_layer) {
+                    case 28: model.type = e_model::MODEL_15B_A2_5B; break;
+                    default: model.type = e_model::MODEL_UNKNOWN;
+                }
+            } break;
         case LLM_ARCH_GROK:
             {
                 // defaults for old GGUFs
@@ -988,13 +1022,18 @@ void llm_load_hparams(
                     throw std::runtime_error("qwen4exp: nextn_predict_layers must be smaller than block_count");
                 }
 
+                ml.get_key(LLM_KV_SSM_OUTPUT_GATE_SILU, hparams.ssm_output_gate_silu, false);
                 {
+                    std::array<int32_t, LLAMA_MAX_LAYERS> recr{};
+                    const bool has_recr = ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, recr, hparams.n_layer, false);
                     uint32_t full_attn_interval = 4;
-                    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
-                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
-                        hparams.recurrent_layer_arr[i] = ((i + 1) % full_attn_interval != 0);
+                    if (!has_recr) {
+                        ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
                     }
-                    // the MTP tail is a full-attention (QSA) layer regardless of the interval pattern
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.recurrent_layer_arr[i] = has_recr ? recr[i] != 0 : ((i + 1) % full_attn_interval != 0);
+                    }
+                    // the MTP tail is a full-attention (QSA) layer regardless of the layer pattern
                     for (uint32_t i = hparams.n_layer - hparams.nextn_predict_layers; i < hparams.n_layer; ++i) {
                         hparams.recurrent_layer_arr[i] = false;
                     }
@@ -1064,6 +1103,7 @@ void llm_load_hparams(
                 }
 
                 switch (hparams.n_layer - hparams.nextn_predict_layers) {
+                    case 40: model.type = hparams.n_expert > 0 ? e_model::MODEL_35B_A3B : e_model::MODEL_UNKNOWN; break;
                     case 48: model.type = e_model::MODEL_125B_A6B; break;
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
@@ -2240,6 +2280,27 @@ void llm_load_hparams(
                     hparams.recurrent_layer_arr[il] = hparams.n_head_kv_arr[il] == 0;
                 }
 
+                // bailingmoe3_loop: same tensors/layout, metadata prefix differs.
+                if (ml.get_arch_name() == "bailingmoe3_loop") {
+                    ml.get_key(LLM_KV_LOOP_DOT_START, hparams.loop_start);
+                    ml.get_key(LLM_KV_LOOP_DOT_END,   hparams.loop_end);
+                    ml.get_key(LLM_KV_LOOP_COUNT,     hparams.n_loops);
+                    ml.get_key(LLM_KV_LOOP_GATE_RANK, hparams.loop_gate_rank);
+
+                    const uint64_t core = hparams.loop_end > hparams.loop_start
+                        ? hparams.loop_end - hparams.loop_start : 0;
+                    const uint64_t slots = hparams.n_layer + (hparams.n_loops > 1 ? hparams.n_loops - 1 : 0) * core;
+                    if (hparams.n_loops < 2 || core == 0 || hparams.loop_end > hparams.n_layer ||
+                            hparams.loop_gate_rank == 0 || slots > LLAMA_MAX_LAYERS) {
+                        throw std::runtime_error(format(
+                                "bailingmoe3_loop: invalid loop core [%u, %u) with %u passes and gate rank %u for %u layers",
+                                hparams.loop_start, hparams.loop_end, hparams.n_loops,
+                                hparams.loop_gate_rank, hparams.n_layer));
+                    }
+                    hparams.n_layer_phys = hparams.n_layer;
+                    hparams.n_layer_all  = (uint32_t) slots;
+                }
+
                 model.type = e_model::MODEL_UNKNOWN;
             } break;
         case LLM_ARCH_DOTS1:
@@ -2591,6 +2652,13 @@ void llm_load_hparams(
                     }
                     hparams.dflash_softcap_after_correction = mode == "after_correction";
                 }
+                std::string tap;
+                if (ml.get_key("dflash.target_tap", tap, false)) {
+                    if (tap != "attn_input" && tap != "output") {
+                        throw std::runtime_error("invalid DFlash2 target_tap: " + tap);
+                    }
+                    hparams.dflash_target_attn_input = tap == "attn_input";
+                }
                 ml.get_key(LLM_KV_TOKENIZER_MASK_ID,       hparams.dflash_mask_token_id);
                 ml.get_key(LLM_KV_ATTENTION_CAUSAL,        hparams.causal_attn, false);
                 load_dflash_target_layer_ids(
@@ -2803,19 +2871,40 @@ void llm_load_hparams(
                     ml.get_key(LLM_KV_HASH_LAYER_COUNT, hparams.dsv4_hash_layer_count, false);
 
                     if (model.arch == LLM_ARCH_DEEPSEEK41) {
-                        ml.get_arr_n(LLM_KV_ENGRAM_LAYER_IDS, hparams.engram_n_layer);
+                        // Two layouts carry the same Engram values:
+                        //  - engram.*: per-layer engram_embd/engram_q/engram_k, pad_id already a compressed id
+                        //  - ple.* (unsloth's GGUFs): one shared per_layer_token_embd whose bucket offsets run on
+                        //    across the engram layers, a fused engram_gate (= q*k) per layer, key length in
+                        //    embedding_length_per_layer_input and engram.pad_token_id as a *token* id, which
+                        //    upstream llama.cpp maps through engram.token_map before hashing
+                        model.engram_ple_layout = !ml.get_arr_n(LLM_KV_ENGRAM_LAYER_IDS, hparams.engram_n_layer, false) &&
+                                                   ml.get_arr_n(LLM_KV_PLE_LAYERS,       hparams.engram_n_layer, false);
+                        const bool ple = model.engram_ple_layout;
+                        const llm_kv kv_layers = ple ? LLM_KV_PLE_LAYERS : LLM_KV_ENGRAM_LAYER_IDS;
+                        if (!ple) {
+                            ml.get_arr_n(LLM_KV_ENGRAM_LAYER_IDS, hparams.engram_n_layer); // required: reports the missing key
+                        }
                         if (hparams.engram_n_layer == 0 || hparams.engram_n_layer > LLAMA_MAX_LAYERS) {
                             throw std::runtime_error(format("DeepSeek-V4.1 engram layer count %u is out of range", hparams.engram_n_layer));
                         }
                         {
                             std::vector<uint32_t> ids;
-                            ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_LAYER_IDS), ids);
+                            ml.get_arr(ml.llm_kv(kv_layers), ids);
                             std::copy_n(ids.begin(), std::min<size_t>(ids.size(), LLAMA_MAX_LAYERS), hparams.engram_layer_ids.begin());
                         }
-                        ml.get_key(LLM_KV_ENGRAM_HEAD_COUNT,     hparams.engram_n_head);
-                        ml.get_key(LLM_KV_ENGRAM_KEY_LENGTH,     hparams.engram_key_length);
-                        ml.get_key(LLM_KV_ENGRAM_MAX_NGRAM_SIZE, hparams.engram_max_ngram_size);
-                        ml.get_key(LLM_KV_ENGRAM_PAD_ID,         model.engram_pad_id);
+                        uint32_t pad_token_id = 0;
+                        if (ple) {
+                            ml.get_key(LLM_KV_PLE_HEADS_PER_NGRAM,        hparams.engram_n_head);
+                            ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.engram_key_length);
+                            ml.get_key(LLM_KV_PLE_NGRAM_SIZE,             hparams.engram_max_ngram_size);
+                            ml.get_key(LLM_KV_ENGRAM_PAD_TOKEN_ID,        pad_token_id);
+                            LLAMA_LOG_INFO("%s: DeepSeek-V4.1 engram: ple.* layout (shared table, fused gate)\n", __func__);
+                        } else {
+                            ml.get_key(LLM_KV_ENGRAM_HEAD_COUNT,     hparams.engram_n_head);
+                            ml.get_key(LLM_KV_ENGRAM_KEY_LENGTH,     hparams.engram_key_length);
+                            ml.get_key(LLM_KV_ENGRAM_MAX_NGRAM_SIZE, hparams.engram_max_ngram_size);
+                            ml.get_key(LLM_KV_ENGRAM_PAD_ID,         model.engram_pad_id);
+                        }
                         if (hparams.engram_n_head == 0 || hparams.engram_max_ngram_size < 2) {
                             throw std::runtime_error("DeepSeek-V4.1 engram needs at least one head and a 2-gram");
                         }
@@ -2824,10 +2913,18 @@ void llm_load_hparams(
                                 throw std::runtime_error(format("engram layer %u is out of range", hparams.engram_layer_ids[e]));
                             }
                         }
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_MULTIPLIERS), model.engram_multipliers);
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_PRIMES),      model.engram_primes);
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_OFFSETS),     model.engram_offsets);
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_TOKEN_MAP),   model.engram_token_map);
+                        ml.get_arr(ml.llm_kv(ple ? LLM_KV_PLE_LAYER_MULTIPLIERS : LLM_KV_ENGRAM_MULTIPLIERS), model.engram_multipliers);
+                        ml.get_arr(ml.llm_kv(ple ? LLM_KV_PLE_HEAD_VOCAB_SIZES  : LLM_KV_ENGRAM_PRIMES),      model.engram_primes);
+                        ml.get_arr(ml.llm_kv(ple ? LLM_KV_PLE_HEAD_OFFSETS      : LLM_KV_ENGRAM_OFFSETS),     model.engram_offsets);
+                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_TOKEN_MAP), model.engram_token_map);
+                        if (ple) {
+                            // the hash pads with a compressed id: map the pad token through the token map,
+                            // as upstream llama.cpp does (pad = engram_token_map[engram_pad_id])
+                            if (pad_token_id >= model.engram_token_map.size()) {
+                                throw std::runtime_error(format("engram pad token %u is outside the token map", pad_token_id));
+                            }
+                            model.engram_pad_id = model.engram_token_map[pad_token_id];
+                        }
                         const size_t n_bucket = (size_t) (hparams.engram_max_ngram_size - 1) * hparams.engram_n_head;
                         if (model.engram_multipliers.size() != (size_t) hparams.engram_n_layer * hparams.engram_max_ngram_size) {
                             throw std::runtime_error("engram multiplier count does not match layers * ngram size");

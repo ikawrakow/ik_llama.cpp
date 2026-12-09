@@ -179,6 +179,9 @@ static void ggml_cuda_op_mul_mat_vec_q_impl(ggml_backend_cuda_context & ctx, ggm
         case GGML_TYPE_MXFP4_R8:
         case GGML_TYPE_IQ3_K_R4:
         case GGML_TYPE_Q3_K_R4:
+        case GGML_TYPE_IQ3_S_R4:
+        case GGML_TYPE_IQ2_S_R4:
+        case GGML_TYPE_IQ3_XXS_R4:
         case GGML_TYPE_IQ4_K_R4:
         case GGML_TYPE_IQ4_KS_R4:
         case GGML_TYPE_IQ5_K_R4:
@@ -434,6 +437,9 @@ bool ggml_cuda_mmvq_type_supported(ggml_type src0_type) {
         case GGML_TYPE_IQ2_K_R4:
         case GGML_TYPE_IQ3_K_R4:
         case GGML_TYPE_Q3_K_R4:
+        case GGML_TYPE_IQ3_S_R4:
+        case GGML_TYPE_IQ2_S_R4:
+        case GGML_TYPE_IQ3_XXS_R4:
         case GGML_TYPE_IQ4_K_R4:
         case GGML_TYPE_IQ4_KS_R4:
         case GGML_TYPE_IQ5_K_R4:

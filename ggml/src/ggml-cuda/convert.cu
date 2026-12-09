@@ -1500,6 +1500,97 @@ static __global__ void dequantize_block_iq3_k_r4(const void * __restrict__ vx, d
 }
 
 
+
+
+template<typename dst_t>
+static __global__ void dequantize_block_iq2_s_r4(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t n_per_row, int64_t row_size) {
+    int64_t ii = blockIdx.x;
+    int64_t nblock = n_per_row/256;
+    int64_t row  = ii/nblock;
+    int64_t ir   = row%4;
+    int64_t ibl  = (row/4)*nblock + ii%nblock;
+    const int tid = threadIdx.x;
+    const int ib = tid/4; // block of 32
+    const int i  = tid%4; // grid of 8
+    const block_iq2_s_r4 * x = (const block_iq2_s_r4 *)vx + ibl;
+    dst_t * y = yy + 256*ii + 32*ib + 8*i;
+    const int sc = x->scales[4*ib+ir];
+    const float dl = 0.125f * __half2float(x->d[ir]) * (2*((i < 2 ? sc : sc >> 4) & 0xf) + 1);
+    const int8_t * grid = (const int8_t *)(iq2s_grid + (x->qs[16*ib+4*ir+i] | ((x->qh[4*ib+ir] << (8 - 2*i)) & 0x300)));
+    const uint8_t signs = x->signs[16*ib+4*ir+i];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float v = dl * grid[j] * (signs & (1 << j) ? -1.f : 1.f);
+        if constexpr (std::is_same_v<dst_t, nv_bfloat16>) y[j] = __float2bfloat16(v); else y[j] = v;
+    }
+}
+
+template<typename dst_t>
+static __global__ void dequantize_block_iq3_xxs_r4(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t n_per_row, int64_t row_size) {
+    int64_t ii = blockIdx.x;
+    int64_t nblock = n_per_row/256;
+    int64_t row  = ii/nblock;
+    int64_t ir   = row%4;
+    int64_t ibl  = (row/4)*nblock + ii%nblock;
+    const int tid = threadIdx.x;
+    const int ib = tid/4; // block of 32
+    const int il = tid%4; // grids 2*il, 2*il+1
+    const block_iq3_xxs_r4 * x = (const block_iq3_xxs_r4 *)vx + ibl;
+    dst_t * y = yy + 256*ii + 32*ib + 8*il;
+    const uint32_t sas = ((const uint32_t *)x->sas)[4*ib+ir];
+    const int ls = (sas & 1) | ((sas >> 7) & 2) | ((sas >> 14) & 4) | ((sas >> 21) & 8);
+    const float dl = 0.25f * __half2float(x->d[ir]) * (2*ls + 1);
+    const uint32_t a = sas & 0xfefefefe;
+    const uint32_t sg = (a ^ (a >> 1)) >> 8*il;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const uint8_t * grid = (const uint8_t *)(iq3xxs_grid + x->qs[32*ib+8*ir+2*il+k]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float v = dl * grid[j] * (sg & (1 << (4*k+j)) ? -1.f : 1.f);
+            if constexpr (std::is_same_v<dst_t, nv_bfloat16>) y[4*k+j] = __float2bfloat16(v); else y[4*k+j] = v;
+        }
+    }
+}
+
+template<typename dst_t>
+static __global__ void dequantize_block_iq3_s_r4(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t n_per_row, int64_t row_size) {
+
+    int64_t ii = blockIdx.x;
+
+    int64_t nblock = n_per_row/256;
+    int64_t row  = ii/nblock;
+    int64_t row4 = row/4;
+    int64_t ir   = row%4;
+    int64_t ibl  = row4*nblock + ii%nblock;
+
+    const int tid = threadIdx.x;
+    const int  ib = tid/4; // 0...7  -> block of 32
+    const int  i  = tid%4; // 0...3  -> pair of grid points (i, i+4)
+
+    const block_iq3_s_r4 * x = (const block_iq3_s_r4 *)vx + ibl;
+    dst_t * y = yy + 256*ii + 32*ib;
+
+    const int l = 4*ib + ir;
+    const float dl = __half2float(x->d[ir]) * (1 + 2*((x->scales[l%16] >> 4*(l/16)) & 0xf));
+    const int qh = x->qh[4*ib+ir];
+    const uint8_t * grid1 = (const uint8_t *)(iq3s_grid + (x->qs[32*ib+ir+8*i+0] | ((qh << (8-i)) & 0x100)));
+    const uint8_t * grid2 = (const uint8_t *)(iq3s_grid + (x->qs[32*ib+ir+8*i+4] | ((qh << (4-i)) & 0x100)));
+    const uint8_t * signs = x->signs + 16*ib + 4*ir;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float v1 = dl * grid1[j] * (signs[j] & (1 << (i+0)) ? -1.f : 1.f);
+        const float v2 = dl * grid2[j] * (signs[j] & (1 << (i+4)) ? -1.f : 1.f);
+        if constexpr (std::is_same_v<dst_t, nv_bfloat16>) {
+            y[4*i+ 0+j] = __float2bfloat16(v1);
+            y[4*i+16+j] = __float2bfloat16(v2);
+        } else {
+            y[4*i+ 0+j] = v1;
+            y[4*i+16+j] = v2;
+        }
+    }
+}
+
 template<typename dst_t>
 static __global__ void dequantize_block_q3_k_r4(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t n_per_row, int64_t row_size) {
 
@@ -2200,6 +2291,30 @@ static void dequantize_row_iq3_k_r4_cuda(const void * vx, dst_t * y, const int64
 }
 
 template<typename dst_t>
+static void dequantize_row_iq2_s_r4_cuda(const void * vx, dst_t * y, const int64_t nrows, const int64_t n_per_row, cudaStream_t stream) {
+    const int64_t k = nrows * n_per_row;
+    const int64_t row_size = ggml_row_size(GGML_TYPE_IQ2_S, n_per_row);
+    const int nb = (k + QK_K - 1) / QK_K;
+    dequantize_block_iq2_s_r4<<<nb, 32, 0, stream>>>(vx, y, n_per_row, row_size);
+}
+
+template<typename dst_t>
+static void dequantize_row_iq3_xxs_r4_cuda(const void * vx, dst_t * y, const int64_t nrows, const int64_t n_per_row, cudaStream_t stream) {
+    const int64_t k = nrows * n_per_row;
+    const int64_t row_size = ggml_row_size(GGML_TYPE_IQ3_XXS, n_per_row);
+    const int nb = (k + QK_K - 1) / QK_K;
+    dequantize_block_iq3_xxs_r4<<<nb, 32, 0, stream>>>(vx, y, n_per_row, row_size);
+}
+
+template<typename dst_t>
+static void dequantize_row_iq3_s_r4_cuda(const void * vx, dst_t * y, const int64_t nrows, const int64_t n_per_row, cudaStream_t stream) {
+    const int64_t k = nrows * n_per_row;
+    const int64_t row_size = ggml_row_size(GGML_TYPE_IQ3_S, n_per_row);
+    const int nb = (k + QK_K - 1) / QK_K;
+    dequantize_block_iq3_s_r4<<<nb, 32, 0, stream>>>(vx, y, n_per_row, row_size);
+}
+
+template<typename dst_t>
 static void dequantize_row_q3_k_r4_cuda(const void * vx, dst_t * y, const int64_t nrows, const int64_t n_per_row, cudaStream_t stream) {
     const int64_t k = nrows * n_per_row;
     const int64_t row_size = ggml_row_size(GGML_TYPE_Q3_K, n_per_row);
@@ -2452,6 +2567,12 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_iq3_k_r4_cuda<nv_bfloat16>;
         case GGML_TYPE_Q3_K_R4:
             return dequantize_row_q3_k_r4_cuda<nv_bfloat16>;
+        case GGML_TYPE_IQ3_S_R4:
+            return dequantize_row_iq3_s_r4_cuda<nv_bfloat16>;
+        case GGML_TYPE_IQ2_S_R4:
+            return dequantize_row_iq2_s_r4_cuda<nv_bfloat16>;
+        case GGML_TYPE_IQ3_XXS_R4:
+            return dequantize_row_iq3_xxs_r4_cuda<nv_bfloat16>;
         case GGML_TYPE_IQ4_K_R4:
             return dequantize_row_iq4_k_r4_cuda<nv_bfloat16>;
         case GGML_TYPE_IQ4_KS_R4:
@@ -2596,6 +2717,12 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_iq3_k_r4_cuda;
         case GGML_TYPE_Q3_K_R4:
             return dequantize_row_q3_k_r4_cuda;
+        case GGML_TYPE_IQ3_S_R4:
+            return dequantize_row_iq3_s_r4_cuda;
+        case GGML_TYPE_IQ2_S_R4:
+            return dequantize_row_iq2_s_r4_cuda;
+        case GGML_TYPE_IQ3_XXS_R4:
+            return dequantize_row_iq3_xxs_r4_cuda;
         case GGML_TYPE_IQ4_K_R4:
             return dequantize_row_iq4_k_r4_cuda;
         case GGML_TYPE_IQ4_KS_R4:
@@ -2735,6 +2862,12 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_iq3_k_r4_cuda;
         case GGML_TYPE_Q3_K_R4:
             return dequantize_row_q3_k_r4_cuda;
+        case GGML_TYPE_IQ3_S_R4:
+            return dequantize_row_iq3_s_r4_cuda;
+        case GGML_TYPE_IQ2_S_R4:
+            return dequantize_row_iq2_s_r4_cuda;
+        case GGML_TYPE_IQ3_XXS_R4:
+            return dequantize_row_iq3_xxs_r4_cuda;
         case GGML_TYPE_IQ4_K_R4:
             return dequantize_row_iq4_k_r4_cuda;
         case GGML_TYPE_IQ4_KS_R4:

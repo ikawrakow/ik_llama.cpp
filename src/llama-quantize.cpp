@@ -1822,8 +1822,12 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             quantize &= name.find("_conv.weight")  == std::string::npos;
             quantize &= name.find("_clip.weight")  == std::string::npos;
             quantize &= name.find("attn_rel_bias") == std::string::npos;
-            quantize &= name.find("loop_")         == std::string::npos;
             quantize &= name.find("_res_query.weight") == std::string::npos;
+            // loop_* is covered by the generic guard below
+        }
+        // Keep cross-pass adapters in FP32.
+        if (model.hparams.n_layer_phys > 0 && model.hparams.n_layer_all > model.hparams.n_layer_phys) {
+            quantize &= name.find(".loop_") == std::string::npos && name.rfind("loop_", 0) != 0;
         }
 
         // quantize the extra output tensor
@@ -2454,8 +2458,12 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
             quantize &= name.find("_conv.weight")  == std::string::npos;
             quantize &= name.find("_clip.weight")  == std::string::npos;
             quantize &= name.find("attn_rel_bias") == std::string::npos;
-            quantize &= name.find("loop_")         == std::string::npos;
             quantize &= name.find("_res_query.weight") == std::string::npos;
+            // loop_* is covered by the generic guard below
+        }
+        // Keep cross-pass adapters in FP32.
+        if (model.hparams.n_layer_phys > 0 && model.hparams.n_layer_all > model.hparams.n_layer_phys) {
+            quantize &= name.find(".loop_") == std::string::npos && name.rfind("loop_", 0) != 0;
         }
 
         if (quantize) {

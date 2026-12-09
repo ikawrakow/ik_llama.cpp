@@ -84,6 +84,15 @@ void iqk_mul_mat_vec_q(ggml_type type, const mmvq_args & args, cudaStream_t stre
         case GGML_TYPE_Q3_K_R4:
             mul_mat_vec_q3_k_r4_q8_1_cuda(args, stream);
             break;
+        case GGML_TYPE_IQ3_S_R4:
+            mul_mat_vec_iq3_s_r4_q8_1_cuda(args, stream);
+            break;
+        case GGML_TYPE_IQ2_S_R4:
+            mul_mat_vec_iq2_s_r4_q8_1_cuda(args, stream);
+            break;
+        case GGML_TYPE_IQ3_XXS_R4:
+            mul_mat_vec_iq3_xxs_r4_q8_1_cuda(args, stream);
+            break;
         case GGML_TYPE_IQ4_K_R4:
             mul_mat_vec_iq4_k_r4_q8_1_cuda(args, stream);
             break;

@@ -693,6 +693,12 @@ json oaicompat_chat_params_parse(
         }
     }
 
+    // An empty schema means "any JSON object", but not when tools are active: a response-format
+    // grammar would then take precedence over the tool-call grammar.
+    if (json_schema.is_object() && json_schema.empty() && !(has_tools && tool_choice != "none")) {
+        json_schema["type"] = "object";
+    }
+
     // get input files
     if (!body.contains("messages")) {
         throw std::runtime_error("'messages' is required");
@@ -846,13 +852,22 @@ json oaicompat_chat_params_parse(
         throw std::runtime_error("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
-    // Top-level reasoning_effort also sets model steering; "none" also closes thinking.
+    // Top-level reasoning_effort also sets model steering; "none" or "off" also closes thinking.
     const std::string reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
     if (!reasoning_effort.empty() && reasoning_effort != "default") {
         inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
-        if (reasoning_effort == "none") {
+        if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
         }
+    }
+
+    // reasoning_effort "off" given in chat_template_kwargs closes thinking as well. It is passed as enable_thinking=false
+    // rather than as a template level: the Qwen4 template raises on enable_thinking=true together with
+    // reasoning_effort=off, and the chat parser renders the template with thinking both on and off, so the request
+    // failed with HTTP 500. With enable_thinking=false the template selects "off" itself.
+    if (json_value(inputs.chat_template_kwargs, "reasoning_effort", std::string("")) == "\"off\"") {
+        inputs.chat_template_kwargs.erase("reasoning_effort");
+        inputs.enable_thinking = false;
     }
 
     /*"whether to prefill the assistant's response if the last message is an assistant message (default: prefill enabled)\n"
@@ -1384,6 +1399,22 @@ llama_tokens server_tokens::tokens_data() {
 const std::vector<llama_token>& server_tokens::get_text_tokens() const {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     return tokens;
+}
+
+// Text history for self-speculation (ngram-*/suffix) with mtmd: media positions (LLAMA_TOKEN_NULL)
+// are dropped, these drafters only need the text sequence, not positions.
+const std::vector<llama_token>& server_tokens::get_text_tokens_for_spec(std::vector<llama_token> & scratch) const {
+    if (!has_mtmd) {
+        return tokens;
+    }
+    scratch.clear();
+    scratch.reserve(tokens.size());
+    for (llama_token t : tokens) {
+        if (t != LLAMA_TOKEN_NULL) {
+            scratch.push_back(t);
+        }
+    }
+    return scratch;
 }
 
 // for compatibility with speculative decoding

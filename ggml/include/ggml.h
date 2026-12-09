@@ -759,6 +759,7 @@ extern "C" {
         GGML_OP_MULTI_ADD_UNARY,
         GGML_OP_INKLING2_CLIP,
         GGML_OP_INKLING2_MIX,
+        GGML_OP_INKLING2_CONV,
         GGML_OP_ADD_EXACT_COLS,
 
         GGML_OP_COUNT,
@@ -1792,6 +1793,9 @@ extern "C" {
             struct ggml_tensor  * a_gate_b,
             enum ggml_unary_op    op);
 
+    // Leave all-inactive CPU results unwritten. Consumers must ignore them
+    GGML_API void ggml_moe_up_gate_set_no_write_empty(struct ggml_tensor * dst);
+
     GGML_API void ggml_moe_up_gate_set_exact_cols(
             struct ggml_tensor  * op,
             struct ggml_tensor  * cols_up,
@@ -2728,6 +2732,14 @@ extern "C" {
             struct ggml_tensor  * c,
             struct ggml_tensor  * sq,
             struct ggml_tensor  * saved_steps);
+
+   GGML_API struct ggml_tensor * ggml_ssm_conv_ink2(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * delta,
+            float                 scale);
 
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,

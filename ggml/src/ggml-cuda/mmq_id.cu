@@ -209,6 +209,15 @@ static void ggml_cuda_mul_mat_q_switch_type_id(ggml_backend_cuda_context & ctx, 
         case GGML_TYPE_IQ3_S:
             mul_mat_q_case_id<GGML_TYPE_IQ3_S>(ctx, args, stream);
             break;
+        case GGML_TYPE_IQ3_S_R4:
+            mul_mat_q_case_id<GGML_TYPE_IQ3_S_R4>(ctx, args, stream);
+            break;
+        case GGML_TYPE_IQ2_S_R4:
+            mul_mat_q_case_id<GGML_TYPE_IQ2_S_R4>(ctx, args, stream);
+            break;
+        case GGML_TYPE_IQ3_XXS_R4:
+            mul_mat_q_case_id<GGML_TYPE_IQ3_XXS_R4>(ctx, args, stream);
+            break;
         case GGML_TYPE_IQ1_S:
             mul_mat_q_case_id<GGML_TYPE_IQ1_S>(ctx, args, stream);
             break;
@@ -422,6 +431,7 @@ void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const int64_t s03 = src0->nb[3];// / ts_src0;
     const int64_t s3  =  dst->nb[3] / ts_dst;
 
+    // On non-CDNA AMD or old CUDA the performance with stream-k was worse, use conventional tiling instead:
     const bool use_stream_k = (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA)
                             || GGML_CUDA_CC_IS_CDNA(cc);
 
@@ -588,6 +598,9 @@ bool ggml_cuda_can_use_mmq_id(enum ggml_type type, int cc, int64_t ne11) {
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_S_R4:
+        case GGML_TYPE_IQ2_S_R4:
+        case GGML_TYPE_IQ3_XXS_R4:
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_S_R4:
         case GGML_TYPE_IQ4_XS:
