@@ -19330,7 +19330,7 @@ static int ggml_compute_forward_mul_mat(
                     ne02, ne03, ne12, ne13, nb02, nb03, nb12, nb13, nb2/sizeof(float), nb3/sizeof(float),
                     src0->type, src0->data, nb01,
                     src1->type, src1->data, nb11,
-                    (float *)dst->data, nb1/sizeof(float), ith, nth)) return node_n;
+                    (float *)dst->data, nb1/sizeof(float), ith, nth, NULL)) return node_n;
     }
 #endif
 
@@ -19398,14 +19398,12 @@ static int ggml_compute_forward_mul_mat(
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
         struct iqk_exact_cols ec;
         const bool fold = ggml_nt_aec_fold(cgraph, node_n, dst, src1, &ec);
-        if (fold) iqk_set_exact_cols(&ec);
         const bool done = iqk_mul_mat_4d(ne01, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03, row_size*ne11, row_size*ne11*ne12,
                     nb2/sizeof(float), nb3/sizeof(float),
                     src0->type, src0->data, nb01,
                     vec_dot_type, wdata, row_size,
-                    (float *)dst->data, nb1/sizeof(float), ith, nth);
-        if (fold) iqk_set_exact_cols(NULL);
+                    (float *)dst->data, nb1/sizeof(float), ith, nth, fold ? &ec : NULL);
         if (done) {
             if (fold) ++node_n;
             if (!cgraph || type == GGML_TYPE_F8_E4M3_KS) return node_n;
@@ -19427,14 +19425,12 @@ static int ggml_compute_forward_mul_mat(
                 //if (ith == 0) printf("Fusing %s\n", src0_next->name);
                 struct iqk_exact_cols ec_next;
                 const bool fold_next = ggml_nt_aec_fold(cgraph, node_n + 1, dst_next, src1, &ec_next);
-                if (fold_next) iqk_set_exact_cols(&ec_next);
                 const bool done_next = iqk_mul_mat_4d(src0_next->ne[1], ne11, ne00,
                     src0_next->ne[2], src0_next->ne[3], ne12, ne13, src0_next->nb[2], src0_next->nb[3], row_size*ne11, row_size*ne11*ne12,
                     dst_next->nb[2]/sizeof(float), dst_next->nb[3]/sizeof(float),
                     src0_next->type, src0_next->data, src0_next->nb[1],
                     vec_dot_type, wdata, row_size,
-                    (float *)dst_next->data, dst_next->nb[1]/sizeof(float), ith, nth);
-                if (fold_next) iqk_set_exact_cols(NULL);
+                    (float *)dst_next->data, dst_next->nb[1]/sizeof(float), ith, nth, fold_next ? &ec_next : NULL);
                 if (!done_next) break;
                 ++node_n;
                 if (fold_next) ++node_n;
@@ -20063,19 +20059,16 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
             }
         }
 
-#if GGML_USE_IQK_MULMAT
         struct iqk_exact_cols nt_up, nt_gate;
-        if (dst->src[6]) { ggml_moe_nt_exact_cols(dst, cur_a, &nt_up, &nt_gate); iqk_set_moe_exact_cols(&nt_up, &nt_gate); }
-#endif
+        const bool nt = dst->src[6] != NULL;
+        if (nt) ggml_moe_nt_exact_cols(dst, cur_a, &nt_up, &nt_gate);
         if (!iqk_moe_fused_up_gate(nr0_base, matrix_row_counts[cur_a], ne00, ne11, dst->op_params[0],
                             type, src0_1_cur, src0_2_cur, nb01,
                             vec_dot_type, (const char *)wdata_ug, row_size_ug,
                             up_b_cur, gate_b_cur,
                             (float *)dst->data, nb1, nb2,
-                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, chunks_per_expert_ug)) GGML_ABORT("fatal error");
-#if GGML_USE_IQK_MULMAT
-        if (dst->src[6]) iqk_set_moe_exact_cols(NULL, NULL);
-#endif
+                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, chunks_per_expert_ug,
+                            nt ? &nt_up : NULL, nt ? &nt_gate : NULL)) GGML_ABORT("fatal error");
 
         chunk_id_ug = atomic_fetch_add(&params->shared->current_chunk, 1);
     }
@@ -20120,19 +20113,16 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         const int64_t nr0 = src0_2 ? ne01 : ne01/2; // src0 rows
         const int64_t nr1 = cne1; // src1 rows
 
-#if GGML_USE_IQK_MULMAT
         struct iqk_exact_cols nt_up, nt_gate;
-        if (dst->src[6]) { ggml_moe_nt_exact_cols(dst, cur_a, &nt_up, &nt_gate); iqk_set_moe_exact_cols(&nt_up, &nt_gate); }
-#endif
+        const bool nt = dst->src[6] != NULL;
+        if (nt) ggml_moe_nt_exact_cols(dst, cur_a, &nt_up, &nt_gate);
         if (!iqk_moe_fused_up_gate(nr0, nr1, ne00, ne11, dst->op_params[0],
                             type, src0_1_cur, src0_2_cur, nb01,
                             vec_dot_type, (const char *)wdata, row_size,
                             up_b_cur, gate_b_cur,
                             (float *)dst->data, nb1, nb2,
-                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, ith, nth)) GGML_ABORT("fatal error");
-#if GGML_USE_IQK_MULMAT
-        if (dst->src[6]) iqk_set_moe_exact_cols(NULL, NULL);
-#endif
+                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, ith, nth,
+                            nt ? &nt_up : NULL, nt ? &nt_gate : NULL)) GGML_ABORT("fatal error");
 
     }
 #endif
@@ -20212,7 +20202,7 @@ static void ggml_compute_forward_mul_mat_up_gate(
                          vec_dot_type, (const char *)wdata, row_size,
                          NULL, NULL,
                          (float *)dst->data, nb1, nb2,
-                         NULL, limit, situ_beta, situ_beta_linear, ith, nth)) GGML_ABORT("fatal error");
+                         NULL, limit, situ_beta, situ_beta_linear, ith, nth, NULL, NULL)) GGML_ABORT("fatal error");
 
 }
 #endif

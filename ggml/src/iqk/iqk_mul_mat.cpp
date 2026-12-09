@@ -688,26 +688,11 @@ static void convert_f8_q80(ggml_type type, int typeA, int n, const void * vx, si
     }
 }
 
-static thread_local const iqk_exact_cols * iqk_tl_exact_cols = nullptr;
-
-extern "C" IQK_API void iqk_set_exact_cols(const iqk_exact_cols * ec) {
-    iqk_tl_exact_cols = ec;
-}
-
-static thread_local const iqk_exact_cols * iqk_tl_moe_exact_cols_up   = nullptr;
-static thread_local const iqk_exact_cols * iqk_tl_moe_exact_cols_gate = nullptr;
-
-extern "C" IQK_API void iqk_set_moe_exact_cols(const iqk_exact_cols * up, const iqk_exact_cols * gate) {
-    iqk_tl_moe_exact_cols_up   = up;
-    iqk_tl_moe_exact_cols_gate = gate;
-}
-
-extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
+static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
-        float * C, long stride_C, int ith, int nth) {
+        float * C, long stride_C, int ith, int nth, const iqk_exact_cols * aec) {
 
-    const iqk_exact_cols * aec = typeA == GGML_TYPE_IQ4_NT || typeA == GGML_TYPE_IQ3_NT ? iqk_tl_exact_cols : nullptr;
     auto with_aec = [aec] (DataInfo info, int row0, int col0) { info.aec = aec; info.row0 = row0; info.col0 = col0; return info; };
 
     constexpr int k_min_step = 32;
@@ -889,12 +874,19 @@ inline uint32_t simple_gcd(uint32_t a, uint32_t b) {
 }
 }
 
+extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
+        int typeA, const void * A, long strideA,
+        int typeB, const void * B, long strideB,
+        float * C, long stride_C, int ith, int nth) {
+    return iqk_mul_mat_aec(Nx, Ny, ne00, typeA, A, strideA, typeB, B, strideB, C, stride_C, ith, nth, nullptr);
+}
+
 extern "C" IQK_API bool iqk_mul_mat_4d(long Nx, long Ny, long ne00,
         long ne02, long ne03, long ne12, long ne13,
         long nb02, long nb03, long nb12, long nb13, long nb2, long nb3,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
-        float * C, long stride_C, int ith, int nth) {
+        float * C, long stride_C, int ith, int nth, const iqk_exact_cols * aec) {
 
     auto r2 = ne12 / ne02;
     auto r3 = ne13 / ne03;
@@ -922,10 +914,10 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long Nx, long Ny, long ne00,
             for (int ichunk = ith; ichunk < nchunk; ichunk += nth) {
                 int i02 = ichunk/nx32;
                 int ix = ichunk - i02*nx32;
-                if (!iqk_mul_mat(32, r2, ne00,
+                if (!iqk_mul_mat_aec(32, r2, ne00,
                             typeA, (const char *)A + 32*ix*strideA + i02*nb02, strideA,
                             typeB, (const char *)B + i02*r2*nb12, nb12,
-                            C + 32*ix + r2*i02*nb2, nb2, 0, 1)) return false;
+                            C + 32*ix + r2*i02*nb2, nb2, 0, 1, aec)) return false;
 
             }
             return true;
@@ -934,11 +926,11 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long Nx, long Ny, long ne00,
         int counter = 0;
         for (int64_t i12 = 0; i12 < ne02; i12++) {
             if ((counter++ % gcd) == (ith%gcd)) {
-                if (!iqk_mul_mat(Nx, r2, ne00,
+                if (!iqk_mul_mat_aec(Nx, r2, ne00,
                             typeA, (const char *)A + i12*nb02, strideA,
                             typeB, (const char *)B + i12*r2*nb12, nb12,
                             C + r2*i12*nb2, nb2,
-                            ith/gcd, nth/gcd)) return false;
+                            ith/gcd, nth/gcd, aec)) return false;
             }
         }
         return true;
@@ -967,11 +959,11 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long Nx, long Ny, long ne00,
     for (int64_t i13 = 0; i13 < ne13; i13++) {
         for (int64_t i12 = 0; i12 < ne12; i12++) {
             if ((counter++ % gcd) == (ith%gcd)) {
-                if (!iqk_mul_mat(Nx, Ny, ne00,
+                if (!iqk_mul_mat_aec(Nx, Ny, ne00,
                             typeA, (const char *)A + i12/r2*nb02 + i13/r3*nb03, strideA,
                             typeB, (const char *)B + i12*nb12 + i13*nb13, strideB,
                             C + i12*nb2 + i13*nb3, stride_C,
-                            ith/gcd, nth/gcd)) return false;
+                            ith/gcd, nth/gcd, aec)) return false;
             }
         }
     }
@@ -1059,7 +1051,8 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
         int typeB, const void * B, long strideB,
         const char * up_b_c, const char * gate_b_c,
         float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
-        float situ_beta, float situ_beta_linear, int ith, int nth) {
+        float situ_beta, float situ_beta_linear, int ith, int nth,
+        const iqk_exact_cols * aec_up, const iqk_exact_cols * aec_gate) {
 
     const mmid_row_mapping * row_mapping = (const mmid_row_mapping *)vrow_mapping;
     //assert(row_mapping != nullptr);
@@ -1068,9 +1061,6 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
 
     MulMat mm;
 
-    const bool is_nt = typeA == GGML_TYPE_IQ4_NT || typeA == GGML_TYPE_IQ3_NT;
-    const iqk_exact_cols * aec_up   = is_nt ? iqk_tl_moe_exact_cols_up   : nullptr;
-    const iqk_exact_cols * aec_gate = is_nt ? iqk_tl_moe_exact_cols_gate : nullptr;
 
     auto etypeA = ggml_type(typeA);
     const bool f8_q80 = is_f8_q80(typeA, typeB);
@@ -2933,15 +2923,9 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long /*Nx*/, long /*Ny*/, long /*ne00*/,
         long /*nb02*/, long /*nb03*/, long /*nb12*/, long /*nb13*/, long /*nb2*/, long /*nb3*/,
         int /*typeA*/, const void * /*A*/, long /*strideA*/,
         int /*typeB*/, const void * /*B*/, long /*strideB*/,
-        float * /*C*/, long /*stride_C*/, int /*ith*/, int /*nth*/) {
+        float * /*C*/, long /*stride_C*/, int /*ith*/, int /*nth*/, const iqk_exact_cols * /*aec*/) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
-}
-
-extern "C" IQK_API void iqk_set_moe_exact_cols(const iqk_exact_cols *, const iqk_exact_cols *) {
-}
-
-extern "C" IQK_API void iqk_set_exact_cols(const iqk_exact_cols *) {
 }
 
 extern "C" IQK_API bool iqk_mul_mat_moe(long, long, long, int, int, const void *, long, int, const void *, long, float *, long, long,
@@ -2954,7 +2938,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long /*Nx*/, long /*Ny*/, long /*n
         int /*typeA*/, const void * /*Aup*/, const void * /*Agate*/, long /*strideA*/,
         int /*typeB*/, const void * /*B*/, long /*strideB*/,
         float * /*C*/, long /*nb1*/, long /*nb2*/, const void * /*vrow_mapping*/, float,
-        float, float, int /*ith*/, int /*nth*/) {
+        float, float, int /*ith*/, int /*nth*/, const iqk_exact_cols *, const iqk_exact_cols *) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
 }
