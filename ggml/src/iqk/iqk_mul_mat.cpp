@@ -2863,8 +2863,9 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                         GGML_ASSERT(nneed <= k->ne[1]);
                         auto aux = (int *)score_c;
                         for (int j = 0; j < n_kv; ++j) aux[j] = j;
-                        //std::partial_sort(aux, aux + nneed, aux + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
-                        std::nth_element(aux, aux + nneed, aux + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                        //std::nth_element is slightly faster than std::partial_sort. Living it here commented out so we remember we tried.
+                        //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                        std::nth_element(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                         for (int j = 0; j < nneed; ++j) {
                             for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = group_size*aux[j] + k;
                         }
@@ -3007,8 +3008,9 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                         GGML_ASSERT(nneed <= k->ne[1]);
                         auto aux = (int *)score_c;
                         for (int j = 0; j < n_kv; ++j) aux[j] = j;
-                        //std::partial_sort(aux, aux + nneed, aux + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
-                        std::nth_element(aux, aux + nneed, aux + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                        //std::nth_element is slightly faster than std::partial_sort. Living it here commented out so we remember we tried.
+                        //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                        std::nth_element(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                         for (int j = 0; j < nneed; ++j) {
                             for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = group_size*aux[j] + k;
                         }
