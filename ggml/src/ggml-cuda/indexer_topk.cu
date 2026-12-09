@@ -257,7 +257,7 @@ static void indexer_score_cuda(const half2 * q, const ggml_tensor * k, const flo
     CUDA_CHECK(cudaGetLastError());
 }
 
-#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
 
 static __device__ __forceinline__ uint32_t topk_float_to_key(float x) {
     const uint32_t b = __float_as_uint(x) == 0x80000000u ? 0u : __float_as_uint(x);
@@ -437,12 +437,19 @@ static __global__ void k_copy_topk(const int * __restrict__ sorted, int * dst, c
 
 static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * score, [[maybe_unused]] int * sorted, int * dst,
         int ncols, int nrows, int n_top_k) {
-#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
     constexpr int max_sorted = 4096; // P*8 bytes of shared memory
     int P = 1;
     while (P < n_top_k) P *= 2;
-    // a single row is faster on the CUB radix sort
-    if (nrows > 1 && P <= max_sorted) {
+    // a single row is faster on the CUB radix sort when CUB is available;
+    // on HIP (no CUB), argsort_f32_i32_cuda_cub falls back to shared-memory bitonic sort
+    // which fails with hipErrorInvalidConfiguration once ncols > 1024.
+#if defined(GGML_USE_HIPBLAS)
+    const bool use_radix_select = (nrows >= 1 && P <= max_sorted);
+#else
+    const bool use_radix_select = (nrows > 1 && P <= max_sorted);
+#endif
+    if (use_radix_select) {
         k_topk_select<512><<<nrows, 512, P*sizeof(uint64_t), ctx.stream()>>>(score, dst, ncols, n_top_k, P);
         CUDA_CHECK(cudaGetLastError());
         return;
