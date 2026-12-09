@@ -2847,10 +2847,39 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             }
             for (int j = 0; j < n_kv; ++j) sorted[j] = j;
             if (c) {
-                iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
-                auto idx = (const int32_t *)c->data;
-                for (int j = 0; j < n_kv; ++j) score_c[j] += score[idx[j]];
-                std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv, [score_c] (int32_t l, int32_t r) -> bool { return score_c[l] > score_c[r]; });
+                if (m->type == GGML_TYPE_F16) {
+                    const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
+                    auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
+                    auto frow = (const ggml_half *)row;
+                    int last_visible = -1;
+                    for (int j = group_size-1; j < n_kv; j += group_size) {
+                        if (row[j] == 0) last_visible = j;
+                    }
+                    int nhave = last_visible / group_size;
+                    int nneed = n_top_k / group_size;
+                    if (nhave <= nneed) {
+                        for (int j = 0; j < group_size*nneed; ++j) sorted[j] = j;
+                    } else {
+                        GGML_ASSERT(nneed <= k->ne[1]);
+                        auto aux = (int *)score_c;
+                        for (int j = 0; j < n_kv; ++j) aux[j] = j;
+                        //std::partial_sort(aux, aux + nneed, aux + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                        std::nth_element(aux, aux + nneed, aux + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                        for (int j = 0; j < nneed; ++j) {
+                            for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = group_size*aux[j] + k;
+                        }
+                    }
+                    int nextra = 0;
+                    auto extra_sorted = sorted + group_size*nneed;
+                    for (int j = nhave*group_size + 1; j < n_kv && nextra < group_size - 1; ++j) {
+                        if (frow[j] == h_boost) extra_sorted[nextra++] = j;
+                    }
+                } else {
+                    iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
+                    auto idx = (const int32_t *)c->data;
+                    for (int j = 0; j < n_kv; ++j) score_c[j] += score[idx[j]];
+                    std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv, [score_c] (int32_t l, int32_t r) -> bool { return score_c[l] > score_c[r]; });
+                }
             } else {
                 std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r]; });
             }
@@ -2960,12 +2989,45 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             continue;
         }
         if (ith == 0) {
+            bool done = false;
             if (c) {
-                iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
-                auto idx = (const int32_t *)c->data;
-                for (int j = 0; j < n_kv; ++j) score_c[j] += score[idx[j]];
+                if (m->type == GGML_TYPE_F16 && group_size > 1) {
+                    int last_visible = -1;
+                    const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
+                    auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
+                    auto frow = (const ggml_half *)row;
+                    for (int j = group_size-1; j < n_kv; j += group_size) {
+                        if (row[j] == 0) last_visible = j;
+                    }
+                    int nhave = last_visible / group_size;
+                    int nneed = n_top_k / group_size;
+                    if (nhave <= nneed) {
+                        for (int j = 0; j < group_size*nneed; ++j) sorted[j] = j;
+                    } else {
+                        GGML_ASSERT(nneed <= k->ne[1]);
+                        auto aux = (int *)score_c;
+                        for (int j = 0; j < n_kv; ++j) aux[j] = j;
+                        //std::partial_sort(aux, aux + nneed, aux + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                        std::nth_element(aux, aux + nneed, aux + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                        for (int j = 0; j < nneed; ++j) {
+                            for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = group_size*aux[j] + k;
+                        }
+                    }
+                    int nextra = 0;
+                    auto extra_sorted = sorted + group_size*nneed;
+                    for (int j = nhave*group_size + 1; j < n_kv && nextra < group_size - 1; ++j) {
+                        if (frow[j] == h_boost) extra_sorted[nextra++] = j;
+                    }
+                    done = true;
+                } else {
+                    iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
+                    auto idx = (const int32_t *)c->data;
+                    for (int j = 0; j < n_kv; ++j) score_c[j] += score[idx[j]];
+                }
             }
-            iqk_bucket_topk(n_kv, n_top_k, score_c, sorted, idx_inf, k_n_bucket, counts, idx_aux);
+            if (!done) {
+                iqk_bucket_topk(n_kv, n_top_k, score_c, sorted, idx_inf, k_n_bucket, counts, idx_aux);
+            }
             std::memcpy((char *)dst->data + dst->nb[1]*iq, sorted, n_top_k*sizeof(int32_t));
         }
         if (iq + 1 < q->ne[2]) {
