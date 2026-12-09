@@ -99,7 +99,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* verbosity         */ GGML_LOG_LEVEL_INFO,
         /* image_marker      */ MTMD_DEFAULT_IMAGE_MARKER,
         /* media_marker      */ mtmd_default_marker(),
-        /* flash_attn_type   */ LLAMA_FLASH_ATTN_TYPE_AUTO,
+        /* flash_attn_type   */ LLAMA_FLASH_ATTN_TYPE_DISABLED,
         /* image_min_tokens  */ -1,
         /* image_max_tokens  */ -1,
         /* kq_type           */ GGML_TYPE_F32,
