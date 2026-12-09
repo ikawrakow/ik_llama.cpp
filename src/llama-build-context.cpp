@@ -1155,11 +1155,24 @@ void llm_build_context::llm_build_kv_store(
     }
 }
 
+static llama_model::nt_exact llm_nt_exact_cols(ggml_context * ctx, const llama_model & model, const ggml_tensor * w) {
+    auto ex = model.nt_exact_cols(w);
+    if (!ex) return {};
+    if (!w->view_src) return *ex;
+    auto view = [ctx](ggml_tensor * t) {
+        auto v = ggml_view_tensor(ctx, t);
+        v->buffer = t->buffer;
+        ggml_set_name(v, t->name);
+        return v;
+    };
+    return { view(ex->cols), view(ex->vals) };
+}
+
 ggml_tensor * llm_build_context::llm_build_mm(const llama_model & model, ggml_context * ctx0,
         ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids) {
     ggml_tensor * res = ids ? ggml_mul_mat_id(ctx0, w, cur, ids) : ggml_mul_mat(ctx0, w, cur);
-    if (auto ex = model.nt_exact_cols(w); ex != nullptr) {
-        res = ggml_add_exact_cols(ctx0, res, cur, ex->cols, ex->vals, ids);
+    if (auto ex = llm_nt_exact_cols(ctx0, model, w); ex.cols) {
+        res = ggml_add_exact_cols(ctx0, res, cur, ex.cols, ex.vals, ids);
     }
     return res;
 }
@@ -1345,9 +1358,9 @@ ggml_tensor * llm_build_context::llm_build_lora_mm_id(
         }
     }
     struct ggml_tensor * res = ggml_mul_mat_id(ctx0, cache_w ? cache_w : w, cur_mm, cache_ids ? cache_ids : ids);
-    if (auto ex = lctx.model.nt_exact_cols(w); ex != nullptr) {
+    if (auto ex = llm_nt_exact_cols(ctx0, lctx.model, w); ex.cols) {
         GGML_ASSERT(!cache_w && !cache_ids && "NT exact columns are not supported with the expert cache");
-        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex->cols, ex->vals, ids);
+        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex.cols, ex.vals, ids);
     }
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
@@ -2043,11 +2056,11 @@ llm_expert_gating_func_type   gating_op,
     auto nt_attach_exact_cols = [&](ggml_tensor * op) {
         if (!nt_experts) return;
         if (up_gate_exps) {
-            auto ex = lctx.model.nt_exact_cols(up_gate_exps);
-            ggml_moe_up_gate_set_exact_cols(op, ex->cols, ex->vals, nullptr, nullptr);
+            auto ex = llm_nt_exact_cols(ctx, lctx.model, up_gate_exps);
+            ggml_moe_up_gate_set_exact_cols(op, ex.cols, ex.vals, nullptr, nullptr);
         } else {
-            auto exu = lctx.model.nt_exact_cols(up_exps), exg = lctx.model.nt_exact_cols(gate_exps);
-            ggml_moe_up_gate_set_exact_cols(op, exu->cols, exu->vals, exg->cols, exg->vals);
+            auto exu = llm_nt_exact_cols(ctx, lctx.model, up_exps), exg = llm_nt_exact_cols(ctx, lctx.model, gate_exps);
+            ggml_moe_up_gate_set_exact_cols(op, exu.cols, exu.vals, exg.cols, exg.vals);
         }
     };
 
