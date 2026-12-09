@@ -83,37 +83,3 @@ static __global__ void nt3_dequantize_block(const void * __restrict__ vx, dst_t 
         }
     }
 }
-
-template <int ncols_y, int rows, typename block_q8_1_t>
-static __device__ __forceinline__ void nt3_vec_dot_q8_1_multi(const void * __restrict__ vbq, const block_q8_1_t * __restrict__ y0, int stride_y,
-        int kbx, int iqs, int ncols, float (&tmp)[ncols_y][rows], int i) {
-    const char * cx = (const char *)vbq;
-    const nt4_part p(iqs);
-    uint32_t lo[8], hi[8];
-    nt3_labels64(cx, ncols, kbx, p.ia, lo, hi);
-    const float s = nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
-#pragma unroll
-    for (int j = 0; j < ncols_y; ++j) {
-        const block_q8_1_t * bq = y0 + j*stride_y;
-        const int * qa = (const int *)bq[p.ia].qs, * qb = (const int *)bq[p.ib].qs;
-        int sa = 0, sb = 0;
-#pragma unroll
-        for (int m = 0; m < 8; ++m) { sa = __dp4a((int)lo[m], qa[m], sa); sb = __dp4a((int)hi[m], qb[m], sb); }
-        tmp[j][i] += s * (__low2float(bq[p.ia].ds) * sa + __low2float(bq[p.ib].ds) * sb);
-    }
-}
-
-template <typename block_q8_1_t>
-static __device__ __forceinline__ void nt3_vec_dot_q8_1(const void * __restrict__ vbq, const block_q8_1_t * __restrict__ bq8_1,
-        int kbx, int iqs, int ncols, float * result) {
-    const char * cx = (const char *)vbq;
-    const nt4_part p(iqs);
-    uint32_t lo[8], hi[8];
-    nt3_labels64(cx, ncols, kbx, p.ia, lo, hi);
-    const int * qa = (const int *)bq8_1[p.ia].qs, * qb = (const int *)bq8_1[p.ib].qs;
-    int sa = 0, sb = 0;
-#pragma unroll
-    for (int m = 0; m < 8; ++m) { sa = __dp4a((int)lo[m], qa[m], sa); sb = __dp4a((int)hi[m], qb[m], sb); }
-    const float s = nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
-    *result += s * (__low2float(bq8_1[p.ia].ds) * sa + __low2float(bq8_1[p.ib].ds) * sb);
-}
