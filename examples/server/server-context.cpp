@@ -289,6 +289,7 @@ bool server_context::load_model(const gpt_params& params_) {
     if (!mmproj_path.empty()) {
         mtmd_context_params mparams = mtmd_context_params_default();
         mparams.use_gpu = params_base.mmproj_use_gpu;
+        mparams.flash_attn_type = params_base.mtmd_flash_attn;
         mparams.print_timings = false;
         mparams.n_threads = params_base.n_threads_mtmd != -1 ? params_base.n_threads_mtmd
                              : params_base.n_threads_batch != -1 ? params_base.n_threads_batch

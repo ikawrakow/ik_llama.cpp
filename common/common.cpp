@@ -2154,6 +2154,24 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.flash_attn = false;
         return true;
     }
+    if (arg == "-mtmd-fa" || arg == "--mtmd-flash-attn") {
+        CHECK_ARG
+        std::string next_arg = argv[i];
+        for (auto& c : next_arg) c = std::tolower(c);
+        if (next_arg == "1" || next_arg == "on") {
+            params.mtmd_flash_attn = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        else if (next_arg == "auto") {
+            params.mtmd_flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        }
+        else if (next_arg == "0" || next_arg == "off") {
+            params.mtmd_flash_attn = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        }
+        else {
+            invalid_param = true;
+        }
+        return true;
+    }
 
     if (arg == "-fa" || arg == "--flash-attn") {
         CHECK_ARG
@@ -3441,6 +3459,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*", "--nvfp4-precision (auto|w4a4|int8)", "NVFP4 matmul precision on Blackwell (default: auto). w4a4: 4-bit activations, fastest, lower accuracy. int8: 8-bit activations, more accurate. auto: w4a4 when the model has input scales, unless it is marked W4A16 or has imatrix data; older ggml-org/llama.cpp W4A16 conversions may need int8." });
     options.push_back({ "*",           "-no-fa, --no-flash-attn",       "disable Flash Attention (default: %s)", params.flash_attn ? "enabled" : "disabled" });
     options.push_back({ "*",           "-fa, --flash-attn (auto|on|off|0|1)", "set Flash Attention (default: %s)", params.flash_attn ? "on" : "off" });
+    options.push_back({ "*",           "-mtmd-fa, --mtmd-flash-attn (auto|on|off|0|1)", "set MTMD Flash Attention (default: %s)", params.mtmd_flash_attn == LLAMA_FLASH_ATTN_TYPE_ENABLED ? "on" : params.mtmd_flash_attn == LLAMA_FLASH_ATTN_TYPE_DISABLED ? "off" : "auto"});
     options.push_back({ "*",           "-mla,  --mla-use",              "enable MLA (default: %d)", params.mla_attn });
     options.push_back({ "*",           "-dsa,  --dsa",                  "enable sparse attention (GLM-DSA; MiniMax-M3 on the CPU backend; default: %s)", params.dsa ? "enabled" : "disabled" });
     options.push_back({ "*",           "-fidx,  --fused-indexer-topk",  "enable the fused indexer topk op (DSA only; default: %s)", params.fused_idx_topk ? "enabled" : "disabled" });
@@ -5963,6 +5982,7 @@ void yaml_dump_non_result_info(FILE * stream, const gpt_params & params, const l
     fprintf(stream, "scheduler_async: %s # default: false\n", params.scheduler_async ? "true" : "false");
     fprintf(stream, "ser: %d,%g # default: -1,0\n", params.min_experts, params.thresh_experts);
     fprintf(stream, "temp: %f # default: 0.8\n", sparams.temp);
+    fprintf(stream, "mtmd_flash_attn: %s # default: false\n", params.mtmd_flash_attn == LLAMA_FLASH_ATTN_TYPE_ENABLED ? "true" : params.mtmd_flash_attn == LLAMA_FLASH_ATTN_TYPE_DISABLED ? "false" : "auto");
 
     const std::vector<float> tensor_split_vector(params.tensor_split, params.tensor_split + llama_max_devices());
     yaml_dump_vector_float(stream, "tensor_split", tensor_split_vector);
