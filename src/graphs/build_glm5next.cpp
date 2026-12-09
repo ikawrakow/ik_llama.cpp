@@ -38,7 +38,7 @@ static ggml_tensor * glm5next_build_hc_pre(
     auto flat   = ggml_reshape_2d(ctx0, x, n_embd * hc, nt);
     auto normed = ggml_rms_norm(ctx0, flat, norm_rms_eps);
     cb(normed, "hc_pre", il);
-    auto mixes = ggml_mul_mat(ctx0, hc_fn, normed);
+    auto mixes = llm_build_context::llm_build_mm(llm.model, ctx0, hc_fn, normed);
     cb(mixes, "hc_pre_mixes", il);
 
     auto all = ggml_hc_pre(ctx0, mixes, hc_scale, hc_base, hc, hparams.dsv4_hc_sinkhorn_iters, hparams.dsv4_hc_eps, 0.0f);
@@ -86,11 +86,11 @@ static ggml_tensor * build_glm5next_dsa_top_k(
     }
 
     // ---- indexer key + gate (per token) ----
-    ggml_tensor * k = ggml_mul_mat(ctx0, layer.indexer_attn_k, cur);   // [d, n_tok]
+    ggml_tensor * k = llm_build_context::llm_build_mm(model, ctx0, layer.indexer_attn_k, cur);   // [d, n_tok]
     k = llm_build_context::llm_build_norm(ctx0, k, hparams, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, cb, il);
     cb(k, "dsa_indexer_k", il);
 
-    ggml_tensor * g = ggml_mul_mat(ctx0, layer.indexer_comp_wgate, cur);  // [d, n_tok]
+    ggml_tensor * g = llm_build_context::llm_build_mm(model, ctx0, layer.indexer_comp_wgate, cur);  // [d, n_tok]
     cb(g, "dsa_indexer_gate", il);
 
     // pack [key; gate] into one cache row: [2*d, n_tok]
@@ -138,12 +138,12 @@ static ggml_tensor * build_glm5next_dsa_top_k(
     cb(pooled, "dsa_indexer_k_pooled", il);
 
     // ---- indexer query (nope-only: no rope) ----
-    auto q = ggml_mul_mat(ctx0, layer.indexer_attn_q_b, qr);  // [d*nh, n_tok]
+    auto q = llm_build_context::llm_build_mm(model, ctx0, layer.indexer_attn_q_b, qr);  // [d*nh, n_tok]
     q = ggml_reshape_3d(ctx0, q, d, nh, n_tok);
     cb(q, "dsa_indexer_q", il);
 
     // relu(x*s) == s*relu(x) for s > 0, so both positive scalars fold into the weights
-    auto wts = ggml_mul_mat(ctx0, layer.indexer_proj, cur);  // [nh, n_tok]
+    auto wts = llm_build_context::llm_build_mm(model, ctx0, layer.indexer_proj, cur);  // [nh, n_tok]
     wts = ggml_scale(ctx0, wts, 1.0f / sqrtf(float(d * nh)));
     wts = ggml_reshape_3d(ctx0, wts, nh, 1, n_tok);
     cb(wts, "dsa_indexer_weights", il);
@@ -258,7 +258,7 @@ static ggml_tensor * build_glm5next_mla_attention(
     cb(cur, "attn_norm", il);
 
     // q = wq_b(wq_a(x)) → [n_head * head_dim, n_tokens]
-    auto qr = ggml_mul_mat(ctx0, layer.wq_a, cur);
+    auto qr = llm_build_context::llm_build_mm(model, ctx0, layer.wq_a, cur);
     cb(qr, "q_a", il);
     qr = llm_build_context::llm_build_norm(ctx0, qr, hparams, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, cb, il);
     cb(qr, "q_a_norm", il);
@@ -270,7 +270,7 @@ static ggml_tensor * build_glm5next_mla_attention(
         top_k = build_glm5next_dsa_top_k(llm, gf, il, cur, qr, pool_cells, pool_bias, tail_cells, ape_slots);
     }
 
-    auto q = ggml_mul_mat(ctx0, layer.wq_b, qr);
+    auto q = llm_build_context::llm_build_mm(model, ctx0, layer.wq_b, qr);
     cb(q, "q", il);
 
     // absorbed: Qcur = wk_b(permute(q)) → [kv_lora_rank, n_tokens, n_head]
@@ -280,7 +280,7 @@ static ggml_tensor * build_glm5next_mla_attention(
     cb(Qcur, "Qcur", il);
 
     // kv_cmpr = norm(wkv_a_mqa(x)) → [kv_lora_rank, n_tokens]
-    auto kv_cmpr = ggml_mul_mat(ctx0, layer.wkv_a_mqa, cur);
+    auto kv_cmpr = llm_build_context::llm_build_mm(model, ctx0, layer.wkv_a_mqa, cur);
     cb(kv_cmpr, "kv_a_mqa", il);
     kv_cmpr = llm_build_context::llm_build_norm(ctx0, kv_cmpr, hparams, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, cb, il);
     cb(kv_cmpr, "kv_compressed", il);

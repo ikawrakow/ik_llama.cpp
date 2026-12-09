@@ -116,10 +116,10 @@ static ggml_tensor * raon1_mla_attention(
     auto cur = llm_build_context::llm_build_norm(ctx0, inp, hparams, layer.attn_norm, nullptr, LLM_NORM_RMS, cb, il);
     cb(cur, "attn_norm", il);
 
-    auto qr = ggml_mul_mat(ctx0, layer.wq_a, cur);
+    auto qr = llm_build_context::llm_build_mm(model, ctx0, layer.wq_a, cur);
     qr = llm_build_context::llm_build_norm(ctx0, qr, hparams, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, cb, il);
 
-    auto q = ggml_mul_mat(ctx0, layer.wq_b, qr);
+    auto q = llm_build_context::llm_build_mm(model, ctx0, layer.wq_b, qr);
     q = ggml_reshape_3d(ctx0, q, head_k, n_head, n_tokens);
     q = ggml_permute(ctx0, q, 0, 2, 1, 3); // [head_k, n_tokens, n_head]
 
@@ -136,7 +136,7 @@ static ggml_tensor * raon1_mla_attention(
     }
     cb(Qcur, "Qcur", il);
 
-    auto kv = ggml_mul_mat(ctx0, layer.wkv_a_mqa, cur);      // [kv_lora + n_extra, n_tokens]
+    auto kv = llm_build_context::llm_build_mm(model, ctx0, layer.wkv_a_mqa, cur);      // [kv_lora + n_extra, n_tokens]
     auto latent = ggml_view_2d(ctx0, kv, kv_lora, n_tokens, kv->nb[1], 0);
     latent = llm_build_context::llm_build_norm(ctx0, latent, hparams, layer.attn_kv_a_norm,
             nullptr, LLM_NORM_RMS, cb, il);
@@ -175,7 +175,7 @@ static ggml_tensor * raon1_mla_attention(
         p.kq_scale = kq_scale;
 
         auto kqv = llm.build_mla_expanded_pp(p);
-        auto gate = ggml_mul_mat(ctx0, layer.attn_v_gate, cur);
+        auto gate = llm_build_context::llm_build_mm(model, ctx0, layer.attn_v_gate, cur);
         gate = ggml_reshape_2d(ctx0, gate, head_v * n_head, n_tokens);
         kqv = ggml_fused_mul_unary(ctx0, gate, kqv, GGML_UNARY_OP_SIGMOID);
         cur = llm_build_context::llm_build_lora_mm(lctx, ctx0, layer.wo, kqv);
@@ -213,7 +213,7 @@ static ggml_tensor * raon1_mla_attention(
         kqv = ggml_cont(ctx0, kqv);
     }
     kqv = ggml_reshape_2d(ctx0, kqv, head_v * n_head, n_tokens);
-    auto gate = ggml_mul_mat(ctx0, layer.attn_v_gate, cur);
+    auto gate = llm_build_context::llm_build_mm(model, ctx0, layer.attn_v_gate, cur);
     gate = ggml_reshape_2d(ctx0, gate, head_v * n_head, n_tokens);
     kqv = ggml_fused_mul_unary(ctx0, gate, kqv, GGML_UNARY_OP_SIGMOID);
     cb(kqv, "kqv_gated", il);

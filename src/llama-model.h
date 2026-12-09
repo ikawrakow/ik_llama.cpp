@@ -587,6 +587,7 @@ struct llama_model {
     std::unordered_map<const struct ggml_tensor *, nt_exact> nt_exact_map;
     const nt_exact * nt_exact_cols(const struct ggml_tensor * t) const {
         if (!t || nt_exact_map.empty()) return nullptr;
+        while (t->view_src && t->view_offs == 0 && ggml_are_same_shape(t, t->view_src)) t = t->view_src;
         auto it = nt_exact_map.find(t);
         return it == nt_exact_map.end() ? nullptr : &it->second;
     }

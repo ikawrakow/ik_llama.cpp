@@ -744,7 +744,7 @@ static ggml_tensor * build_hc_pre(
     auto flat = ggml_reshape_2d(ctx0, x, n_embd * hc, nt);
     auto normed = ggml_rms_norm(ctx0, flat, norm_rms_eps);
     cb(normed, "hc_pre", il);
-    auto mixes  = ggml_mul_mat(ctx0, hc_fn, normed);
+    auto mixes  = llm_build_context::llm_build_mm(llm.model, ctx0, hc_fn, normed);
     cb(mixes, "hc_pre_mixes", il);
 
     auto all = ggml_hc_pre(ctx0, mixes, hc_scale, hc_base, hc, hparams.dsv4_hc_sinkhorn_iters, hparams.dsv4_hc_eps, 0.0f);
