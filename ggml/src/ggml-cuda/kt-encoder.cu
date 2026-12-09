@@ -793,7 +793,7 @@ GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float
     }
     if (is_nt) {
         return type == GGML_TYPE_IQ3_NT ? ggml_cuda_quantize_nt3(device, src, dst, nrows, n_per_row, nslice, imatrix)
-                                        : ggml_cuda_quantize_nt(device, src, dst, nrows, n_per_row, nslice, imatrix);
+                                        : ggml_cuda_quantize_nt4(device, src, dst, nrows, n_per_row, nslice, imatrix);
     }
     const kt_codebook cb = kt_get_codebook(device, type);
 

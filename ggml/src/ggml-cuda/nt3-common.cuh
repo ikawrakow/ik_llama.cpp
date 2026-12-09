@@ -1,5 +1,5 @@
 #pragma once
-#include "nt-common.cuh"
+#include "nt4-common.cuh"
 
 static __device__ __constant__ uint32_t nt3_tab[4][2] = {
     { 0x192e2712, 0x1e013f22 },
@@ -31,8 +31,8 @@ static __device__ __forceinline__ void nt3_lab8(uint32_t s0, uint32_t s1, uint32
 
 template <int NW>
 static __device__ __forceinline__ void nt3_labels_w(const char * __restrict__ cx, int ncols, int kbx, int w0, uint32_t (&a)[2*NW], uint32_t (&b)[2*NW]) {
-    const uint32_t * lo32 = (const uint32_t *)(cx + nt_hdr(ncols));
-    const uint8_t  * hb   = (const uint8_t *)(cx + nt_hdr(ncols) + ncols/4);
+    const uint32_t * lo32 = (const uint32_t *)(cx + nt4_hdr(ncols));
+    const uint8_t  * hb   = (const uint8_t *)(cx + nt4_hdr(ncols) + ncols/4);
     const uint8_t  * m0   = hb + 16*kbx, * m1 = m0 + 8;
     const int wb = 8*kbx + w0;
     uint32_t hp0 = 0, hp1 = 0;
@@ -64,7 +64,7 @@ static __global__ void nt3_dequantize_block(const void * __restrict__ vx, dst_t 
     const int64_t row = g / nu, u = g - row*nu;
     const int kbx = (int)(u/2), t4 = (int)(u%2);
     const char * cx = (const char *)vx + row*row_size;
-    const float s = nt_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
+    const float s = nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
     uint32_t a[8], b[8];
     nt3_labels64(cx, (int)n_per_row, kbx, t4, a, b);
     dst_t * y = yy + row*n_per_row + 128*kbx + 32*t4;
@@ -88,10 +88,10 @@ template <int ncols_y, int rows, typename block_q8_1_t>
 static __device__ __forceinline__ void nt3_vec_dot_q8_1_multi(const void * __restrict__ vbq, const block_q8_1_t * __restrict__ y0, int stride_y,
         int kbx, int iqs, int ncols, float (&tmp)[ncols_y][rows], int i) {
     const char * cx = (const char *)vbq;
-    const nt_part p(iqs);
+    const nt4_part p(iqs);
     uint32_t lo[8], hi[8];
     nt3_labels64(cx, ncols, kbx, p.ia, lo, hi);
-    const float s = nt_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
+    const float s = nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
 #pragma unroll
     for (int j = 0; j < ncols_y; ++j) {
         const block_q8_1_t * bq = y0 + j*stride_y;
@@ -107,13 +107,13 @@ template <typename block_q8_1_t>
 static __device__ __forceinline__ void nt3_vec_dot_q8_1(const void * __restrict__ vbq, const block_q8_1_t * __restrict__ bq8_1,
         int kbx, int iqs, int ncols, float * result) {
     const char * cx = (const char *)vbq;
-    const nt_part p(iqs);
+    const nt4_part p(iqs);
     uint32_t lo[8], hi[8];
     nt3_labels64(cx, ncols, kbx, p.ia, lo, hi);
     const int * qa = (const int *)bq8_1[p.ia].qs, * qb = (const int *)bq8_1[p.ib].qs;
     int sa = 0, sb = 0;
 #pragma unroll
     for (int m = 0; m < 8; ++m) { sa = __dp4a((int)lo[m], qa[m], sa); sb = __dp4a((int)hi[m], qb[m], sb); }
-    const float s = nt_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
+    const float s = nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
     *result += s * (__low2float(bq8_1[p.ia].ds) * sa + __low2float(bq8_1[p.ib].ds) * sb);
 }

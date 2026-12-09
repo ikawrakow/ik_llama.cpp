@@ -38,7 +38,7 @@ template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinlin
             x_qs[i*(2*WARP_SIZE + 1)     + 32*chunk + 4*q + m + 16] = (int)b[m];
 #endif
         }
-        const float s = nt_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx0 + chunk]);
+        const float s = nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx0 + chunk]);
 #ifdef INT8_MMA_AVAILABLE
         x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + kqsx] = s;
 #else

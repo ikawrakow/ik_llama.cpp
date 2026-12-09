@@ -10,7 +10,7 @@
 #include "iqk_cuda_common.h"
 #include "mmvq-args.h"
 #include "unary.cuh"
-#include "nt-common.cuh"
+#include "nt4-common.cuh"
 #include "nt3-common.cuh"
 
 typedef void (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float *);
@@ -32,7 +32,7 @@ template <ggml_type type, vec_dot_q_cuda_t vec_dot_q_cuda>
 static __device__ __forceinline__ void iqk_mmvq_dot(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
         const int & kbx, const int & iqs, const int ncols_x, float * result) {
     if constexpr (type == GGML_TYPE_IQ4_NT) {
-        nt_vec_dot_q8_1(vbq, bq8_1, kbx, iqs, ncols_x, result);
+        nt4_vec_dot_q8_1(vbq, bq8_1, kbx, iqs, ncols_x, result);
     } else if constexpr (type == GGML_TYPE_IQ3_NT) {
         nt3_vec_dot_q8_1(vbq, bq8_1, kbx, iqs, ncols_x, result);
     } else {
@@ -92,7 +92,7 @@ static __device__ void iqk_mul_mat_vec_q_kernel(
                 nt3_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vx + min(row0 + i, nrows_x - 1)*row_size),
                         &y[kby], blocks_per_col_y, kbx, kqs, ncols_x, tmp, i);
                 else
-                nt_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vx + min(row0 + i, nrows_x - 1)*row_size),
+                nt4_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vx + min(row0 + i, nrows_x - 1)*row_size),
                         &y[kby], blocks_per_col_y, kbx, kqs, ncols_x, tmp, i);
             }
             continue;
@@ -212,9 +212,9 @@ static __device__ void iqk_fused_mul_mat_vec_q_kernel(
                 nt3_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vgate + (row0 + i)*row_size),
                         &y[kby], blocks_per_col_y, kbx, kqs, ncols_x, tmp_g, i);
                 } else {
-                nt_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vup + (row0 + i)*row_size),
+                nt4_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vup + (row0 + i)*row_size),
                         &y[kby], blocks_per_col_y, kbx, kqs, ncols_x, tmp_u, i);
-                nt_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vgate + (row0 + i)*row_size),
+                nt4_vec_dot_q8_1_multi<ncols_y, rows_per_cuda_block>((const void *)((const char *)vgate + (row0 + i)*row_size),
                         &y[kby], blocks_per_col_y, kbx, kqs, ncols_x, tmp_g, i);
                 }
             }

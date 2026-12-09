@@ -1306,22 +1306,22 @@ static void do_quantize_slabbed(int nthread, const ggml_tensor * tensor, ggml_ty
 static void estimate_imatrix_internal(const std::string & fname_inp,
         const llama_model_quantize_params * params, std::unordered_map<std::string, std::vector<float>> & new_imatrix);
 
-static std::string iq4nt_companion_name(const std::string & name, const char * suffix) {
+static std::string nt_companion_name(const std::string & name, const char * suffix) {
     const std::string w = ".weight";
     const std::string base = name.size() > w.size() && name.compare(name.size() - w.size(), w.size(), w) == 0 ? name.substr(0, name.size() - w.size()) : name;
     return base + suffix;
 }
 
-static void iq4nt_exact_values(ggml_type type, const ggml_tensor * tensor, const float * f32_data, const char * qdata, const float * imatrix, int nthread,
+static void nt_exact_values(ggml_type type, const ggml_tensor * tensor, const float * f32_data, const char * qdata, const float * imatrix, int nthread,
         std::vector<int32_t> & cols, std::vector<ggml_bf16_t> & vals) {
     GGML_ASSERT(imatrix && tensor->ne[3] == 1);
     const int64_t K = tensor->ne[0], nr = tensor->ne[1], nm = tensor->ne[2];
     int32_t probe[16];
-    const int k = iqk_iq4_nt_exact_columns(imatrix, K, probe);
+    const int k = iqk_nt_exact_columns(imatrix, K, probe);
     GGML_ASSERT(k > 0 && k <= 16);
     cols.resize(k*nm);
     vals.resize(nr*k*nm);
-    for (int64_t m = 0; m < nm; ++m) GGML_ASSERT(iqk_iq4_nt_exact_columns(imatrix + m*K, K, cols.data() + m*k) == k);
+    for (int64_t m = 0; m < nm; ++m) GGML_ASSERT(iqk_nt_exact_columns(imatrix + m*K, K, cols.data() + m*k) == k);
     GGML_ASSERT(type == GGML_TYPE_IQ4_NT || type == GGML_TYPE_IQ3_NT);
     const size_t rs = ggml_row_size(type, K);
     std::atomic<int64_t> next{0};
@@ -1928,12 +1928,12 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
                 ctx_nt = ggml_init(ip);
             }
             int32_t probe[16];
-            const int k = iqk_iq4_nt_exact_columns(find_imatrix_data(ggml_get_name(tensor), tensor->ne[0]*tensor->ne[2], imatrix_data),
+            const int k = iqk_nt_exact_columns(find_imatrix_data(ggml_get_name(tensor), tensor->ne[0]*tensor->ne[2], imatrix_data),
                     tensor->ne[0], probe);
             plan[i].nt_cols = ggml_new_tensor_2d(ctx_nt, GGML_TYPE_I32, k, tensor->ne[2]);
             plan[i].nt_vals = ggml_new_tensor_3d(ctx_nt, GGML_TYPE_BF16, tensor->ne[1], k, tensor->ne[2]);
-            ggml_set_name(plan[i].nt_cols, iq4nt_companion_name(ggml_get_name(tensor), ".nt_cols").c_str());
-            ggml_set_name(plan[i].nt_vals, iq4nt_companion_name(ggml_get_name(tensor), ".nt_vals").c_str());
+            ggml_set_name(plan[i].nt_cols, nt_companion_name(ggml_get_name(tensor), ".nt_cols").c_str());
+            ggml_set_name(plan[i].nt_vals, nt_companion_name(ggml_get_name(tensor), ".nt_vals").c_str());
         }
         if (plan[i].quantize || !keeps || params->partial_requant) continue;
         const std::string name = ggml_get_name(tensor);
@@ -2247,7 +2247,7 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
                             new_size, chunk_size_multiplier, params);
                     if (plan[i].nt_cols) {
                         GGML_ASSERT(new_type == plan[i].new_type && "NT companion tensors planned, but the type changed");
-                        iq4nt_exact_values(new_type, tensor, f32_data, (const char *)new_data, imatrix, nthread, nt_cols_buf, nt_vals_buf);
+                        nt_exact_values(new_type, tensor, f32_data, (const char *)new_data, imatrix, nthread, nt_cols_buf, nt_vals_buf);
                         nt_done = true;
                     }
                 }

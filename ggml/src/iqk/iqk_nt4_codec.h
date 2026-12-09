@@ -10,7 +10,7 @@
 #include <immintrin.h>
 #endif
 
-namespace iqk_nt {
+namespace iqk_nt4 {
 
 constexpr int kNx     = 4;
 constexpr int kBlock  = 128;

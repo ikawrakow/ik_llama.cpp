@@ -1,4 +1,4 @@
-#include "nt-common.cuh"
+#include "nt4-common.cuh"
 #include "nt3-common.cuh"
 //
 // Copyright (C) 2023-2024 The ggml authors
@@ -2143,7 +2143,7 @@ template<typename dst_t>
 static void dequantize_row_iq4_nt_cuda(const void * vx, dst_t * y, const int64_t nrows, const int64_t n_per_row, cudaStream_t stream) {
     const int64_t row_size = ggml_row_size(GGML_TYPE_IQ4_NT, n_per_row);
     const int64_t nunits = nrows * (n_per_row / 128);
-    nt_dequantize_block<<<(nunits + 1)/2, 32, 0, stream>>>(vx, y, n_per_row, row_size, nunits);
+    nt4_dequantize_block<<<(nunits + 1)/2, 32, 0, stream>>>(vx, y, n_per_row, row_size, nunits);
 }
 
 template<typename dst_t>

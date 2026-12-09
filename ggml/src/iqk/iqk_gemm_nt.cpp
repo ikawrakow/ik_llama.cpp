@@ -9,7 +9,7 @@
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
 
-#include "iqk_nt_codec.h"
+#include "iqk_nt4_codec.h"
 #include "iqk_nt3_codec.h"
 
 #include "iqk_mul_mat.h"
@@ -86,9 +86,9 @@ namespace {
 
 template <int nrc_y>
 void mul_mat_iq4_nt_q8_k128(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
-    GGML_ASSERT(n%iqk_nt::kBlock == 0);
-    constexpr int kOff = iqk_nt::kTableMax;
-    const int nb = n/iqk_nt::kBlock;
+    GGML_ASSERT(n%iqk_nt4::kBlock == 0);
+    constexpr int kOff = iqk_nt4::kTableMax;
+    const int nb = n/iqk_nt4::kBlock;
     const int nb16 = (nb + 15) & ~15;
 
     const block_q8_K128 * y[nrc_y];
@@ -107,13 +107,13 @@ void mul_mat_iq4_nt_q8_k128(int n, const void * vx, size_t bx, const DataInfo& i
         }
     }
 
-    const iqk_nt::LabelsAvx512 L(kOff);
+    const iqk_nt4::LabelsAvx512 L(kOff);
 
     constexpr int kPf = 16;
     for (int ix = 0; ix < nrc_x; ++ix) {
-        const auto r = iqk_nt::row_view((const char *)vx + ix*bx, n);
+        const auto r = iqk_nt4::row_view((const char *)vx + ix*bx, n);
         if (ix + 1 < nrc_x) {
-            const auto rn = iqk_nt::row_view((const char *)vx + (ix + 1)*bx, n);
+            const auto rn = iqk_nt4::row_view((const char *)vx + (ix + 1)*bx, n);
             _mm_prefetch((const char *)rn.q, _MM_HINT_T0);
             for (int k = 0; k < 64*kPf; k += 64) _mm_prefetch((const char *)rn.qs + k, _MM_HINT_T0);
         }
@@ -330,7 +330,7 @@ void mul_mat_q8_k128_r16_q8_k128(int n, const void * vx, size_t bx, const DataIn
 
 bool iqk_set_kernels_nt(int ne00, int typeA, int typeB, std::array<mul_mat_t, IQK_MAX_NY>& kernels, mul_mat_t& func16) {
     func16 = nullptr;
-    if (ne00%iqk_nt::kBlock != 0 || ggml_type(typeB) != GGML_TYPE_Q8_K128) return false;
+    if (ne00%iqk_nt4::kBlock != 0 || ggml_type(typeB) != GGML_TYPE_Q8_K128) return false;
     if (ggml_type(typeA) == GGML_TYPE_IQ4_NT) {
         IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq4_nt_q8_k128, kernels);
         return true;
@@ -378,17 +378,17 @@ bool iqk_convert_nt3_q8_k128_r16(int n, const void * vx, size_t bx, void * vy, i
     return true;
 }
 
-bool iqk_convert_nt_q8_k128_r16(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
-    GGML_ASSERT(n%iqk_nt::kBlock == 0);
+bool iqk_convert_nt4_q8_k128_r16(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    GGML_ASSERT(n%iqk_nt4::kBlock == 0);
     GGML_ASSERT(nrc_x%16 == 0);
-    const int nb = n/iqk_nt::kBlock;
+    const int nb = n/iqk_nt4::kBlock;
     block_q8_k128_r16 * y = (block_q8_k128_r16 *)vy;
-    const iqk_nt::LabelsAvx512 L(0);
+    const iqk_nt4::LabelsAvx512 L(0);
     __m256i stage[64];
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    iqk_nt::RowView r[16];
+    iqk_nt4::RowView r[16];
     for (int ix = 0; ix < nrc_x; ix += 16) {
-        for (int k = 0; k < 16; ++k) r[k] = iqk_nt::row_view((const char *)vx + (ix + k)*bx, n);
+        for (int k = 0; k < 16; ++k) r[k] = iqk_nt4::row_view((const char *)vx + (ix + k)*bx, n);
         for (int i = 0; i < nb; ++i) {
             for (int k = 0; k < 16; ++k) {
                 __m512i ve, vo;
@@ -397,7 +397,7 @@ bool iqk_convert_nt_q8_k128_r16(int n, const void * vx, size_t bx, void * vy, in
                 stage[16*1 + k] = _mm256_permutevar8x32_epi32(_mm512_extracti64x4_epi64(ve, 1), perm);
                 stage[16*2 + k] = _mm256_permutevar8x32_epi32(_mm512_castsi512_si256(vo), perm);
                 stage[16*3 + k] = _mm256_permutevar8x32_epi32(_mm512_extracti64x4_epi64(vo, 1), perm);
-                y[i].d[k] = iqk_nt::block_scale(r[k].d, r[k].q[i]);
+                y[i].d[k] = iqk_nt4::block_scale(r[k].d, r[k].q[i]);
             }
             transpose_xor128(stage, y[i].qs);
         }
@@ -412,8 +412,8 @@ namespace {
 
 template <int nrc_y>
 void mul_mat_iq4_nt_q8_k128(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
-    GGML_ASSERT(n%iqk_nt::kBlock == 0);
-    const int nb = n/iqk_nt::kBlock;
+    GGML_ASSERT(n%iqk_nt4::kBlock == 0);
+    const int nb = n/iqk_nt4::kBlock;
 
     const block_q8_K128 * y[nrc_y];
     for (int iy = 0; iy < nrc_y; ++iy) y[iy] = (const block_q8_K128 *)info.src1_row(iy);
@@ -423,11 +423,11 @@ void mul_mat_iq4_nt_q8_k128(int n, const void * vx, size_t bx, const DataInfo& i
     float * dy = buffer.data(), * fy = dy + nrc_y*nb;
     for (int iy = 0; iy < nrc_y; ++iy) for (int ib = 0; ib < nb; ++ib) dy[iy*nb + ib] = y[iy][ib].d;
 
-    const iqk_nt::LabelsAvx2 L;
+    const iqk_nt4::LabelsAvx2 L;
     const __m256i ones = _mm256_set1_epi16(1);
 
     for (int ix = 0; ix < nrc_x; ++ix) {
-        const auto r = iqk_nt::row_view((const char *)vx + ix*bx, n);
+        const auto r = iqk_nt4::row_view((const char *)vx + ix*bx, n);
         const float dr = r.d*(1.f/255);
         {
             const __m256 vdr = _mm256_set1_ps(dr);
@@ -586,7 +586,7 @@ inline void transpose_8x8_xor128(const __m256i * r, int8_t * out) {
 
 bool iqk_set_kernels_nt(int ne00, int typeA, int typeB, std::array<mul_mat_t, IQK_MAX_NY>& kernels, mul_mat_t& func16) {
     func16 = nullptr;
-    if (ne00%iqk_nt::kBlock != 0 || ggml_type(typeB) != GGML_TYPE_Q8_K128) return false;
+    if (ne00%iqk_nt4::kBlock != 0 || ggml_type(typeB) != GGML_TYPE_Q8_K128) return false;
     if (ggml_type(typeA) == GGML_TYPE_IQ4_NT) {
         IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq4_nt_q8_k128, kernels);
         return true;
@@ -602,20 +602,20 @@ bool iqk_set_kernels_nt(int ne00, int typeA, int typeB, std::array<mul_mat_t, IQ
     return false;
 }
 
-bool iqk_convert_nt_q8_k128_r16(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
-    GGML_ASSERT(n%iqk_nt::kBlock == 0);
+bool iqk_convert_nt4_q8_k128_r16(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    GGML_ASSERT(n%iqk_nt4::kBlock == 0);
     GGML_ASSERT(nrc_x%16 == 0);
-    const int nb = n/iqk_nt::kBlock;
+    const int nb = n/iqk_nt4::kBlock;
     block_q8_k128_r16 * y = (block_q8_k128_r16 *)vy;
-    const iqk_nt::LabelsAvx2 L;
+    const iqk_nt4::LabelsAvx2 L;
     __m256i v[16][4], r[8];
-    iqk_nt::RowView rv[16];
+    iqk_nt4::RowView rv[16];
     for (int ix = 0; ix < nrc_x; ix += 16) {
-        for (int k = 0; k < 16; ++k) rv[k] = iqk_nt::row_view((const char *)vx + (ix + k)*bx, n);
+        for (int k = 0; k < 16; ++k) rv[k] = iqk_nt4::row_view((const char *)vx + (ix + k)*bx, n);
         for (int i = 0; i < nb; ++i) {
             for (int k = 0; k < 16; ++k) {
                 L.labels(rv[k].qs + 64*i, v[k]);
-                y[i].d[k] = iqk_nt::block_scale(rv[k].d, rv[k].q[i]);
+                y[i].d[k] = iqk_nt4::block_scale(rv[k].d, rv[k].q[i]);
             }
             for (int h = 0; h < 2; ++h) {
                 for (int c = 0; c < 4; ++c) {
@@ -667,7 +667,7 @@ bool iqk_set_kernels_nt(int, int, int, std::array<mul_mat_t, IQK_MAX_NY>&, mul_m
     return false;
 }
 
-bool iqk_convert_nt_q8_k128_r16(int, const void *, size_t, void *, int) {
+bool iqk_convert_nt4_q8_k128_r16(int, const void *, size_t, void *, int) {
     return false;
 }
 

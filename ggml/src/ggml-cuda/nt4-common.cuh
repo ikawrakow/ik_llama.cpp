@@ -5,32 +5,32 @@
 #include <stdint.h>
 #include <type_traits>
 
-static __device__ __constant__ uint32_t nt_tab[4][2] = {
+static __device__ __constant__ uint32_t nt4_tab[4][2] = {
     { 0x131e2722, 0x2d3f0119 },
     { 0x1322193f, 0x2d011e27 },
     { 0x01131922, 0x2d271e3f },
     { 0x3f22272d, 0x0113191e },
 };
 
-static __device__ __forceinline__ int nt_hdr(int ncols) { return ((4 + ncols/128 + 2 + 3)/4)*4; }
+static __device__ __forceinline__ int nt4_hdr(int ncols) { return ((4 + ncols/128 + 2 + 3)/4)*4; }
 
-static __device__ __forceinline__ uint32_t nt_nibadd(uint32_t x, uint32_t y) {
+static __device__ __forceinline__ uint32_t nt4_nibadd(uint32_t x, uint32_t y) {
     return ((x & 0x77777777) + (y & 0x77777777)) ^ ((x ^ y) & 0x88888888);
 }
 
-static __device__ __forceinline__ void nt_labels8(uint32_t prev, uint32_t cur, uint32_t & lo, uint32_t & hi) {
+static __device__ __forceinline__ void nt4_labels8(uint32_t prev, uint32_t cur, uint32_t & lo, uint32_t & hi) {
     const uint32_t Z1 = __funnelshift_r(prev, cur, 28), Z2 = __funnelshift_r(prev, cur, 24), Z3 = __funnelshift_r(prev, cur, 20);
-    const uint32_t S03 = nt_nibadd(cur, Z3);
-    const uint32_t i0 = (cur & 0x77777777) + (Z2 & 0x77777777), i1 = S03, i2 = nt_nibadd(S03, Z1) >> 1, i3 = nt_nibadd(S03, Z2) >> 1;
-    const uint32_t s3 = __byte_perm(nt_tab[0][0], nt_tab[0][1], i0) + __byte_perm(nt_tab[1][0], nt_tab[1][1], i1)
-                      + __byte_perm(nt_tab[2][0], nt_tab[2][1], i2) + __byte_perm(nt_tab[3][0], nt_tab[3][1], i3);
-    const uint32_t s4 = __byte_perm(nt_tab[0][0], nt_tab[0][1], i0 >> 16) + __byte_perm(nt_tab[1][0], nt_tab[1][1], i1 >> 16)
-                      + __byte_perm(nt_tab[2][0], nt_tab[2][1], i2 >> 16) + __byte_perm(nt_tab[3][0], nt_tab[3][1], i3 >> 16);
+    const uint32_t S03 = nt4_nibadd(cur, Z3);
+    const uint32_t i0 = (cur & 0x77777777) + (Z2 & 0x77777777), i1 = S03, i2 = nt4_nibadd(S03, Z1) >> 1, i3 = nt4_nibadd(S03, Z2) >> 1;
+    const uint32_t s3 = __byte_perm(nt4_tab[0][0], nt4_tab[0][1], i0) + __byte_perm(nt4_tab[1][0], nt4_tab[1][1], i1)
+                      + __byte_perm(nt4_tab[2][0], nt4_tab[2][1], i2) + __byte_perm(nt4_tab[3][0], nt4_tab[3][1], i3);
+    const uint32_t s4 = __byte_perm(nt4_tab[0][0], nt4_tab[0][1], i0 >> 16) + __byte_perm(nt4_tab[1][0], nt4_tab[1][1], i1 >> 16)
+                      + __byte_perm(nt4_tab[2][0], nt4_tab[2][1], i2 >> 16) + __byte_perm(nt4_tab[3][0], nt4_tab[3][1], i3 >> 16);
     lo = __byte_perm(s3, s4, 0x6420) ^ 0x80808080;
     hi = __byte_perm(s3, s4, 0x7531) ^ 0x80808080;
 }
 
-static __device__ __constant__ float nt_q255[256] = {
+static __device__ __constant__ float nt4_q255[256] = {
     0.000000000e+00f, 3.921568859e-03f, 7.843137719e-03f, 1.176470611e-02f, 1.568627544e-02f, 1.960784383e-02f, 2.352941222e-02f, 2.745098062e-02f,
     3.137255087e-02f, 3.529411927e-02f, 3.921568766e-02f, 4.313725606e-02f, 4.705882445e-02f, 5.098039284e-02f, 5.490196124e-02f, 5.882352963e-02f,
     6.274510175e-02f, 6.666667014e-02f, 7.058823854e-02f, 7.450980693e-02f, 7.843137532e-02f, 8.235294372e-02f, 8.627451211e-02f, 9.019608051e-02f,
@@ -65,10 +65,10 @@ static __device__ __constant__ float nt_q255[256] = {
     9.725490212e-01f, 9.764705896e-01f, 9.803921580e-01f, 9.843137264e-01f, 9.882352948e-01f, 9.921568632e-01f, 9.960784316e-01f, 1.000000000e+00f,
 };
 
-static __device__ __forceinline__ float nt_block_scale(float d, int q) { return __fmul_rn(d, nt_q255[q]); }
+static __device__ __forceinline__ float nt4_block_scale(float d, int q) { return __fmul_rn(d, nt4_q255[q]); }
 
 template <typename dst_t>
-static __global__ void nt_dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t n_per_row, int64_t row_size, int64_t nunits) {
+static __global__ void nt4_dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t n_per_row, int64_t row_size, int64_t nunits) {
     const int64_t g = (int64_t)blockIdx.x*2 + threadIdx.x/16;
     if (g >= nunits) return;
     const int64_t nbr = n_per_row/128;
@@ -76,11 +76,11 @@ static __global__ void nt_dequantize_block(const void * __restrict__ vx, dst_t *
     const int64_t ib  = g - row*nbr;
     const char * cx = (const char *)vx + row*row_size;
     const float d = *(const float *)cx;
-    const float s = nt_block_scale(d, ((const uint8_t *)cx)[4 + ib]);
-    const uint32_t * q32 = (const uint32_t *)(cx + nt_hdr((int)n_per_row) + 64*ib);
+    const float s = nt4_block_scale(d, ((const uint8_t *)cx)[4 + ib]);
+    const uint32_t * q32 = (const uint32_t *)(cx + nt4_hdr((int)n_per_row) + 64*ib);
     const int w = threadIdx.x%16, j = 4*w;
     uint32_t lo, hi;
-    nt_labels8(q32[w - 1], q32[w], lo, hi);
+    nt4_labels8(q32[w - 1], q32[w], lo, hi);
     const int c0 = (int)(128*ib) + j;
     float v[8];
 #pragma unroll
@@ -101,25 +101,25 @@ static __global__ void nt_dequantize_block(const void * __restrict__ vx, dst_t *
     }
 }
 
-struct nt_part {
+struct nt4_part {
     int wb, ia, ib;
-    __device__ __forceinline__ nt_part(int iqs) {
+    __device__ __forceinline__ nt4_part(int iqs) {
         const int j0 = (iqs/8)*32;
         wb = j0/4; ia = j0/32; ib = ia + 2;
     }
 };
 
 template <int ncols_y, int rows, typename block_q8_1_t>
-static __device__ __forceinline__ void nt_vec_dot_q8_1_multi(const void * __restrict__ vbq, const block_q8_1_t * __restrict__ y0, int stride_y,
+static __device__ __forceinline__ void nt4_vec_dot_q8_1_multi(const void * __restrict__ vbq, const block_q8_1_t * __restrict__ y0, int stride_y,
         int kbx, int iqs, int ncols, float (&tmp)[ncols_y][rows], int i) {
     const char * cx = (const char *)vbq;
-    const nt_part p(iqs);
-    const uint32_t * q32 = (const uint32_t *)(cx + nt_hdr(ncols) + 64*kbx);
+    const nt4_part p(iqs);
+    const uint32_t * q32 = (const uint32_t *)(cx + nt4_hdr(ncols) + 64*kbx);
     uint32_t lo[8], hi[8];
     uint32_t prev = q32[p.wb - 1];
 #pragma unroll
-    for (int m = 0; m < 8; ++m) { const uint32_t cur = q32[p.wb + m]; nt_labels8(prev, cur, lo[m], hi[m]); prev = cur; }
-    const float s = nt_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
+    for (int m = 0; m < 8; ++m) { const uint32_t cur = q32[p.wb + m]; nt4_labels8(prev, cur, lo[m], hi[m]); prev = cur; }
+    const float s = nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
 #pragma unroll
     for (int j = 0; j < ncols_y; ++j) {
         const block_q8_1_t * bq = y0 + j*stride_y;
@@ -132,11 +132,11 @@ static __device__ __forceinline__ void nt_vec_dot_q8_1_multi(const void * __rest
 }
 
 template <typename block_q8_1_t>
-static __device__ __forceinline__ void nt_vec_dot_q8_1(const void * __restrict__ vbq, const block_q8_1_t * __restrict__ bq8_1,
+static __device__ __forceinline__ void nt4_vec_dot_q8_1(const void * __restrict__ vbq, const block_q8_1_t * __restrict__ bq8_1,
         int kbx, int iqs, int ncols, float * result) {
     const char * cx = (const char *)vbq;
-    const nt_part p(iqs);
-    const uint32_t * q32 = (const uint32_t *)(cx + nt_hdr(ncols) + 64*kbx);
+    const nt4_part p(iqs);
+    const uint32_t * q32 = (const uint32_t *)(cx + nt4_hdr(ncols) + 64*kbx);
     const int * qa = (const int *)bq8_1[p.ia].qs, * qb = (const int *)bq8_1[p.ib].qs;
     int sa = 0, sb = 0;
     uint32_t prev = q32[p.wb - 1];
@@ -144,10 +144,10 @@ static __device__ __forceinline__ void nt_vec_dot_q8_1(const void * __restrict__
     for (int m = 0; m < 8; ++m) {
         const uint32_t cur = q32[p.wb + m];
         uint32_t lo, hi;
-        nt_labels8(prev, cur, lo, hi);
+        nt4_labels8(prev, cur, lo, hi);
         sa = __dp4a((int)lo, qa[m], sa); sb = __dp4a((int)hi, qb[m], sb);
         prev = cur;
     }
-    const float s = nt_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
+    const float s = nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
     *result += s * (__low2float(bq8_1[p.ia].ds) * sa + __low2float(bq8_1[p.ib].ds) * sb);
 }

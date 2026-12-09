@@ -526,7 +526,7 @@ bool iqk_convert_repack(int typeA, int n, const void * vx, size_t bx, void * vy,
 
     switch (typeA) {
         case GGML_TYPE_IQ4_NT:
-            return iqk_convert_nt_q8_k128_r16(n, vx, bx, vy, nrc_x);
+            return iqk_convert_nt4_q8_k128_r16(n, vx, bx, vy, nrc_x);
         case GGML_TYPE_IQ3_NT:
             return iqk_convert_nt3_q8_k128_r16(n, vx, bx, vy, nrc_x);
         //case GGML_TYPE_F16:

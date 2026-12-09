@@ -1,7 +1,7 @@
 #pragma once
 #include "common.cuh"
 #include "mmvq-args.h"
-#include "nt-common.cuh"
+#include "nt4-common.cuh"
 #include "nt3-common.cuh"
 
 struct nt_ycol {
@@ -27,18 +27,18 @@ static __device__ __forceinline__ float nt_dot64(const char * __restrict__ cx, c
 #pragma unroll
         for (int m = 0; m < 8; ++m) { sa = __dp4a((int)lo[m], qa[m], sa); sb = __dp4a((int)hi[m], qb[m], sb); }
     } else {
-    const uint32_t * q32 = (const uint32_t *)(cx + nt_hdr(ncols) + 64*kbx);
+    const uint32_t * q32 = (const uint32_t *)(cx + nt4_hdr(ncols) + 64*kbx);
     uint32_t prev = q32[wb - 1];
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
         const uint32_t cur = q32[wb + m];
         uint32_t lo, hi;
-        nt_labels8(prev, cur, lo, hi);
+        nt4_labels8(prev, cur, lo, hi);
         sa = __dp4a((int)lo, qa[m], sa); sb = __dp4a((int)hi, qb[m], sb);
         prev = cur;
     }
     }
-    return nt_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]) * (__low2float(y[ia].ds) * sa + __low2float(y[ib].ds) * sb);
+    return nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]) * (__low2float(y[ia].ds) * sa + __low2float(y[ib].ds) * sb);
 }
 
 template <ggml_type T, int NW, bool FUSED, bool DUAL = false, bool R2 = false>
@@ -157,12 +157,12 @@ static __device__ __forceinline__ void nt_dot64_n(const char * __restrict__ cx, 
     if constexpr (T == GGML_TYPE_IQ3_NT) {
         nt3_labels64(cx, ncols, kbx, t4, lo, hi);
     } else {
-    const uint32_t * q32 = (const uint32_t *)(cx + nt_hdr(ncols) + 64*kbx);
+    const uint32_t * q32 = (const uint32_t *)(cx + nt4_hdr(ncols) + 64*kbx);
     uint32_t prev = q32[wb - 1];
 #pragma unroll
-    for (int m = 0; m < 8; ++m) { const uint32_t cur = q32[wb + m]; nt_labels8(prev, cur, lo[m], hi[m]); prev = cur; }
+    for (int m = 0; m < 8; ++m) { const uint32_t cur = q32[wb + m]; nt4_labels8(prev, cur, lo[m], hi[m]); prev = cur; }
     }
-    const float d = nt_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
+    const float d = nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]);
 #pragma unroll
     for (int j = 0; j < NC; ++j) {
         const nt_ycol y(ybase + j*nt_ycol_bytes(np), np);

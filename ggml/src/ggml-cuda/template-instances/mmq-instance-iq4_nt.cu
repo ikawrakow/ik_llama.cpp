@@ -1,5 +1,5 @@
 #include "../mmq.cuh"
-#include "../nt-common.cuh"
+#include "../nt4-common.cuh"
 
 template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinline__ void load_tiles_iq4_nt(
     const char * __restrict__ x, int * __restrict__ x_tile, const int & kbx0, const int & i_max, const int & stride, int blocks_per_ne00) {
@@ -14,7 +14,7 @@ template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinlin
 #endif
 
     const int kqsx = threadIdx.x / 4;
-    const int hdr = nt_hdr(128*blocks_per_ne00);
+    const int hdr = nt4_hdr(128*blocks_per_ne00);
     const int chunk = kqsx/4, w0 = 4*(kqsx%4);
 
 #pragma unroll
@@ -32,7 +32,7 @@ template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinlin
         for (int m = 0; m < 4; ++m) {
             const uint32_t cur = q32[w0 + m];
             uint32_t lo, hi;
-            nt_labels8(prev, cur, lo, hi);
+            nt4_labels8(prev, cur, lo, hi);
             prev = cur;
 #ifdef INT8_MMA_AVAILABLE
             x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + 32*chunk + w0 + m +  0] = (int)lo;
@@ -42,7 +42,7 @@ template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinlin
             x_qs[i*(2*WARP_SIZE + 1)     + 32*chunk + w0 + m + 16] = (int)hi;
 #endif
         }
-        const float s = nt_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx0 + chunk]);
+        const float s = nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx0 + chunk]);
 #ifdef INT8_MMA_AVAILABLE
         x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + kqsx] = s;
 #else

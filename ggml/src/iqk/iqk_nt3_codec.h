@@ -1,14 +1,14 @@
 #pragma once
 
-#include "iqk_nt_codec.h"
+#include "iqk_nt4_codec.h"
 
 namespace iqk_nt3 {
 
-constexpr int kNx    = iqk_nt::kNx;
+constexpr int kNx    = iqk_nt4::kNx;
 constexpr int kBlock = 128;
 constexpr int kChunk = 128;
 constexpr size_t kStates = 4096;
-static_assert(kBlock == iqk_nt::kBlock, "IQ3_NT shares IQ4_NT's row header");
+static_assert(kBlock == iqk_nt4::kBlock, "IQ3_NT shares IQ4_NT's row header");
 
 static const int8_t kTables[4][8] = {
     { -14,   7,  14,  -7,   2,  31, -31,  -2 },
@@ -23,7 +23,7 @@ static inline int label(int s0, int s1, int s2, int s3, int s4) {
     return kTables[0][(s0 + s1 + s2 + s4) & 7] + kTables[1][(s0 + s3 + s4) & 7] + kTables[2][(s0 + s1 + s3 + s4) & 7] + kTables[3][(s0 + s1 + s2 + s3 + s4) & 7];
 }
 
-static inline size_t header_size(int64_t K) { return iqk_nt::header_size(K); }
+static inline size_t header_size(int64_t K) { return iqk_nt4::header_size(K); }
 static inline size_t row_size(int64_t K)    { return header_size(K) + 3*K/8; }
 
 static inline int stream_column(int t) { return (t/kChunk)*kChunk + 64*(t%2) + (t%kChunk)/2; }
@@ -55,7 +55,7 @@ static inline void pack_symbols(const uint8_t * sym, int64_t K, uint8_t * planes
     }
 }
 
-static inline float block_scale(float d, int q) { return iqk_nt::block_scale(d, q); }
+static inline float block_scale(float d, int q) { return iqk_nt4::block_scale(d, q); }
 
 static inline void decode_row(const void * row, float * y, int64_t K) {
     const RowView r = row_view(row, K);
@@ -160,7 +160,7 @@ struct Labels {
 };
 static inline const Labels & labels() { static const Labels L; return L; }
 
-using Work = iqk_nt::Work;
+using Work = iqk_nt4::Work;
 
 #ifdef __AVX512F__
 static inline void transpose8(const float * in, float * out) {
@@ -283,7 +283,7 @@ static inline void enc_finish(const Labels & L, const float * x, const float * w
         if (den > 0 && num != 0) st.s[b] = float(num/den);
         st.vnum[b] = num; st.vden[b] = den;
     }
-    float d; iqk_nt::quantize_scales(st.s.data(), st.vnum.data(), st.vden.data(), nb, d, st.qs8.data());
+    float d; iqk_nt4::quantize_scales(st.s.data(), st.vnum.data(), st.vden.data(), nb, d, st.qs8.data());
     double E = 0;
     for (int b = 0; b < nb; ++b) {
         const int j0 = b*sb, j1 = (b+1)*sb;
