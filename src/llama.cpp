@@ -4462,6 +4462,15 @@ static void llm_fold_dory_scales(llama_model & model) {
             else if (tc.kind == ABS_SCALE) vals[i] = std::fabs(vals[i]);
         }
 
+        // Switch to F32 BEFORE any write: the device branch below calls
+        // ggml_backend_tensor_set(), whose bounds check uses ggml_nbytes(t) --
+        // still the original (e.g. BF16) size until type/nb are updated.
+        t->type  = GGML_TYPE_F32;
+        t->nb[0] = sizeof(float);
+        for (int j = 1; j < GGML_MAX_DIMS; ++j) {
+            t->nb[j] = t->nb[j-1]*t->ne[j-1];
+        }
+
         if (ggml_backend_buffer_is_host(t->buffer)) {
             std::memcpy(host_ptr, vals.data(), n*sizeof(float));
             t->data = host_ptr;
@@ -4479,11 +4488,6 @@ static void llm_fold_dory_scales(llama_model & model) {
             t->buffer = buf;
             t->data   = ggml_backend_buffer_get_base(buf);
             ggml_backend_tensor_set(t, vals.data(), 0, n*sizeof(float));
-        }
-        t->type  = GGML_TYPE_F32;
-        t->nb[0] = sizeof(float);
-        for (int j = 1; j < GGML_MAX_DIMS; ++j) {
-            t->nb[j] = t->nb[j-1]*t->ne[j-1];
         }
     }
     LLAMA_LOG_INFO("============ %s: folded constant nGPT rescales into %zu vectors (now F32)\n",
