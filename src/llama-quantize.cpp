@@ -1345,6 +1345,33 @@ static void nt_exact_values(ggml_type type, const ggml_tensor * tensor, const fl
     for (auto & t : th) t.join();
 }
 
+static std::vector<uint8_t> nt_read_tensor(llama_model_loader & ml, int i) {
+    const auto * w = ml.get_weight(i);
+    std::vector<uint8_t> data(ggml_nbytes(w->tensor));
+    ml.files.at(w->idx)->seek(w->offs, SEEK_SET);
+    ml.files.at(w->idx)->read_raw(data.data(), data.size());
+    return data;
+}
+
+static void nt_restore_exact_values(llama_model_loader & ml, int i_cols, int i_vals, const ggml_tensor * tensor, float * f32_data) {
+    const ggml_tensor * vt = ml.get_weight(i_vals)->tensor;
+    const int64_t K = tensor->ne[0], nr = tensor->ne[1], nm = tensor->ne[2], k = vt->ne[1];
+    const auto cols = nt_read_tensor(ml, i_cols);
+    const auto vals = nt_read_tensor(ml, i_vals);
+    const int32_t * c = (const int32_t *) cols.data();
+    for (int64_t m = 0; m < nm; ++m) {
+        for (int64_t j = 0; j < k; ++j) {
+            const int32_t col = c[m*k + j];
+            GGML_ASSERT(col >= 0 && col < K);
+            for (int64_t r = 0; r < nr; ++r) {
+                const int64_t iv = m*nr*k + j*nr + r;
+                const float v = vt->type == GGML_TYPE_F32 ? ((const float *) vals.data())[iv] : ggml_bf16_to_fp32(((const ggml_bf16_t *) vals.data())[iv]);
+                f32_data[(m*nr + r)*K + col] += v;
+            }
+        }
+    }
+}
+
 static const float * find_imatrix_data(const std::string & name, size_t expected_size,
         const std::unordered_map<std::string, std::vector<float>> * imatrix_data) {
     const float * imatrix = nullptr;
@@ -1918,9 +1945,14 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         const llama_model_loader::llama_tensor_weight * input_scale = nullptr;
         ggml_tensor * nt_cols = nullptr;
         ggml_tensor * nt_vals = nullptr;
+        int old_cols = -1;
+        int old_vals = -1;
+        bool drop = false;
     };
     std::vector<tensor_plan> plan(ml.n_tensors);
     ggml_context * ctx_nt = nullptr;
+    std::unordered_map<std::string, int> tensor_index;
+    for (int i = 0; i < ml.n_tensors; ++i) tensor_index[ggml_get_name(ml.get_weight(i)->tensor)] = i;
     for (int i = 0; !params->only_repack && i < ml.n_tensors; ++i) {
         ggml_tensor * tensor = ml.get_weight(i)->tensor;
         std::tie(plan[i].quantize, plan[i].new_type) = get_new_type(qs, tensor);
@@ -1939,6 +1971,21 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             ggml_set_name(plan[i].nt_cols, nt_companion_name(ggml_get_name(tensor), ".nt_cols").c_str());
             ggml_set_name(plan[i].nt_vals, nt_companion_name(ggml_get_name(tensor), ".nt_vals").c_str());
         }
+        if (plan[i].quantize && (tensor->type == GGML_TYPE_IQ4_NT || tensor->type == GGML_TYPE_IQ3_NT)) {
+            auto ic = tensor_index.find(nt_companion_name(ggml_get_name(tensor), ".nt_cols"));
+            auto iv = tensor_index.find(nt_companion_name(ggml_get_name(tensor), ".nt_vals"));
+            if (ic != tensor_index.end() && iv != tensor_index.end()) {
+                const ggml_tensor * cm = ml.get_weight(ic->second)->tensor;
+                const ggml_tensor * vm = ml.get_weight(iv->second)->tensor;
+                if (cm->type != GGML_TYPE_I32 || (vm->type != GGML_TYPE_BF16 && vm->type != GGML_TYPE_F32) || vm->ne[0] != tensor->ne[1] ||
+                    vm->ne[1] != cm->ne[0] || vm->ne[2] != cm->ne[1] || cm->ne[1] != tensor->ne[2]) {
+                    throw std::runtime_error(format("NT companion tensors of %s have unexpected shapes", ggml_get_name(tensor)));
+                }
+                plan[i].old_cols = ic->second;
+                plan[i].old_vals = iv->second;
+                plan[ic->second].drop = plan[iv->second].drop = true;
+            }
+        }
         if (plan[i].quantize || !keeps || params->partial_requant) continue;
         const std::string name = ggml_get_name(tensor);
         const std::string is_name = name.substr(0, name.rfind('.')) + ".input_scale";
@@ -1953,6 +2000,7 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         if (ctx_outs[i_split] == NULL) {
             ctx_outs[i_split] = gguf_init_empty();
         }
+        if (plan[i].drop) continue;
         gguf_add_tensor(ctx_outs[i_split], tensor);
         if (plan[i].input_scale) {
             gguf_add_tensor(ctx_outs[i_split], plan[i].input_scale->tensor);
@@ -2039,6 +2087,7 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
     std::vector<ggml_bf16_t> nt_vals_buf;
     new_ofstream(0);
     for (int i = 0; i < ml.n_tensors; ++i) {
+        if (plan[i].drop) continue;
         auto weight = ml.get_weight(i);
         struct ggml_tensor * tensor = weight->tensor;
         if (weight->idx != cur_split && params->keep_split) {
@@ -2180,7 +2229,7 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
                 float * f32_data = nullptr;
 
                 const bool is_extra_output = params->extra_output_type != GGML_TYPE_COUNT && tensor == output_tensor;
-                const bool use_slabs = params->slab_size > 0 && !is_extra_output && tensor->type != GGML_TYPE_I2_S && !plan[i].nt_cols &&
+                const bool use_slabs = params->slab_size > 0 && !is_extra_output && tensor->type != GGML_TYPE_I2_S && !plan[i].nt_cols && plan[i].old_cols < 0 &&
                     new_type != GGML_TYPE_Q8_K_R16 && (size_t)nelements*sizeof(float) > params->slab_size;
 
                 if (tensor->type == GGML_TYPE_F32) {
@@ -2190,6 +2239,9 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
                 } else if (!use_slabs) {
                     llama_tensor_dequantize_internal(tensor, f32_conv_buf, workers, nelements, nthread);
                     f32_data = (float *) f32_conv_buf.data();
+                    if (plan[i].old_cols >= 0) {
+                        nt_restore_exact_values(ml, plan[i].old_cols, plan[i].old_vals, tensor, f32_data);
+                    }
                 }
 
                 auto expected_size = ggml_row_size(new_type, tensor->ne[0])*tensor->ne[1]*tensor->ne[2]*tensor->ne[3];
