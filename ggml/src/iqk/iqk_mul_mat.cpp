@@ -630,11 +630,6 @@ extern "C" IQK_API int iqk_dequant_type(int type, int Ny) {
     return MulMat::is_dequant_better(ggml_type(type), Ny);
 }
 
-extern "C" IQK_API bool iqk_has_kernels(int typeA, int typeB, int ne00) {
-    MulMat mm;
-    return MulMat::prepare(typeA, typeB, ne00, mm, 1);
-}
-
 template <typename Work>
 static void split_units_and_columns(int nunit, int nrow, int Ny, int max_units, bool split_y, int ith, int nth, const Work& work) {
     constexpr int k_y_blk = 8;
@@ -2940,10 +2935,6 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long /*Nx*/, long /*Ny*/, long /*ne00*/,
         int /*typeB*/, const void * /*B*/, long /*strideB*/,
         float * /*C*/, long /*stride_C*/, int /*ith*/, int /*nth*/) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
-    return false;
-}
-
-extern "C" IQK_API bool iqk_has_kernels(int, int, int) {
     return false;
 }
 

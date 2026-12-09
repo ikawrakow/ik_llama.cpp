@@ -6205,15 +6205,6 @@ static inline enum ggml_type ggml_mul_mat_vec_dot_type(const struct ggml_tensor 
     return type_traits[a->type].vec_dot_type;
 }
 
-bool ggml_cpu_has_matmul_kernels(enum ggml_type type) {
-#if GGML_USE_IQK_MULMAT
-    return iqk_has_kernels(type, type_traits[type].vec_dot_type, type_traits[type].blck_size);
-#else
-    (void)type;
-    return false;
-#endif
-}
-
 struct ggml_tensor * ggml_dup_tensor(struct ggml_context * ctx, const struct ggml_tensor * src) {
     struct ggml_tensor * result = ggml_new_tensor(ctx, src->type, GGML_MAX_DIMS, src->ne);
     if ((src->type == GGML_TYPE_NVFP4_KS || src->type == GGML_TYPE_F8_E4M3_KS || src->type == GGML_TYPE_F8_E4M3_B128)) {
