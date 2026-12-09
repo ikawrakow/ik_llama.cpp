@@ -284,14 +284,12 @@ static __global__ void quantize_q8_1_nt(const float * __restrict__ x, void * __r
     amax = warp_reduce_max(amax);
     const float d = amax / 127;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
-    const int sq = (int) warp_reduce_sum((float) q);
 
     ((int8_t *) col)[ix0] = q;
     if (iqs > 0) {
         return;
     }
     ((half *) (col + kx0_padded))[ib] = d;
-    ((int16_t *) (col + kx0_padded + 2*(kx0_padded/QK8_1)))[ib] = (int16_t) sq;
 }
 
 void quantize_row_q8_1_cuda(
