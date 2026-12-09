@@ -72,6 +72,7 @@ struct MulMat {
             for (int ix = 0; ix < nrc_x; ix += k_x_step) {
                 auto this_info = info;
                 this_info.s += ix;
+                this_info.row0 += ix;
                 int this_nrc_x = ix + k_x_step <= nrc_x ? k_x_step : nrc_x - ix;
                 for (int iy = 0; iy < n_step; ++iy) {
                     func16(n, (const void *)((const char *)vx + ix*bx), bx, this_info, this_nrc_x);
@@ -95,6 +96,7 @@ struct MulMat {
                 for (int ix = 0; ix < nrc_x; ix += k_x_step) {
                     auto this_info = info;
                     this_info.s += ix;
+                    this_info.row0 += ix;
                     int this_nrc_x = ix + k_x_step <= nrc_x ? k_x_step : nrc_x - ix;
                     for (int iy = 0; iy < my1; ++iy) {
                         funcs[ny1-1](n, (const void *)((const char *)vx + ix*bx), bx, this_info, this_nrc_x);
@@ -111,6 +113,7 @@ struct MulMat {
                 for (int ix = 0; ix < nrc_x; ix += k_x_step) {
                     auto this_info = info;
                     this_info.s += ix;
+                    this_info.row0 += ix;
                     int this_nrc_x = ix + k_x_step <= nrc_x ? k_x_step : nrc_x - ix;
                     for (int iy = 0; iy < n_step; ++iy) {
                         funcs[ny-1](n, (const void *)((const char *)vx + ix*bx), bx, this_info, this_nrc_x);
