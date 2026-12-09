@@ -256,16 +256,16 @@ static void nt_launch_n(const mmvq_args & a, cudaStream_t stream) {
 }
 
 template <ggml_type T = GGML_TYPE_IQ4_NT>
-static inline bool nt_mul_mat_vec_1_cuda(const mmvq_args & a, cudaStream_t stream) {
+static inline void nt_mul_mat_vec_1_cuda(const mmvq_args & a, cudaStream_t stream) {
     switch (a.ncols_y) {
-        case 1: nt_launch_1<T, 4>(a, stream); return true;
-        case 2: nt_launch_n<T, 4, 2>(a, stream); return true;
-        case 3: nt_launch_n<T, 4, 3>(a, stream); return true;
-        case 4: nt_launch_n<T, 4, 4>(a, stream); return true;
-        case 5: nt_launch_n<T, 4, 5>(a, stream); return true;
-        case 6: nt_launch_n<T, 4, 6>(a, stream); return true;
-        case 7: nt_launch_n<T, 4, 7>(a, stream); return true;
-        case 8: nt_launch_n<T, 4, 8>(a, stream); return true;
+        case 1: nt_launch_1<T, 4>(a, stream); break;
+        case 2: nt_launch_n<T, 4, 2>(a, stream); break;
+        case 3: nt_launch_n<T, 4, 3>(a, stream); break;
+        case 4: nt_launch_n<T, 4, 4>(a, stream); break;
+        case 5: nt_launch_n<T, 4, 5>(a, stream); break;
+        case 6: nt_launch_n<T, 4, 6>(a, stream); break;
+        case 7: nt_launch_n<T, 4, 7>(a, stream); break;
+        case 8: nt_launch_n<T, 4, 8>(a, stream); break;
         default: GGML_ABORT("%s: %d activation columns in the vector kernel (at most 8; the activations use the NT layout)", ggml_type_name(T), (int)a.ncols_y);
     }
 }
