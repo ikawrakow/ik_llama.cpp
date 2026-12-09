@@ -96,82 +96,6 @@ static bool nt4_pq(std::vector<float> & pq) {
     return true;
 }
 
-struct Nt4Search {
-    int max_rows = 0, n = 0;
-    unsigned long long * bp = nullptr;
-    float * xn = nullptr, * ww = nullptr, * fc = nullptr, * pq = nullptr;
-    int * start = nullptr;
-    uint8_t * nib = nullptr;
-    std::vector<float> h_fc;
-    std::vector<int> h_start;
-    bool ok = true;
-    ~Nt4Search() {
-        cudaFree(bp); cudaFree(xn); cudaFree(ww); cudaFree(fc); cudaFree(pq); cudaFree(start); cudaFree(nib);
-    }
-    bool alloc(int rows, int n_) {
-        max_rows = rows; n = n_;
-        const size_t nx = (size_t)rows*n;
-        std::vector<float> t;
-        if (!nt4_pq(t)) return false;
-        return cudaMalloc(&bp, nx*kNt4Threads*sizeof(unsigned long long)) == cudaSuccess && cudaMalloc(&xn, nx*4) == cudaSuccess &&
-               cudaMalloc(&ww, nx*4) == cudaSuccess && cudaMalloc(&nib, nx) == cudaSuccess &&
-               cudaMalloc(&fc, (size_t)rows*kNt4States*4) == cudaSuccess && cudaMalloc(&start, (size_t)rows*4) == cudaSuccess &&
-               cudaMalloc(&pq, t.size()*4) == cudaSuccess && cudaMemcpy(pq, t.data(), t.size()*4, cudaMemcpyHostToDevice) == cudaSuccess;
-    }
-};
-
-static int nt4_search(void * vctx, const float * xn, const float * ww, int rows, int n, uint8_t * nib) {
-    Nt4Search & S = *(Nt4Search *)vctx;
-    if (rows > S.max_rows || n != S.n) return 1;
-    const size_t nx = (size_t)rows*n;
-    if (cudaMemcpy(S.xn, xn, nx*4, cudaMemcpyHostToDevice) != cudaSuccess) return 1;
-    if (cudaMemcpy(S.ww, ww, nx*4, cudaMemcpyHostToDevice) != cudaSuccess) return 1;
-    nt4_forward<<<rows, kNt4Threads>>>(S.xn, S.ww, n, S.bp, S.fc, S.pq);
-    if (cudaGetLastError() != cudaSuccess) return 1;
-    S.h_fc.resize((size_t)rows*kNt4States);
-    if (cudaMemcpy(S.h_fc.data(), S.fc, S.h_fc.size()*4, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
-    S.h_start.resize(rows);
-    for (int r = 0; r < rows; ++r) {
-        const float * N = S.h_fc.data() + (size_t)r*kNt4States;
-        int s = 0; float mn = N[0];
-        for (int i = 1; i < kNt4States; ++i) if (N[i] < mn) { mn = N[i]; s = i; }
-        S.h_start[r] = s;
-    }
-    if (cudaMemcpy(S.start, S.h_start.data(), (size_t)rows*4, cudaMemcpyHostToDevice) != cudaSuccess) return 1;
-    nt4_backtrack<<<(rows + 127)/128, 128>>>(S.bp, S.start, n, rows, S.nib);
-    if (cudaGetLastError() != cudaSuccess) return 1;
-    if (cudaMemcpy(nib, S.nib, nx, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
-    return 0;
-}
-
-size_t ggml_cuda_quantize_nt4(int device, const float * src, void * dst, int64_t nrows, int64_t n_per_row, int64_t nslice,
-        const float * imatrix) {
-    if (n_per_row % 128 || n_per_row > 65536 || nrows < 1) return 0;
-    ggml_cuda_set_device(device);
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
-    const size_t reserve = 1024ull << 20;
-    const size_t per_row = (size_t)n_per_row*(kNt4Threads*sizeof(unsigned long long) + 9) + kNt4States*4 + 4;
-    const int64_t max_rows = free_b > reserve ? (int64_t)((free_b - reserve)/per_row) : 0;
-    if (max_rows < 1) return 0;
-    const int rows = (int)std::min(std::min(max_rows, (int64_t)1024), nrows);
-    Nt4Search S;
-    if (!S.alloc(rows, (int)n_per_row)) {
-        (void)cudaGetLastError();
-        return 0;
-    }
-    const int nthread = std::max(1, (int)std::thread::hardware_concurrency());
-    const size_t row_size = ggml_row_size(GGML_TYPE_IQ4_NT, n_per_row);
-    size_t total = 0;
-    for (int64_t is = 0; is < nslice; ++is) {
-        const size_t got = iqk_quantize_iq4_nt_batched(src + is*nrows*n_per_row, (char *)dst + is*nrows*row_size, nrows, n_per_row,
-                imatrix ? imatrix + is*n_per_row : nullptr, nt4_search, &S, rows, nthread);
-        if (got == 0) return 0;
-        total += got;
-    }
-    return total;
-}
-
 constexpr int kNt3States = 4096, kNt3Threads = 512;
 
 static __global__ void __launch_bounds__(512, 1) nt3_forward(const float * __restrict__ xn, const float * __restrict__ ww, int n,
@@ -246,80 +170,130 @@ static __global__ void nt3_backtrack(const uint32_t * __restrict__ bp, const int
     }
 }
 
-struct Nt3Search {
+static bool nt3_lab(std::vector<float> & t) {
+    const int8_t * l8 = iqk_nt3_label_table();
+    t.resize(32768);
+    for (int i = 0; i < 32768; ++i) t[i] = (float)l8[i];
+    return true;
+}
+
+struct Nt4Gpu {
+    using bp_t = unsigned long long;
+    static constexpr int kStates = kNt4States, kThreads = kNt4Threads;
+    static constexpr ggml_type type = GGML_TYPE_IQ4_NT;
+    static bool table(std::vector<float> & t) { return nt4_pq(t); }
+    static void forward(int rows, const float * xn, const float * ww, int n, bp_t * bp, float * fc, const float * tab) {
+        nt4_forward<<<rows, kThreads>>>(xn, ww, n, bp, fc, tab);
+    }
+    static void backtrack(const bp_t * bp, const int * start, int n, int rows, uint8_t * sym) {
+        nt4_backtrack<<<(rows + 127)/128, 128>>>(bp, start, n, rows, sym);
+    }
+    static size_t quantize(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
+            iqk_nt_search_t search, void * ctx, int max_rows, int nthread) {
+        return iqk_quantize_iq4_nt_batched(src, dst, nrows, n_per_row, imatrix, search, ctx, max_rows, nthread);
+    }
+};
+
+struct Nt3Gpu {
+    using bp_t = uint32_t;
+    static constexpr int kStates = kNt3States, kThreads = kNt3Threads;
+    static constexpr ggml_type type = GGML_TYPE_IQ3_NT;
+    static bool table(std::vector<float> & t) { return nt3_lab(t); }
+    static void forward(int rows, const float * xn, const float * ww, int n, bp_t * bp, float * fc, const float * tab) {
+        nt3_forward<<<rows, kThreads>>>(xn, ww, n, bp, fc, tab);
+    }
+    static void backtrack(const bp_t * bp, const int * start, int n, int rows, uint8_t * sym) {
+        nt3_backtrack<<<(rows + 127)/128, 128>>>(bp, start, n, rows, sym);
+    }
+    static size_t quantize(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
+            iqk_nt_search_t search, void * ctx, int max_rows, int nthread) {
+        return iqk_quantize_iq3_nt_batched(src, dst, nrows, n_per_row, imatrix, search, ctx, max_rows, nthread);
+    }
+};
+
+template <typename G> struct NtSearch {
     int max_rows = 0, n = 0;
-    uint32_t * bp = nullptr;
-    float * xn = nullptr, * ww = nullptr, * fc = nullptr, * lab = nullptr;
+    typename G::bp_t * bp = nullptr;
+    float * xn = nullptr, * ww = nullptr, * fc = nullptr, * tab = nullptr;
     int * start = nullptr;
     uint8_t * sym = nullptr;
     std::vector<float> h_fc;
     std::vector<int> h_start;
-    ~Nt3Search() {
-        cudaFree(bp); cudaFree(xn); cudaFree(ww); cudaFree(fc); cudaFree(lab); cudaFree(start); cudaFree(sym);
+    ~NtSearch() {
+        cudaFree(bp); cudaFree(xn); cudaFree(ww); cudaFree(fc); cudaFree(tab); cudaFree(start); cudaFree(sym);
     }
     bool alloc(int rows, int n_) {
         max_rows = rows; n = n_;
         const size_t nx = (size_t)rows*n;
-        const int8_t * l8 = iqk_nt3_label_table();
-        std::vector<float> t(32768);
-        for (int i = 0; i < 32768; ++i) t[i] = (float)l8[i];
-        return cudaMalloc(&bp, nx*kNt3Threads*sizeof(uint32_t)) == cudaSuccess && cudaMalloc(&xn, nx*4) == cudaSuccess &&
+        std::vector<float> t;
+        if (!G::table(t)) return false;
+        return cudaMalloc(&bp, nx*G::kThreads*sizeof(typename G::bp_t)) == cudaSuccess && cudaMalloc(&xn, nx*4) == cudaSuccess &&
                cudaMalloc(&ww, nx*4) == cudaSuccess && cudaMalloc(&sym, nx) == cudaSuccess &&
-               cudaMalloc(&fc, (size_t)rows*kNt3States*4) == cudaSuccess && cudaMalloc(&start, (size_t)rows*4) == cudaSuccess &&
-               cudaMalloc(&lab, t.size()*4) == cudaSuccess && cudaMemcpy(lab, t.data(), t.size()*4, cudaMemcpyHostToDevice) == cudaSuccess;
+               cudaMalloc(&fc, (size_t)rows*G::kStates*4) == cudaSuccess && cudaMalloc(&start, (size_t)rows*4) == cudaSuccess &&
+               cudaMalloc(&tab, t.size()*4) == cudaSuccess && cudaMemcpy(tab, t.data(), t.size()*4, cudaMemcpyHostToDevice) == cudaSuccess;
     }
 };
 
-static int nt3_search(void * vctx, const float * xn, const float * ww, int rows, int n, uint8_t * sym) {
-    Nt3Search & S = *(Nt3Search *)vctx;
+template <typename G> static int nt_search(void * vctx, const float * xn, const float * ww, int rows, int n, uint8_t * sym) {
+    NtSearch<G> & S = *(NtSearch<G> *)vctx;
     if (rows > S.max_rows || n != S.n) return 1;
     const size_t nx = (size_t)rows*n;
     if (cudaMemcpy(S.xn, xn, nx*4, cudaMemcpyHostToDevice) != cudaSuccess) return 1;
     if (cudaMemcpy(S.ww, ww, nx*4, cudaMemcpyHostToDevice) != cudaSuccess) return 1;
-    nt3_forward<<<rows, kNt3Threads>>>(S.xn, S.ww, n, S.bp, S.fc, S.lab);
+    G::forward(rows, S.xn, S.ww, n, S.bp, S.fc, S.tab);
     if (cudaGetLastError() != cudaSuccess) return 1;
-    S.h_fc.resize((size_t)rows*kNt3States);
+    S.h_fc.resize((size_t)rows*G::kStates);
     if (cudaMemcpy(S.h_fc.data(), S.fc, S.h_fc.size()*4, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
     S.h_start.resize(rows);
     for (int r = 0; r < rows; ++r) {
-        const float * N = S.h_fc.data() + (size_t)r*kNt3States;
+        const float * N = S.h_fc.data() + (size_t)r*G::kStates;
         int s = 0; float mn = N[0];
-        for (int i = 1; i < kNt3States; ++i) if (N[i] < mn) { mn = N[i]; s = i; }
+        for (int i = 1; i < G::kStates; ++i) if (N[i] < mn) { mn = N[i]; s = i; }
         S.h_start[r] = s;
     }
     if (cudaMemcpy(S.start, S.h_start.data(), (size_t)rows*4, cudaMemcpyHostToDevice) != cudaSuccess) return 1;
-    nt3_backtrack<<<(rows + 127)/128, 128>>>(S.bp, S.start, n, rows, S.sym);
+    G::backtrack(S.bp, S.start, n, rows, S.sym);
     if (cudaGetLastError() != cudaSuccess) return 1;
     if (cudaMemcpy(sym, S.sym, nx, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
     return 0;
 }
 
-size_t ggml_cuda_quantize_nt3(int device, const float * src, void * dst, int64_t nrows, int64_t n_per_row, int64_t nslice,
+template <typename G> static size_t nt_quantize_cuda(int device, const float * src, void * dst, int64_t nrows, int64_t n_per_row, int64_t nslice,
         const float * imatrix) {
     if (n_per_row % 128 || n_per_row > 65536 || nrows < 1) return 0;
     ggml_cuda_set_device(device);
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
     const size_t reserve = 1024ull << 20;
-    const size_t per_row = (size_t)n_per_row*(kNt3Threads*sizeof(uint32_t) + 9) + kNt3States*4 + 4;
+    const size_t per_row = (size_t)n_per_row*(G::kThreads*sizeof(typename G::bp_t) + 9) + G::kStates*4 + 4;
     const int64_t max_rows = free_b > reserve ? (int64_t)((free_b - reserve)/per_row) : 0;
     if (max_rows < 1) return 0;
     const int rows = (int)std::min(std::min(max_rows, (int64_t)1024), nrows);
-    Nt3Search S;
+    NtSearch<G> S;
     if (!S.alloc(rows, (int)n_per_row)) {
         (void)cudaGetLastError();
         return 0;
     }
     const int nthread = std::max(1, (int)std::thread::hardware_concurrency());
-    const size_t row_size = ggml_row_size(GGML_TYPE_IQ3_NT, n_per_row);
+    const size_t row_size = ggml_row_size(G::type, n_per_row);
     size_t total = 0;
     for (int64_t is = 0; is < nslice; ++is) {
-        const size_t got = iqk_quantize_iq3_nt_batched(src + is*nrows*n_per_row, (char *)dst + is*nrows*row_size, nrows, n_per_row,
-                imatrix ? imatrix + is*n_per_row : nullptr, nt3_search, &S, rows, nthread);
+        const size_t got = G::quantize(src + is*nrows*n_per_row, (char *)dst + is*nrows*row_size, nrows, n_per_row,
+                imatrix ? imatrix + is*n_per_row : nullptr, nt_search<G>, &S, rows, nthread);
         if (got == 0) return 0;
         total += got;
     }
     return total;
+}
+
+size_t ggml_cuda_quantize_nt4(int device, const float * src, void * dst, int64_t nrows, int64_t n_per_row, int64_t nslice,
+        const float * imatrix) {
+    return nt_quantize_cuda<Nt4Gpu>(device, src, dst, nrows, n_per_row, nslice, imatrix);
+}
+
+size_t ggml_cuda_quantize_nt3(int device, const float * src, void * dst, int64_t nrows, int64_t n_per_row, int64_t nslice,
+        const float * imatrix) {
+    return nt_quantize_cuda<Nt3Gpu>(device, src, dst, nrows, n_per_row, nslice, imatrix);
 }
 
 #else
