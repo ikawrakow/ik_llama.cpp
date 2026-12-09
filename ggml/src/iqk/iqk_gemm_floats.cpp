@@ -1166,6 +1166,20 @@ inline void mm_helper(int D, int nq, const char * cx, size_t bx, DataInfo& info,
 }
 }
 
+#if defined(__ARM_FEATURE_BF16)
+void iqk_gemm_bf16_fa(int D, int nq, const char * cx, size_t bx, DataInfo& info, int k_step) {
+    for (; nq >= 4; nq -= 4) {
+        mul_mat_Qx_Qy_T<QBF16Dot<4>, QBF16Dot>(D, cx, bx, info, k_step);
+        info.cur_y += 4;
+    }
+    switch (nq) {
+        case 1: mul_mat_Qx_Qy_T<QBF16Dot<1>, QBF16Dot>(D, cx, bx, info, k_step); break;
+        case 2: mul_mat_Qx_Qy_T<QBF16Dot<2>, QBF16Dot>(D, cx, bx, info, k_step); break;
+        case 3: mul_mat_Qx_Qy_T<QBF16Dot<3>, QBF16Dot>(D, cx, bx, info, k_step); break;
+    }
+}
+#endif
+
 void iqk_gemm_default_floats(int D, int nq, const char * cx, size_t bx, DataInfo& info, int k_step) {
     constexpr int nrc_q = 4;
     mm_helper<nrc_q>(D, nq, cx, bx, info, k_step);

@@ -1037,11 +1037,29 @@ struct FlashMS : Bias {
 
 };
 
-template <int D, int q_step, int k_step>
+#ifdef __aarch64__
+struct F32 {
+    using Data = float32x4_t;
+    constexpr static int block_size = 4;
+    static inline Data zero() { return vdupq_n_f32(0); }
+    static inline Data load(const float * ptr) { return vld1q_f32(ptr); }
+    static inline void store(float * ptr, Data data) { vst1q_f32(ptr, data); }
+    static inline Data set1(float val) { return vdupq_n_f32(val); }
+    static inline Data mul(Data v1, Data v2) { return vmulq_f32(v1, v2); }
+    static inline Data fmadd(Data prev, Data v1, Data v2) { return vfmaq_f32(prev, v1, v2); }
+    static inline float32x4_t set4(const float * ptr) { return vld1q_f32(ptr); }
+    static inline Data fmadd_lane0(Data prev, Data v1, float32x4_t v2) { return vfmaq_laneq_f32(prev, v1, v2, 0); }
+    static inline Data fmadd_lane1(Data prev, Data v1, float32x4_t v2) { return vfmaq_laneq_f32(prev, v1, v2, 1); }
+    static inline Data fmadd_lane2(Data prev, Data v1, float32x4_t v2) { return vfmaq_laneq_f32(prev, v1, v2, 2); }
+    static inline Data fmadd_lane3(Data prev, Data v1, float32x4_t v2) { return vfmaq_laneq_f32(prev, v1, v2, 3); }
+};
+#endif
+
+template <int D, int q_step, int k_step, typename F16 = ::F16>
 struct FlashQKV {
 
 #ifdef __aarch64__
-    using qkv_cache_t = float16_t;
+    using qkv_cache_t = std::conditional_t<std::is_same_v<F16, ::F16>, float16_t, float>;
 #else
     using qkv_cache_t = float;
 #endif
@@ -1049,7 +1067,7 @@ struct FlashQKV {
     template <typename VHelper, typename FMS>
     inline void accumulate_qkv_1(const VHelper& vh, const FMS& fms) {
         static_assert(q_step == FMS::q_step);
-        F16::Data vq[D/F16::block_size];
+        typename F16::Data vq[D/F16::block_size];
         if (fms.need_scaling[0] == 2) {
             for (int i = 0; i < D/F16::block_size; ++i) vq[i] = F16::zero();
         } else {
@@ -1059,7 +1077,7 @@ struct FlashQKV {
                 for (int i = 0; i < D/F16::block_size; ++i) vq[i] = F16::mul(vms, vq[i]);
             }
         }
-        F16::Data v0, v1;
+        typename F16::Data v0, v1;
         for (int l = 0; l < k_step; l += 4) {
             auto vs0 = F16::set1(fms.cache[l + 0]);
             auto vs1 = F16::set1(fms.cache[l + 1]);
@@ -1106,8 +1124,8 @@ struct FlashQKV {
         }
 #ifdef __AVX512F__
         if constexpr ((D/F16::block_size)%4 == 0) {
-            F16::Data v[16];
-            F16::Data vs[4];
+            typename F16::Data v[16];
+            typename F16::Data vs[4];
             for (int i = 0; i < D/F16::block_size; i += 4) {
                 for (int l = 0; l < k_step; l += 4) {
                     for (int k = 0; k < 4; ++k) {
@@ -1137,9 +1155,9 @@ struct FlashQKV {
             return;
         }
 #endif
-        F16::Data v[8];
+        typename F16::Data v[8];
 #ifdef __AVX2__
-        F16::Data vs[4];
+        typename F16::Data vs[4];
 #endif
         for (int i = 0; i < D/F16::block_size; i += 2) {
             for (int l = 0; l < k_step; l += 4) {
@@ -1182,7 +1200,7 @@ struct FlashQKV {
             accumulate_qkv_1(vh, fms);
             return;
         }
-        F16::Data v[8];
+        typename F16::Data v[8];
         for (int j = 0; j < nq1; ++j) {
             auto R = qkv_cache + D*j;
             if (fms.need_scaling[j] == 2) {
@@ -1430,10 +1448,51 @@ struct FlashQKfp32 {
     }
 };
 
-template <int Dk, int Dv, int q_step, int k_step, typename KHelper, typename VHelper, typename KQHelper, typename Bias>
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16)
+template <int D, int step>
+struct HelperBF16 final : public BaseHelper {
+    HelperBF16(const char * data, int stride) : BaseHelper(data, stride) {}
+    inline void load(int l1, int i, float32x4_t& v1, float32x4_t& v2) const {
+        auto x = vld1q_u16((const uint16_t *)lblock(l1) + 4*i);
+        v1 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(x), 16));
+        v2 = vreinterpretq_f32_u32(vshll_high_n_u16(x, 16));
+    }
+};
+
+template <int D, int q_step, int k_step, typename Bias>
+struct FlashQKbf16 {
+    static inline void convert(int nq, int stride_q, const float * q, float16_t * q_bf16) {
+        auto y = (bfloat16_t *)q_bf16;
+        for (int i = 0; i < nq; ++i) {
+            for (int j = 0; j < D; j += 8) {
+                vst1q_bf16(y + j, vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(vld1q_f32(q + j)), vld1q_f32(q + j + 4)));
+            }
+            q += stride_q;
+            y += D;
+        }
+    }
+    template <typename KHelper>
+    static inline void multiply_mask_kq(const KHelper& kh, int stride_q, int stride_m, const float16_t * q, const char * mask,
+            FlashMS<q_step, k_step, Bias>& fms) {
+        multiply_mask_kq(q_step, kh, stride_q, stride_m, q, mask, fms);
+    }
+    template <typename KHelper>
+    static inline void multiply_mask_kq(int nq, const KHelper& kh, int stride_q, int stride_m, const float16_t * q, const char * mask,
+            FlashMS<q_step, k_step, Bias>& fms) {
+        DataInfo info{fms.cache, (const char *)q, k_step, stride_q*sizeof(uint16_t), 0, 1, nullptr};
+        iqk_gemm_bf16_fa(D, nq, kh.block, kh.stride, info, k_step);
+        float32x4_t vk[k_step/4];
+        for (int j = 0; j < nq; ++j) {
+            fms.update_M_S(j, vk, mask + stride_m*j);
+        }
+    }
+};
+#endif
+
+template <int Dk, int Dv, int q_step, int k_step, typename KHelper, typename VHelper, typename KQHelper, typename Bias, typename VF = F16>
 void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, int stride_m, int stride_qkv,
         FlashMS<q_step, k_step, Bias>& fms,
-        FlashQKV<Dv, q_step, k_step>& fqkv,
+        FlashQKV<Dv, q_step, k_step, VF>& fqkv,
         const float * q, const char * mask, float * qkv,
         const float * sinkf, int sink_stride, float * M, float * S) {
 #ifdef __aarch64__
@@ -1680,6 +1739,13 @@ struct FlashAttn {
                         kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, fms, fqkv, q, mask, qkv, sinkf, sink_stride, M, S, (char *)q8);
             }
         }
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16)
+        else if constexpr (std::is_same_v<KHelper, HelperBF16<Dk, k_step>>) {
+            FlashQKV<Dv, q_step, k_step, F32> fqkv32;
+            compute_helper<Dk, Dv, q_step, k_step, KHelper, VHelper, FlashQKbf16<Dk, q_step, k_step, Bias>, Bias, F32>(
+                    kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, fms, fqkv32, q, mask, qkv, sinkf, sink_stride, M, S);
+        }
+#endif
         else {
             compute_helper<Dk, Dv, q_step, k_step, KHelper, VHelper, FlashQKfp32<Dk, q_step, k_step, Bias>>(
                     kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, fms, fqkv, q, mask, qkv, sinkf, sink_stride, M, S);
@@ -2233,6 +2299,15 @@ inline void iqk_flash_helper_T(int nq1, int nk1, int stride_q, int stride_k, int
         fa.compute(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
     }
 }
+#elif defined(__ARM_FEATURE_BF16)
+template <int Dk, int Dv, int k_step, typename Bias = NoRelBias>
+inline void iqk_flash_helper_T(int nq1, int nk1, int stride_q, int stride_k, int stride_v, int stride_m, int stride_qkv,
+                        const float * q, const char * k, const char * v, const char * mask,
+                        float scale, float softcap, float * qkv, const float * sinkf, int sink_stride, float * M, float * S, Bias bias = {}) {
+    HelperBF16<Dk, k_step> kh(k, stride_k);
+    HelperBF16<Dv, k_step> vh(v, stride_v);
+    iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
+}
 #endif
 
 template <int Dk, int Dv, int k_step, typename KHelper, typename Bias = NoRelBias>
@@ -2344,6 +2419,10 @@ inline bool iqk_flash_helper_T(ggml_type type_k, ggml_type type_v,
 bool iqk_fa_128_128_bias(IQK_FA_ARGS, const IQKRelBias & bias);
 
 IQK_FA_CASE(iqk_fa_576_512);
+#ifdef __ARM_FEATURE_BF16
+IQK_FA_CASE(iqk_fa_576_512_bf16);
+IQK_FA_CASE(iqk_fa_320_256_bf16);
+#endif
 IQK_FA_CASE(iqk_fa_512_512);
 IQK_FA_CASE(iqk_fa_320_256);
 IQK_FA_CASE(iqk_fa_192_128);
