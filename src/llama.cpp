@@ -716,6 +716,9 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
     if (qsa_pooled_stale) return false; // the rebuild needs a graph with the full pooling window
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
     if (!the_prev || !the_prev->graph) return false;
+    if (inp_kpool_win_pools != nullptr && inp_kpool_win_pools->ne[0] != kpool_n_win) {
+        return false; // that graph pools another number of k-pools than this ubatch needs
+    }
     if (u_batch.embd) return false;
     if (seq_fingerprint != the_prev->seq_fingerprint) return false;
     if (model_state_hash != the_prev->model_state_hash) return false;
@@ -1262,6 +1265,36 @@ static bool llama_mtp_tail_uses_layer_cache(const llama_model & model) {
          model.arch == LLM_ARCH_STEP35);
 }
 
+// GLM5NEXT pooled-key cache: kp_l row b no longer holds a valid key
+static void llama_glm5next_kpool_forget(llama_kv_cache & kv, int64_t r, int32_t b) {
+    int32_t * rec = kv.kp_cells.data() + (int64_t) b * r;
+    for (int64_t j = 0; j < r; ++j) {
+        if (rec[j] >= 0 && kv.kp_row_of[rec[j]] == b) {
+            kv.kp_row_of[rec[j]] = -1;
+        }
+        rec[j] = -1;
+    }
+}
+
+// kp_l row b now holds the key pooled from these r cells
+static void llama_glm5next_kpool_record(llama_kv_cache & kv, int64_t r, int32_t b, const int32_t * cells) {
+    llama_glm5next_kpool_forget(kv, r, b);
+    int32_t * rec = kv.kp_cells.data() + (int64_t) b * r;
+    for (int64_t j = 0; j < r; ++j) {
+        // a cell backs one row at most
+        if (kv.kp_row_of[cells[j]] >= 0 && kv.kp_row_of[cells[j]] != b) {
+            llama_glm5next_kpool_forget(kv, r, kv.kp_row_of[cells[j]]);
+        }
+        kv.kp_row_of[cells[j]] = b;
+        rec[j] = cells[j];
+    }
+}
+
+static void llama_glm5next_kpool_forget_all(llama_kv_cache & kv) {
+    std::fill(kv.kp_cells.begin(),  kv.kp_cells.end(),  -1);
+    std::fill(kv.kp_row_of.begin(), kv.kp_row_of.end(), -1);
+}
+
 static bool llama_kv_cache_init(
              struct llama_kv_cache & cache,
                const llama_context * ctx,
@@ -1465,9 +1498,16 @@ static bool llama_kv_cache_init(
     if (has_glm_dsa_indexer || has_openpangu_dsa_indexer || has_qwen4exp_indexer || has_minimax_m3_indexer) {
         cache.kr_l.resize(n_layer, nullptr);
     }
-    if (has_qwen4exp_indexer) {
+    // GLM5NEXT keeps the pooled k-pool keys in kp_l, so that the graph pools only the pools that changed.
+    // LLAMA_GLM5NEXT_KPOOL_CACHE=0 keeps the former graph, which pools every pool on each evaluation.
+    static const bool glm5next_kpool_cache = []{ const char * e = getenv("LLAMA_GLM5NEXT_KPOOL_CACHE"); return !e || atoi(e) != 0; }();
+    const bool has_glm5next_kpool_cache = glm5next_kpool_cache &&
+        model.arch == LLM_ARCH_GLM5NEXT && hparams.indexer_head_size > 0 && hparams.indexer_block_size > 1 && cparams.dsa;
+    if (has_qwen4exp_indexer || has_glm5next_kpool_cache) {
         cache.kp_l.resize(n_layer, nullptr);
     }
+    cache.kp_cells.clear();
+    cache.kp_row_of.clear();
 
     std::vector<size_t> mem_split(model.splits.size(), 0);
 
@@ -1595,6 +1635,14 @@ static bool llama_kv_cache_init(
                 ggml_tensor * kr = ggml_new_tensor_2d(ctx, idx_type_k, idx_row, kv_size);
                 ggml_format_name(kr, "cache_kr_l%d", i);
                 cache.kr_l[i] = kr;
+                // the NextN layer is evaluated by the MTP context only
+                if (has_glm5next_kpool_cache && (!is_mtp_tail_layer || cparams.mtp_op_type != MTP_OP_NONE)) {
+                    // F32 whatever the indexer cache type: a cached key must be the value the graph would pool again
+                    ggml_tensor * kp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.indexer_head_size,
+                            kv_size/hparams.indexer_block_size);
+                    ggml_format_name(kp, "cache_kp_l%d", i);
+                    cache.kp_l[i] = kp;
+                }
             }
             if (!cparams.flash_attn && cparams.mla_attn == 1) {
                 ggml_tensor * kvt = ggml_new_tensor_1d(ctx, cache.type_v, kv_lora_rank*kv_size);
@@ -1801,6 +1849,18 @@ static bool llama_kv_cache_init(
         GGML_ABORT("fatal error");
     }
 
+    if (has_glm5next_kpool_cache) {
+        bool has_kp = false;
+        for (auto kp : cache.kp_l) {
+            has_kp = has_kp || kp != nullptr;
+        }
+        if (!has_kp) {
+            cache.kp_l.clear(); // no layer of this context scores k-pools
+        } else {
+            cache.kp_cells.assign((size_t) hparams.indexer_block_size * (kv_size / hparams.indexer_block_size), -1);
+            cache.kp_row_of.assign(kv_size, -1);
+        }
+    }
 
     // allocate tensors and initialize the buffers to avoid NaNs in the padding
     for (auto it : ctx_map) {
@@ -2806,6 +2866,7 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     for (auto & buf : cache.bufs) {
         ggml_backend_buffer_clear(buf, 0);
     }
+    llama_glm5next_kpool_forget_all(cache);
 }
 
 static bool llama_kv_cache_seq_rm(
@@ -6321,6 +6382,47 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             }
         }
+
+        // pooled-key window: the pools llama_glm5next_kpool_plan() found changed. A short window repeats
+        // its last entry (pool 0 when nothing changed), so the scatter writes one value twice
+        if (lctx.inp_kpool_win_cells) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_kpool_win_cells->buffer));
+            GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_kpool_win_pools->buffer));
+
+            auto & kv = lctx.kv_self;
+            const int64_t n_win = lctx.inp_kpool_win_pools->ne[0];
+            int32_t * dst_win_cells = (int32_t *) lctx.inp_kpool_win_cells->data;
+            int32_t * dst_win_pools = (int32_t *) lctx.inp_kpool_win_pools->data;
+
+            // a graph built without a plan has the full window and pools every pool in order
+            const auto & touched = lctx.kpool_touched;
+            const bool planned = lctx.kpool_n_win == n_win && (int64_t) lctx.kpool_clean.size() == n_pool &&
+                    (int64_t) touched.size() <= n_win;
+            GGML_ASSERT((planned || n_win == n_pool) && "k-pool window does not match the plan for this ubatch");
+
+            for (int64_t w = 0; w < n_win; ++w) {
+                const int32_t b = !planned ? (int32_t) w
+                                : touched.empty() ? 0 : touched[std::min<size_t>(w, touched.size() - 1)];
+                dst_win_pools[w] = b;
+                std::copy_n(dst_pool_cells + (int64_t) b * r, r, dst_win_cells + w * r);
+            }
+            // remember the cells each row is pooled from: only for a pool without a duplicated or missing
+            // position, and only when the graph writes every kp_l tensor of this context
+            int32_t n_kp = 0;
+            for (auto kp : kv.kp_l) {
+                n_kp += kp != nullptr;
+            }
+            const bool record = planned && lctx.kpool_n_scatter == n_kp;
+            for (int64_t w = 0; w < n_win; ++w) {
+                const int32_t b = dst_win_pools[w];
+                if (record && lctx.kpool_clean[b]) {
+                    llama_glm5next_kpool_record(kv, r, b, dst_win_cells + w * r);
+                } else {
+                    llama_glm5next_kpool_forget(kv, r, b);
+                }
+            }
+            lctx.kpool_n_win = 0;
+        }
     }
 
     if (lctx.inp_msa_cells) {
@@ -7834,6 +7936,74 @@ static bool prepare_mtp_graph_inputs(
     return true;
 }
 
+// GLM5NEXT pooled-key cache: find the k-pools that have to be pooled again for this ubatch.
+// kv_self.kp_l row b holds the pooled indexer key of the cells at positions [b*kpool, (b+1)*kpool).
+// It is valid until the ubatch writes one of these cells or the pool is made of other cells
+// (sequence edits, a shift, defrag), which kv_self.kp_cells shows; qsa_pooled_stale (restored
+// state, defrag) drops all rows. Runs after find_slot and before can_reuse_graph().
+static void llama_glm5next_kpool_plan(llama_context & lctx, const llama_batch & u_batch) {
+    auto & kv = lctx.kv_self;
+    lctx.kpool_n_win = 0;
+    lctx.kpool_touched.clear();
+    if (lctx.model.arch != LLM_ARCH_GLM5NEXT || kv.kp_l.empty()) {
+        return;
+    }
+    const int64_t r      = lctx.model.hparams.indexer_block_size;
+    const int64_t n_kv   = kv.n;
+    const int64_t n_pool = n_kv / r;
+    if (n_pool <= 0) {
+        return;
+    }
+
+    if (lctx.qsa_pooled_stale) {
+        llama_glm5next_kpool_forget_all(kv);
+        lctx.qsa_pooled_stale = false;
+    }
+    // the graph overwrites the indexer rows of the cells [head, head + n_tokens)
+    for (int64_t c = kv.head; c < (int64_t) kv.head + u_batch.n_tokens && c < (int64_t) kv.kp_row_of.size(); ++c) {
+        if (kv.kp_row_of[c] >= 0) {
+            llama_glm5next_kpool_forget(kv, r, kv.kp_row_of[c]);
+        }
+    }
+
+    // the member cells of every pool, as llama_set_inputs() maps them for the graph
+    auto & cells = lctx.kpool_scratch;
+    cells.assign((size_t) (r * n_pool), -1);
+    std::vector<int32_t> filled(n_pool, 0);
+    for (int64_t i = 0; i < n_kv; ++i) {
+        const llama_pos pos = kv.cells[i].pos;
+        if (pos < 0) {
+            continue;
+        }
+        const int64_t b = pos / r;
+        if (b >= n_pool) {
+            continue;
+        }
+        cells[b * r + pos % r] = (int32_t) i;
+        filled[b]++;
+    }
+
+    // only a pool of exactly r cells is ranked. It keeps its row when the row was pooled from these
+    // very cells; r cells that leave a position empty hold a duplicate, such a pool is pooled every time
+    lctx.kpool_clean.assign(n_pool, 0);
+    for (int64_t b = 0; b < n_pool; ++b) {
+        if (filled[b] != (int32_t) r) {
+            continue;
+        }
+        const int32_t * cur = cells.data() + b * r;
+        const bool clean = std::find(cur, cur + r, -1) == cur + r;
+        lctx.kpool_clean[b] = clean;
+        if (!clean || !std::equal(cur, cur + r, kv.kp_cells.data() + b * r)) {
+            lctx.kpool_touched.push_back((int32_t) b);
+        }
+    }
+
+    // one sequence decoded in order touches (n_tokens + r - 1)/r + 1 pools at most, so graphs of equal
+    // n_tokens keep one shape and can be reused. Anything beyond that takes the full window
+    const int64_t n_std = std::min<int64_t>(n_pool, (u_batch.n_tokens + r - 1)/r + 1);
+    lctx.kpool_n_win = (int32_t) ((int64_t) lctx.kpool_touched.size() <= n_std ? n_std : n_pool);
+}
+
 // decode a batch of tokens by evaluating the transformer
 //
 //   - lctx:      llama context
@@ -8145,6 +8315,7 @@ static int llama_decode_internal(
             if (llm_arch_is_dsv4(lctx.model.arch) && !llama_prepare_dsv4_graph_inputs(lctx, u_batch, false, false)) {
                 return GGML_STATUS_FAILED;
             }
+            llama_glm5next_kpool_plan(lctx, u_batch);
         }
 
 #if IK_PRINT_TIMING

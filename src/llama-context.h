@@ -154,7 +154,13 @@ struct llama_kv_cache {
 
     // Pooled block keys for Qwen sparse attention: [indexer_head_size, kv_size/compress_ratio],
     // already normalized and rotated. Empty unless the model scores blocks.
+    // GLM5NEXT: pooled k-pool keys, F32 [indexer_head_size, kv_size/kpool], row b for positions [b*kpool, (b+1)*kpool)
     std::vector<struct ggml_tensor *> kp_l;
+
+    // GLM5NEXT: kp_cells[b*kpool + j] is the cell member j of kp_l row b was pooled from (-1: the row is
+    // not valid), kp_row_of[cell] is the row pooled from that cell (-1: none)
+    std::vector<int32_t> kp_cells;
+    std::vector<int32_t> kp_row_of;
 
     // When true, the delta_net graph builder will enable per-step SSM state saves
     bool save_per_step_ssm = false;
@@ -755,6 +761,15 @@ struct llama_context {
     struct ggml_tensor * inp_kpool_bias      = nullptr; // F32 [n_pool, n_tokens] 0 if pool complete & visible to query, else -inf
     struct ggml_tensor * inp_kpool_tail      = nullptr; // I32 [kpool-1, n_tokens] trailing incomplete pool cells (null when kpool==1)
     struct ggml_tensor * inp_kpool_ape_slots = nullptr; // I32 [kpool] identity [0..kpool-1], gathers the ape rows in order
+    // with kv_self.kp_l only the pools that changed are pooled again
+    struct ggml_tensor * inp_kpool_win_cells = nullptr; // I32 [kpool*n_win] member cells of those pools
+    struct ggml_tensor * inp_kpool_win_pools = nullptr; // I32 [n_win] kp_l row of each of them
+    // set by llama_glm5next_kpool_plan() for the current ubatch
+    std::vector<int32_t> kpool_touched;       // pools to pool again
+    std::vector<uint8_t> kpool_clean;         // per pool: complete, no duplicated or missing position
+    std::vector<int32_t> kpool_scratch;       // member cells of every pool
+    int32_t kpool_n_win     = 0;              // window to build the graph with (0: every pool)
+    int32_t kpool_n_scatter = 0;              // kp_l tensors the last built graph writes
     struct ggml_tensor * inp_msa_cells       = nullptr; // I32 [n_kv] identity, MiniMax-M3 expands selected blocks to cells with it
     struct ggml_tensor * inp_msa_bias        = nullptr; // F32 [n_blocks, 1, n_tokens] forces each query's own block into the selection
 
@@ -775,6 +790,7 @@ struct llama_context {
 
     // the pooled block keys no longer match the raw indexer keys and the next built graph must
     // pool every block; set on state restore and defrag, cleared by that graph's host fill
+    // (GLM5NEXT: by llama_glm5next_kpool_plan(), which then pools every k-pool again)
     bool qsa_pooled_stale = false;
 
     // token at each position of a sequence, read by the PLE n-gram hash
