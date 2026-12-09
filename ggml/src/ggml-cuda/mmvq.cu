@@ -33,6 +33,17 @@ static void ggml_cuda_op_mul_mat_vec_q_impl(ggml_backend_cuda_context & ctx, ggm
         }
         return;
     }
+    if ((type == GGML_TYPE_IQ4_NT || type == GGML_TYPE_IQ3_NT) && src1_ncols > MMVQ_MAX_BATCH_SIZE) {
+        const int64_t src1_col_size = src1_padded_row_size/QK8_1*sizeof(block_q8_1);
+        const int64_t n0 = (src1_ncols + 1)/2;
+        ggml_cuda_op_mul_mat_vec_q_impl(ctx, type, ne00, ne0, ne2, nb02, nb12, nb2, ids_nb0, bias_nb1,
+                src0_dd_u, src0_dd_g, src1_ddq_i, dst_dd_i, ids_data, bias_u, bias_g,
+                row_low, row_high, n0, src1_padded_row_size, unary_op, limit, beta, beta_linear, stream);
+        ggml_cuda_op_mul_mat_vec_q_impl(ctx, type, ne00, ne0, ne2, nb02, nb12, nb2, ids_nb0, bias_nb1,
+                src0_dd_u, src0_dd_g, src1_ddq_i + n0*src1_col_size, dst_dd_i + n0*nrows_dst, ids_data, bias_u, bias_g,
+                row_low, row_high, src1_ncols - n0, src1_padded_row_size, unary_op, limit, beta, beta_linear, stream);
+        return;
+    }
 
     mmvq_args args{/* vx_u     */ src0_dd_u,
                    /* vx_g     */ src0_dd_g,
