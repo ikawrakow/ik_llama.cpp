@@ -21958,8 +21958,7 @@ static void ggml_compute_forward_inkling2_mix_f32(const struct ggml_compute_para
     int nb00 = src0->ne[0] / 32;
     int nq   = src1->ne[0];
     int nk   = src0->ne[1];
-    // loop cores may exceed Inkling's 16 layers
-    float p[512];
+    float p[16];
     GGML_ASSERT(nk <= (int) (sizeof(p) / sizeof(p[0])));
 
     int stride_qk = src1->nb[1] / sizeof(float);
