@@ -2280,6 +2280,27 @@ void llm_load_hparams(
                     hparams.recurrent_layer_arr[il] = hparams.n_head_kv_arr[il] == 0;
                 }
 
+                // bailingmoe3_loop: same tensors/layout, metadata prefix differs.
+                if (ml.get_arch_name() == "bailingmoe3_loop") {
+                    ml.get_key(LLM_KV_LOOP_DOT_START, hparams.loop_start);
+                    ml.get_key(LLM_KV_LOOP_DOT_END,   hparams.loop_end);
+                    ml.get_key(LLM_KV_LOOP_COUNT,     hparams.n_loops);
+                    ml.get_key(LLM_KV_LOOP_GATE_RANK, hparams.loop_gate_rank);
+
+                    const uint64_t core = hparams.loop_end > hparams.loop_start
+                        ? hparams.loop_end - hparams.loop_start : 0;
+                    const uint64_t slots = hparams.n_layer + (hparams.n_loops > 1 ? hparams.n_loops - 1 : 0) * core;
+                    if (hparams.n_loops < 2 || core == 0 || hparams.loop_end > hparams.n_layer ||
+                            hparams.loop_gate_rank == 0 || slots > LLAMA_MAX_LAYERS) {
+                        throw std::runtime_error(format(
+                                "bailingmoe3_loop: invalid loop core [%u, %u) with %u passes and gate rank %u for %u layers",
+                                hparams.loop_start, hparams.loop_end, hparams.n_loops,
+                                hparams.loop_gate_rank, hparams.n_layer));
+                    }
+                    hparams.n_layer_phys = hparams.n_layer;
+                    hparams.n_layer_all  = (uint32_t) slots;
+                }
+
                 model.type = e_model::MODEL_UNKNOWN;
             } break;
         case LLM_ARCH_DOTS1:

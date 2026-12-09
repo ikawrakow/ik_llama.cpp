@@ -790,6 +790,10 @@ static void expand_looped_layers(llama_model & model) {
             hparams.n_head_arr[il]               = hparams.n_head_arr[ip];
             hparams.n_head_kv_arr[il]            = hparams.n_head_kv_arr[ip];
             hparams.n_ff_arr[il]                 = hparams.n_ff_arr[ip];
+            hparams.n_ff_exp_arr[il]             = hparams.n_ff_exp_arr[ip];
+            hparams.n_expert_used_arr[il]        = hparams.n_expert_used_arr[ip];
+            hparams.swiglu_limits[il]            = hparams.swiglu_limits[ip];
+            hparams.swiglu_limits_shared[il]     = hparams.swiglu_limits_shared[ip];
             hparams.swa_layers[il]               = hparams.swa_layers[ip];
             hparams.recurrent_layer_arr[il]      = hparams.recurrent_layer_arr[ip];
             hparams.rope_dim_per_layer[il]       = hparams.rope_dim_per_layer[ip];
@@ -799,7 +803,10 @@ static void expand_looped_layers(llama_model & model) {
 
     hparams.n_layer = n_all;
     if (hparams.n_layer_kv_from_start > 0) {
-        hparams.n_layer_kv_from_start = n_all;
+        // Extend the KV span with replayed slots; never shrink it (SenseNova includes MTP).
+        if ((uint32_t) hparams.n_layer_kv_from_start < n_all) {
+            hparams.n_layer_kv_from_start = (int32_t) n_all;
+        }
     }
 }
 
@@ -5431,6 +5438,7 @@ bool create_tensors_helper::create_bailingmoe3_tensors(const LLM_TN & tn) {
     const uint32_t n_embd_head_qk_nope = hparams.n_embd_head_k(0) - hparams.n_rot;
     const uint32_t n_ff_exp         = hparams.n_ff_exp;
     const uint32_t n_ff_shexp       = hparams.n_ff_shexp * hparams.n_expert_shared;
+    const bool looped = hparams.n_layer_all > hparams.n_layer;
 
     model.tok_embd = create_tensor(ctx_input, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab});
     model.output_norm = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd});
@@ -5513,12 +5521,27 @@ bool create_tensors_helper::create_bailingmoe3_tensors(const LLM_TN & tn) {
             layer.ffn_up_shexp   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", il), {n_embd, n_ff_shexp}, flags);
         }
 
+        if (looped && il >= hparams.loop_start && il < hparams.loop_end) {
+            const int64_t rank = hparams.loop_gate_rank;
+            layer.loop_attn_ctrl_down   = create_tensor(ctx_layer, tn(LLM_TENSOR_LOOP_ATTN_CTRL_DOWN,   "weight", il), {2 * n_embd, rank});
+            layer.loop_attn_ctrl_forget = create_tensor(ctx_layer, tn(LLM_TENSOR_LOOP_ATTN_CTRL_FORGET, "weight", il), {rank, n_embd});
+            layer.loop_attn_ctrl_gain   = create_tensor(ctx_layer, tn(LLM_TENSOR_LOOP_ATTN_CTRL_GAIN,   "weight", il), {rank, n_embd});
+            layer.loop_ffn_ctrl_down    = create_tensor(ctx_layer, tn(LLM_TENSOR_LOOP_FFN_CTRL_DOWN,    "weight", il), {2 * n_embd, rank});
+            layer.loop_ffn_ctrl_forget  = create_tensor(ctx_layer, tn(LLM_TENSOR_LOOP_FFN_CTRL_FORGET,  "weight", il), {rank, n_embd});
+            layer.loop_ffn_ctrl_gain    = create_tensor(ctx_layer, tn(LLM_TENSOR_LOOP_FFN_CTRL_GAIN,    "weight", il), {rank, n_embd});
+            layer.loop_msg_query        = create_tensor(ctx_layer, tn(LLM_TENSOR_LOOP_MSG_QUERY,        "weight", il), {n_embd, 2});
+        }
+
         if (is_mtp_layer) {
             layer.nextn.eh_proj = create_tensor(ctx_split, tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", il), {2 * n_embd, n_embd}, flags);
             layer.nextn.enorm   = create_tensor(ctx_layer, tn(LLM_TENSOR_NEXTN_ENORM, "weight", il), {n_embd}, flags);
             layer.nextn.hnorm   = create_tensor(ctx_layer, tn(LLM_TENSOR_NEXTN_HNORM, "weight", il), {n_embd}, flags);
             layer.layer_out_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_LAYER_OUT_NORM, "weight", il), {n_embd}, flags);
         }
+    }
+
+    if (looped) {
+        expand_looped_layers(model);
     }
 
     return use_mmap_buffer;

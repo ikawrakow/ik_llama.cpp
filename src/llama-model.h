@@ -386,6 +386,13 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate_tid2eid = nullptr;
 
     struct ggml_tensor * loop_msg_query = nullptr;
+    // two-site cross-pass adapter: attention and FFN gates
+    struct ggml_tensor * loop_attn_ctrl_down   = nullptr;
+    struct ggml_tensor * loop_attn_ctrl_forget = nullptr;
+    struct ggml_tensor * loop_attn_ctrl_gain   = nullptr;
+    struct ggml_tensor * loop_ffn_ctrl_down    = nullptr;
+    struct ggml_tensor * loop_ffn_ctrl_forget  = nullptr;
+    struct ggml_tensor * loop_ffn_ctrl_gain    = nullptr;
     std::array<struct ggml_tensor *, 4> loop_ctrl_down = {};
     std::array<struct ggml_tensor *, 4> loop_ctrl_forget = {};
     std::array<struct ggml_tensor *, 4> loop_ctrl_gain = {};

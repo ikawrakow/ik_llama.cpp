@@ -361,6 +361,11 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
         llm_kv.arch = LLM_ARCH_INKLING2_LOOP;
         llm_kv.metadata_prefix = "inkling2";
     }
+    // Loop variants share the base arch's tensors/graph; only the metadata prefix differs.
+    if (arch_name == "bailingmoe3_loop") {
+        llm_kv.arch = LLM_ARCH_BAILINGMOE3;
+        llm_kv.metadata_prefix = "bailingmoe3_loop";
+    }
 
     files.emplace_back(new llama_file(fname.c_str(), "rb"));
     contexts.emplace_back(ctx);

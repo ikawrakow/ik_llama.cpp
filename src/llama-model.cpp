@@ -2273,6 +2273,13 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
             { LLM_TENSOR_NEXTN_ENORM,        "blk.%d.nextn.enorm" },
             { LLM_TENSOR_NEXTN_HNORM,        "blk.%d.nextn.hnorm" },
             { LLM_TENSOR_LAYER_OUT_NORM,     "blk.%d.layer_output_norm" },
+            { LLM_TENSOR_LOOP_ATTN_CTRL_DOWN,   "blk.%d.loop_attn_ctrl_down" },
+            { LLM_TENSOR_LOOP_ATTN_CTRL_FORGET, "blk.%d.loop_attn_ctrl_forget" },
+            { LLM_TENSOR_LOOP_ATTN_CTRL_GAIN,   "blk.%d.loop_attn_ctrl_gain" },
+            { LLM_TENSOR_LOOP_FFN_CTRL_DOWN,    "blk.%d.loop_ffn_ctrl_down" },
+            { LLM_TENSOR_LOOP_FFN_CTRL_FORGET,  "blk.%d.loop_ffn_ctrl_forget" },
+            { LLM_TENSOR_LOOP_FFN_CTRL_GAIN,    "blk.%d.loop_ffn_ctrl_gain" },
+            { LLM_TENSOR_LOOP_MSG_QUERY,        "blk.%d.loop_msg_query" },
         },
     },
     {
