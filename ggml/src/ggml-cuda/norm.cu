@@ -1344,7 +1344,7 @@ void ggml_cuda_op_fused_rms_add(ggml_backend_cuda_context & ctx, ggml_tensor * a
 // Since the norm has no weight, its scale is a per-token scalar and can be applied after the dot products.
 // Phase 1 splits K into chunks (many blocks instead of one block per output row), phase 2 reduces the
 // chunk partials in a fixed order (deterministic) and applies the scale.
-static constexpr int rms_mm_chunk = 128;
+static constexpr int k_rms_mm_chunk = 128;
 
 static __device__ __forceinline__ float rms_mm_to_f(float v)         { return v; }
 static __device__ __forceinline__ float rms_mm_to_f(half v)          { return __half2float(v); }
@@ -1355,10 +1355,10 @@ static __global__ void k_rms_norm_mul_mat_partial(const float * __restrict__ x, 
         const int K, const int N, const int64_t sx1, const int64_t sw1, const int n_chunks) {
     const int chunk = blockIdx.x;
     const int t     = blockIdx.y;
-    const int k0    = chunk * rms_mm_chunk;
+    const int k0    = chunk * k_rms_mm_chunk;
 
-    __shared__ float xs[rms_mm_chunk];
-    for (int j = threadIdx.x; j < rms_mm_chunk; j += blockDim.x) {
+    __shared__ float xs[k_rms_mm_chunk];
+    for (int j = threadIdx.x; j < k_rms_mm_chunk; j += blockDim.x) {
         xs[j] = k0 + j < K ? x[t*sx1 + k0 + j] : 0.0f;
     }
     __syncthreads();
@@ -1372,13 +1372,13 @@ static __global__ void k_rms_norm_mul_mat_partial(const float * __restrict__ x, 
         float sum = 0.0f;
         if (r == N) {
 #pragma unroll
-            for (int j = lane; j < rms_mm_chunk; j += WARP_SIZE) {
+            for (int j = lane; j < k_rms_mm_chunk; j += WARP_SIZE) {
                 sum += xs[j] * xs[j];
             }
         } else {
             const w_t * wr = w + r*sw1 + k0;
 #pragma unroll
-            for (int j = lane; j < rms_mm_chunk; j += WARP_SIZE) {
+            for (int j = lane; j < k_rms_mm_chunk; j += WARP_SIZE) {
                 if (k0 + j < K) {
                     sum += xs[j] * rms_mm_to_f(wr[j]);
                 }
@@ -1438,7 +1438,7 @@ void ggml_cuda_op_rms_norm_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int K        = x->ne[0];
     const int N        = w->ne[1];
     const int nt       = x->ne[1];
-    const int n_chunks = (K + rms_mm_chunk - 1) / rms_mm_chunk;
+    const int n_chunks = (K + k_rms_mm_chunk - 1) / k_rms_mm_chunk;
 
     ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) nt * n_chunks * (N + 1));
     cudaStream_t stream = ctx.stream();
@@ -1448,13 +1448,13 @@ void ggml_cuda_op_rms_norm_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int64_t sw1 = w->nb[1] / ggml_type_size(w->type);
     switch (w->type) {
         case GGML_TYPE_F32:
-            k_rms_norm_mul_mat_partial<<<grid1, rms_mm_chunk, 0, stream>>>((const float *) x->data, (const float *) w->data, part.get(), K, N, sx1, sw1, n_chunks);
+            k_rms_norm_mul_mat_partial<<<grid1, k_rms_mm_chunk, 0, stream>>>((const float *) x->data, (const float *) w->data, part.get(), K, N, sx1, sw1, n_chunks);
             break;
         case GGML_TYPE_F16:
-            k_rms_norm_mul_mat_partial<<<grid1, rms_mm_chunk, 0, stream>>>((const float *) x->data, (const half *) w->data, part.get(), K, N, sx1, sw1, n_chunks);
+            k_rms_norm_mul_mat_partial<<<grid1, k_rms_mm_chunk, 0, stream>>>((const float *) x->data, (const half *) w->data, part.get(), K, N, sx1, sw1, n_chunks);
             break;
         default:
-            k_rms_norm_mul_mat_partial<<<grid1, rms_mm_chunk, 0, stream>>>((const float *) x->data, (const nv_bfloat16 *) w->data, part.get(), K, N, sx1, sw1, n_chunks);
+            k_rms_norm_mul_mat_partial<<<grid1, k_rms_mm_chunk, 0, stream>>>((const float *) x->data, (const nv_bfloat16 *) w->data, part.get(), K, N, sx1, sw1, n_chunks);
             break;
     }
     k_rms_norm_mul_mat_final<<<nt, 512, 0, stream>>>(part.get(), (float *) mm->data, K, N, n_chunks, mm->nb[1] / sizeof(float), eps);
