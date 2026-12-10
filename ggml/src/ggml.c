@@ -11,7 +11,7 @@
 #include "ggml-utils.h"
 #include "ggml-quants.h"
 #include "ggml.h"
-#include "ggml-numa.h"
+#include "ggml-numa-impl.h"
 #include "ggml-moe-prefetch.h"
 #include "iqk/iqk_quantize.h"
 #include "iqk/iqk_cpu_ops.h"

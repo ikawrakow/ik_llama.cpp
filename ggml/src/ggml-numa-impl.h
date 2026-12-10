@@ -6,9 +6,9 @@
 //
 #pragma once
 
-#include "ggml.h"
+#include "ggml-numa.h"
 
-// Internal NUMA helpers. Existing public declarations remain in ggml.h.
+// Implementation details shared by ggml.c and ggml-numa.c. Not part of the installed API.
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -30,7 +30,7 @@ static inline void * ggml_numa_tensor_data(const struct ggml_tensor * t, int nod
     return t->data;
 }
 
-// Raw topology count (zero before initialization); unlike the public count, no fallback to one.
+// Raw topology count (zero before initialization); unlike the extension API count, no fallback to one.
 int ggml_numa_detected_node_count(void);
 bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth, int64_t * row0, int64_t * row1, int * ith_n, int * nth_n);
 void ggml_numa_owner_thread_rows(int64_t row0, int64_t row1, int64_t unit, int ith, int nth, int64_t * first, int64_t * last);

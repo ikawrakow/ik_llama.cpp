@@ -10,6 +10,7 @@
 #include "llama-model.h"
 #include "llama-hparams.h"
 #include "ggml.h"
+#include "ggml-numa.h"
 #include "ggml-backend.h"
 
 #include <algorithm>
@@ -47,6 +48,22 @@ void llama_numa_resync_kv(llama_kv_cache & cache, bool with_v) {
     }
 }
 
+// Clear tensor copy tables before freeing the node buffers they reference.
+// Also handles partially initialized copies during allocation failure or exception unwinding.
+void llama_numa_free_kv_copies(llama_kv_cache & cache) {
+    for (struct ggml_context * ctx : cache.ctxs) {
+        for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            ggml_numa_tensor_clear_copies(t);
+        }
+    }
+    for (auto & mb : cache.numa_copy_bufs) {
+        for (size_t n = 1; n < mb.node_base.size(); ++n) { // node 0 aliases the original buffer
+            ggml_numa_free(mb.node_base[n], mb.size);
+        }
+    }
+    cache.numa_copy_bufs.clear();
+}
+
 // Must run before the model's original contexts and buffers are freed.
 void llama_numa_free_model_copies(llama_model & model) {
     // --numa shard: per-tensor copy tables and the node copies of the weights
@@ -56,7 +73,7 @@ void llama_numa_free_model_copies(llama_model & model) {
         }
     }
     for (auto & mb : model.numa_copy_bufs) {
-        for (int n = 1; n < ggml_numa_node_count(); ++n) { // node_base[0] is the original buffer
+        for (size_t n = 1; n < mb.node_base.size(); ++n) { // node_base[0] is the original buffer
             ggml_numa_free(mb.node_base[n], mb.size);
         }
         ggml_numa_free(mb.shard0, mb.size);
@@ -498,6 +515,7 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         std::vector<llama_byte_range> keep[2]; // populated pages of each node copy (offsets)
         size_t populated[2] = { 0, 0 };
         void * copy[2] = { nullptr, nullptr };
+        llama_model::numa_copy_buffer registration; // pointer storage prepared before any original pages are released
     };
     std::vector<shard_plan> plans;
     std::map<const ggml_tensor *, int64_t> unit_of;
@@ -748,6 +766,15 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
     for (const auto & p : plans) protected_capacity += p.ext.size();
     model.numa_shard_protected.reserve(protected_capacity);
     model.numa_copy_bufs.reserve(model.numa_copy_bufs.size() + plans.size() + 1);
+    for (auto & p : plans) {
+        p.registration.node_base.resize(ggml_numa_node_count(), nullptr);
+    }
+    ggml_tensor * extra_out = model.output_mtp_ptr.get();
+    const bool copy_extra_out = extra_out && extra_out->data && extra_out->buffer && ggml_backend_buffer_is_host(extra_out->buffer);
+    llama_model::numa_copy_buffer extra_registration;
+    if (copy_extra_out) {
+        extra_registration.node_base.resize(ggml_numa_node_count(), nullptr);
+    }
 
     const int64_t t_start = ggml_time_us();
     auto free_copies = [&plans]() {
@@ -883,14 +910,13 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
             model.numa_shard_protected.push_back(r);
         }
 
-        llama_model::numa_copy_buffer mb;
+        auto & mb = p.registration;
         mb.buf  = p.buf;
         mb.size = p.size;
-        for (int n = 0; n < GGML_NUMA_MAX_NODES; ++n) mb.node_base[n] = nullptr;
         mb.node_base[0] = p.base;      // fully copied tensors on node 0: the original buffer
         mb.node_base[1] = p.copy[1];
         mb.shard0       = p.copy[0];   // sharded tensors on node 0: its sparse copy
-        model.numa_copy_bufs.push_back(mb);
+        model.numa_copy_bufs.push_back(std::move(mb));
     }
     } catch (const std::exception & e) {
         GGML_ABORT("NUMA shard: failure while populating copies / releasing original weight pages: %s", e.what());
@@ -919,13 +945,11 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
     }
 
     // the requantized output head (-mtprot) has its own buffer: copied to both nodes
-    ggml_tensor * extra_out = model.output_mtp_ptr.get();
-    if (extra_out && extra_out->data && extra_out->buffer && ggml_backend_buffer_is_host(extra_out->buffer)) {
-        llama_model::numa_copy_buffer mb;
+    if (copy_extra_out) {
+        auto & mb = extra_registration;
         mb.buf  = extra_out->buffer;
         mb.size = ggml_backend_buffer_get_size(extra_out->buffer);
         void * base = ggml_backend_buffer_get_base(extra_out->buffer);
-        for (int n = 0; n < GGML_NUMA_MAX_NODES; ++n) mb.node_base[n] = nullptr;
         mb.node_base[0] = base;
         llama_numa_bind_parallel(base, mb.size, 0);
         void * p1 = llama_numa_copy_to_node(base, mb.size, 1);
@@ -936,7 +960,7 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
             node_data[0] = (char *) base + off;
             node_data[1] = (char *) p1 + off;
             ggml_numa_tensor_set_copies(extra_out, node_data);
-            model.numa_copy_bufs.push_back(mb);
+            model.numa_copy_bufs.push_back(std::move(mb));
             ++n_copied;
         } else {
             LLAMA_LOG_WARN("%s: NUMA shard: could not copy %s to node 1\n", __func__, extra_out->name);
@@ -1096,125 +1120,119 @@ bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache, const llama_hparams
         return false;
     }
 
-    for (auto buf : cache.bufs) {
-        if (!buf || !ggml_backend_buffer_is_host(buf)) {
-            continue;
-        }
-        llama_kv_cache::numa_copy_buffer mb;
-        mb.buf  = buf;
-        mb.size = ggml_backend_buffer_get_size(buf);
-        void * base = ggml_backend_buffer_get_base(buf);
-        for (int n = 0; n < GGML_NUMA_MAX_NODES; ++n) {
-            mb.node_base[n] = nullptr;
-        }
-        mb.node_base[0] = base;            // node 0's copy is the original (cleared) buffer
-        if (std::find(cache.numa_preplaced_bufs.begin(), cache.numa_preplaced_bufs.end(), buf) == cache.numa_preplaced_bufs.end()) {
-            llama_numa_bind_parallel(base, mb.size, 0);  // best effort
-        }
-        // whole pages inside the recurrent-state tensors of this buffer: never writable or populated in the copies
-        std::vector<std::pair<size_t, size_t>> holes;
-        {
-            const size_t pg = (size_t) ggml_numa_page_size();
-            for (const ggml_tensor * t : state) {
-                if (t->buffer != buf) continue;
-                const size_t a = (size_t) ((const char *) t->data - (const char *) base), b = a + ggml_nbytes(t);
-                const size_t ha = (a + pg - 1) / pg * pg, hb = b / pg * pg;
-                if (ha < hb) holes.push_back({ ha, hb });
+    try {
+        for (auto buf : cache.bufs) {
+            if (!buf || !ggml_backend_buffer_is_host(buf)) {
+                continue;
             }
-            std::sort(holes.begin(), holes.end());
-        }
-        bool ok = true;
-        for (int n = 1; n < n_nodes; ++n) {
-            // mmap(ANON) is zero-filled, matching the cleared buffer. With state holes the copy is reserved PROT_NONE
-            // and only the pages around the holes are made writable, so the holes are never charged or populated
-            // (a huge page cannot span the writable and PROT_NONE parts).
-            void * p = nullptr;
-#if defined(__gnu_linux__)
-            if (!holes.empty()) {
-                p = ggml_numa_reserve(mb.size, n);
-                size_t at = 0;
-                for (size_t i = 0; p && i <= holes.size(); ++i) {
-                    const size_t end = i < holes.size() ? holes[i].first : mb.size;
-                    if (at < end && mprotect((char *) p + at, end - at, PROT_READ | PROT_WRITE) != 0) {
-                        LLAMA_LOG_WARN("%s: NUMA shard: making the node %d KV copy writable failed: %s\n",
-                                __func__, n, strerror(errno));
-                        ggml_numa_free(p, mb.size);
-                        p = nullptr;
-                    }
-                    if (i < holes.size()) at = holes[i].second;
+            // Allocate the pointer vector and register ownership before allocating any node buffers.
+            // A later exception can then release all copies through llama_numa_free_kv_copies.
+            cache.numa_copy_bufs.push_back({ buf, ggml_backend_buffer_get_size(buf),
+                                            std::vector<void *>(n_nodes, nullptr) });
+            auto & mb = cache.numa_copy_bufs.back();
+            void * base = ggml_backend_buffer_get_base(buf);
+            mb.node_base[0] = base;            // node 0's copy is the original (cleared) buffer
+            if (std::find(cache.numa_preplaced_bufs.begin(), cache.numa_preplaced_bufs.end(), buf) == cache.numa_preplaced_bufs.end()) {
+                llama_numa_bind_parallel(base, mb.size, 0);  // best effort
+            }
+            // whole pages inside the recurrent-state tensors of this buffer: never writable or populated in the copies
+            std::vector<std::pair<size_t, size_t>> holes;
+            {
+                const size_t pg = (size_t) ggml_numa_page_size();
+                for (const ggml_tensor * t : state) {
+                    if (t->buffer != buf) continue;
+                    const size_t a = (size_t) ((const char *) t->data - (const char *) base), b = a + ggml_nbytes(t);
+                    const size_t ha = (a + pg - 1) / pg * pg, hb = b / pg * pg;
+                    if (ha < hb) holes.push_back({ ha, hb });
                 }
-            } else
-#endif
-            p = ggml_numa_alloc(mb.size, n);
-            if (!p) { ok = false; break; }
-            // populate now, on the node, so the memory is taken here and not by a later fault (state holes skipped)
-            llama_numa_parallel_range(n, mb.size, [p, &holes](size_t b, size_t e) {
-                for (const auto & h : holes) {
-                    if (h.second <= b) continue;
-                    if (h.first >= e) break;
-                    if (h.first > b) memset((char *) p + b, 0, h.first - b);
-                    b = std::max(b, h.second);
-                }
-                if (b < e) memset((char *) p + b, 0, e - b);
-            });
-            mb.node_base[n] = p;
-        }
-        if (!ok) {
+                std::sort(holes.begin(), holes.end());
+            }
+            bool ok = true;
             for (int n = 1; n < n_nodes; ++n) {
-                ggml_numa_free(mb.node_base[n], mb.size);
+                // mmap(ANON) is zero-filled, matching the cleared buffer. With state holes the copy is reserved PROT_NONE
+                // and only the pages around the holes are made writable, so the holes are never charged or populated
+                // (a huge page cannot span the writable and PROT_NONE parts).
+                // Keep each allocation in the registered slot from the moment it is created.
+                void *& p = mb.node_base[n];
+#if defined(__gnu_linux__)
+                if (!holes.empty()) {
+                    p = ggml_numa_reserve(mb.size, n);
+                    size_t at = 0;
+                    for (size_t i = 0; p && i <= holes.size(); ++i) {
+                        const size_t end = i < holes.size() ? holes[i].first : mb.size;
+                        if (at < end && mprotect((char *) p + at, end - at, PROT_READ | PROT_WRITE) != 0) {
+                            LLAMA_LOG_WARN("%s: NUMA shard: making the node %d KV copy writable failed: %s\n",
+                                    __func__, n, strerror(errno));
+                            ggml_numa_free(p, mb.size);
+                            p = nullptr;
+                        }
+                        if (i < holes.size()) at = holes[i].second;
+                    }
+                } else
+#endif
+                p = ggml_numa_alloc(mb.size, n);
+                if (!p) { ok = false; break; }
+                // populate now, on the node, so the memory is taken here and not by a later fault (state holes skipped)
+                llama_numa_parallel_range(n, mb.size, [p, &holes](size_t b, size_t e) {
+                    for (const auto & h : holes) {
+                        if (h.second <= b) continue;
+                        if (h.first >= e) break;
+                        if (h.first > b) memset((char *) p + b, 0, h.first - b);
+                        b = std::max(b, h.second);
+                    }
+                    if (b < e) memset((char *) p + b, 0, e - b);
+                });
             }
-            for (auto & done : cache.numa_copy_bufs) {
-                for (int n = 1; n < n_nodes; ++n) {
-                    ggml_numa_free(done.node_base[n], done.size);
+            if (!ok) {
+                llama_numa_free_kv_copies(cache);
+                LLAMA_LOG_ERROR("%s: NUMA shard: allocation of the KV copies failed\n", __func__);
+                return false;
+            }
+        }
+
+        int n_copied = 0;
+        for (struct ggml_context * ctx : cache.ctxs) {
+            for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                if (!t->data || t->view_src || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
+                    continue;
                 }
+                const llama_kv_cache::numa_copy_buffer * mb = nullptr;
+                for (auto & cand : cache.numa_copy_bufs) {
+                    if (cand.buf == t->buffer) { mb = &cand; break; }
+                }
+                if (!mb || state.count(t)) {
+                    continue;
+                }
+                const size_t off = (const char *) t->data - (const char *) mb->node_base[0];
+                void * node_data[GGML_NUMA_MAX_NODES];
+                for (int n = 0; n < n_nodes; ++n) {
+                    node_data[n] = (char *) mb->node_base[n] + off;
+                }
+                ggml_numa_tensor_set_copies(t, node_data);
+                ++n_copied;
             }
-            cache.numa_copy_bufs.clear();
-            LLAMA_LOG_ERROR("%s: NUMA shard: allocation of the KV copies failed\n", __func__);
-            return false;
         }
-        cache.numa_copy_bufs.push_back(mb);
-    }
+        LLAMA_LOG_INFO("%s: NUMA shard: %d KV tensors copied to %d nodes\n", __func__, n_copied, n_nodes);
 
-    int n_copied = 0;
-    for (struct ggml_context * ctx : cache.ctxs) {
-        for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
-            if (!t->data || t->view_src || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
-                continue;
-            }
-            const llama_kv_cache::numa_copy_buffer * mb = nullptr;
-            for (auto & cand : cache.numa_copy_bufs) {
-                if (cand.buf == t->buffer) { mb = &cand; break; }
-            }
-            if (!mb || state.count(t)) {
-                continue;
-            }
-            const size_t off = (const char *) t->data - (const char *) mb->node_base[0];
-            void * node_data[GGML_NUMA_MAX_NODES];
-            for (int n = 0; n < n_nodes; ++n) {
-                node_data[n] = (char *) mb->node_base[n] + off;
-            }
-            ggml_numa_tensor_set_copies(t, node_data);
-            ++n_copied;
+        // recurrent state: node k processes the k-th 1/n_nodes range of heads of the active slot (see
+        // llama_numa_state_ranges), so those pages of every slot go to node k. For buffers placed before their clear
+        // this re-asserts the policy; otherwise it migrates the populated pages (best effort).
+        int n_state_rows = 0;
+        size_t n_state_failed = 0;
+        const int n_state_bound = llama_numa_state_ranges(cache, hparams, n_nodes, nullptr,
+            [&](uintptr_t a0, uintptr_t a1, int n) {
+                if (!ggml_numa_bind((void *) a0, (size_t) (a1 - a0), n)) ++n_state_failed;
+            }, &n_state_rows);
+        if (n_state_failed > 0) {
+            LLAMA_LOG_WARN("%s: NUMA shard: %zu recurrent state ranges could not be bound\n", __func__, n_state_failed);
         }
+        if (n_state_bound > 0) {
+            LLAMA_LOG_INFO("%s: NUMA shard: recurrent state of %d tensors (%d slots) placed by head range\n",
+                    __func__, n_state_bound, n_state_rows);
+        }
+        return true;
+    } catch (...) {
+        llama_numa_free_kv_copies(cache);
+        throw;
     }
-    LLAMA_LOG_INFO("%s: NUMA shard: %d KV tensors copied to %d nodes\n", __func__, n_copied, n_nodes);
-
-    // recurrent state: node k processes the k-th 1/n_nodes range of heads of the active slot (see
-    // llama_numa_state_ranges), so those pages of every slot go to node k. For buffers placed before their clear
-    // this re-asserts the policy; otherwise it migrates the populated pages (best effort).
-    int n_state_rows = 0;
-    size_t n_state_failed = 0;
-    const int n_state_bound = llama_numa_state_ranges(cache, hparams, n_nodes, nullptr,
-        [&](uintptr_t a0, uintptr_t a1, int n) {
-            if (!ggml_numa_bind((void *) a0, (size_t) (a1 - a0), n)) ++n_state_failed;
-        }, &n_state_rows);
-    if (n_state_failed > 0) {
-        LLAMA_LOG_WARN("%s: NUMA shard: %zu recurrent state ranges could not be bound\n", __func__, n_state_failed);
-    }
-    if (n_state_bound > 0) {
-        LLAMA_LOG_INFO("%s: NUMA shard: recurrent state of %d tensors (%d slots) placed by head range\n",
-                __func__, n_state_bound, n_state_rows);
-    }
-    return true;
 }
-

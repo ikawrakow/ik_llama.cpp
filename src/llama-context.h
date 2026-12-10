@@ -7,6 +7,7 @@
 #include "llama-spec-features.h"
 
 struct llama_model;
+void llama_numa_free_kv_copies(struct llama_kv_cache & cache);
 class llama_moe_cache;
 
 #include <vector>
@@ -174,7 +175,7 @@ struct llama_kv_cache {
     struct numa_copy_buffer {
         ggml_backend_buffer_t buf;
         size_t size;
-        void * node_base[GGML_NUMA_MAX_NODES];
+        std::vector<void *> node_base;
     };
     std::vector<numa_copy_buffer> numa_copy_bufs;
     // KV buffers placed before their first touch (llama_numa_preplace_kv): not migrated again
@@ -346,18 +347,7 @@ struct llama_kv_cache {
     bool per_step_restore(ggml_backend_sched_t sched, llama_ckpt_data ckpt_type, int step, uint32_t slot);
 
     ~llama_kv_cache() {
-        // --numa shard: per-tensor copy tables and the node copies of the KV buffers
-        for (struct ggml_context * ctx : ctxs) {
-            for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
-                ggml_numa_tensor_clear_copies(t);
-            }
-        }
-        for (auto & mb : numa_copy_bufs) {
-            for (int n = 1; n < ggml_numa_node_count(); ++n) { // node_base[0] is the original buffer
-                ggml_numa_free(mb.node_base[n], mb.size);
-            }
-        }
-        numa_copy_bufs.clear();
+        llama_numa_free_kv_copies(*this);
         for (struct ggml_context * ctx : ctxs) {
             ggml_free(ctx);
         }

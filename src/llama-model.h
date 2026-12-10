@@ -726,7 +726,7 @@ struct llama_model {
     struct numa_copy_buffer {
         ggml_backend_buffer_t buf;
         size_t size;
-        void * node_base[GGML_NUMA_MAX_NODES];
+        std::vector<void *> node_base;
         void * shard0 = nullptr;
     };
     mutable std::vector<numa_copy_buffer> numa_copy_bufs;

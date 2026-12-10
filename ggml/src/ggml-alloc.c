@@ -1,6 +1,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend-impl.h"
 #include "ggml.h"
+#include "ggml-numa.h"
 #include "ggml-impl.h"
 #include <assert.h>
 #include <limits.h>

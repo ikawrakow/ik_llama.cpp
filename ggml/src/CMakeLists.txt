@@ -1370,10 +1370,11 @@ endif()
 
 add_library(ggml
             ../include/ggml.h
+            ../include/ggml-numa.h
             ../include/ggml-alloc.h
             ../include/ggml-backend.h
             ggml.c
-            ggml-numa.h
+            ggml-numa-impl.h
             ggml-numa.c
             ggml-alloc.c
             ggml-backend.cpp

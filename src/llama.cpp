@@ -35,6 +35,7 @@
 #include "unicode.h"
 
 #include "ggml.h"
+#include "ggml-numa.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "ggml-backend.h"

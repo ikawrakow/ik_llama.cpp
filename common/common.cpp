@@ -10,6 +10,7 @@
 #endif
 
 #include "common.h"
+#include "ggml-numa.h"
 // Change JSON_ASSERT from assert() to GGML_ASSERT:
 #define JSON_ASSERT GGML_ASSERT
 #include "llama-vocab.h"

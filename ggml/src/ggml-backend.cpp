@@ -1,6 +1,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#include "ggml-numa.h"
 #include "ggml-rpc.h"
 #include "ggml-moe-prefetch.h"
 

@@ -4,7 +4,7 @@
 // MIT license
 // SPDX-License-Identifier: MIT
 //
-#include "ggml-numa.h"
+#include "ggml-numa-impl.h"
 #include "ggml-impl.h"
 
 #include <errno.h>
