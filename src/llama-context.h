@@ -169,6 +169,15 @@ struct llama_kv_cache {
     std::vector<struct ggml_context *> ctxs;
     std::vector<ggml_backend_buffer_t> bufs;
 
+    // --numa shard: per-node copies of each host KV buffer. node_base[0] is the original buffer; the others are
+    // allocated with ggml_numa_alloc and freed in the destructor.
+    struct numa_copy_buffer {
+        ggml_backend_buffer_t buf;
+        size_t size;
+        void * node_base[GGML_NUMA_MAX_NODES];
+    };
+    std::vector<numa_copy_buffer> numa_copy_bufs;
+
     size_t total_size() const {
         size_t size = 0;
         for (ggml_backend_buffer_t buf : bufs) {
@@ -331,6 +340,18 @@ struct llama_kv_cache {
     bool per_step_restore(ggml_backend_sched_t sched, llama_ckpt_data ckpt_type, int step, uint32_t slot);
 
     ~llama_kv_cache() {
+        // --numa shard: per-tensor copy tables and the node copies of the KV buffers
+        for (struct ggml_context * ctx : ctxs) {
+            for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                ggml_numa_tensor_clear_copies(t);
+            }
+        }
+        for (auto & mb : numa_copy_bufs) {
+            for (int n = 1; n < ggml_numa_node_count(); ++n) { // node_base[0] is the original buffer
+                ggml_numa_free(mb.node_base[n], mb.size);
+            }
+        }
+        numa_copy_bufs.clear();
         for (struct ggml_context * ctx : ctxs) {
             ggml_free(ctx);
         }

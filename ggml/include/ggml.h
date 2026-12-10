@@ -869,7 +869,10 @@ extern "C" {
 
         void * extra; // extra things e.g. for ggml-cuda.cu
 
-        // char padding[4];
+        // --numa shard: per-node copies of this tensor's data, NULL for most tensors
+        void * data_numa;
+
+        char padding[8];
     };
 
     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
@@ -947,6 +950,8 @@ extern "C" {
         bool   no_alloc;   // don't allocate memory for the tensor data
     };
 
+    #define GGML_NUMA_MAX_NODES 8
+
     // numa strategies
     enum ggml_numa_strategy {
         GGML_NUMA_STRATEGY_DISABLED   = 0,
@@ -954,6 +959,7 @@ extern "C" {
         GGML_NUMA_STRATEGY_ISOLATE    = 2,
         GGML_NUMA_STRATEGY_NUMACTL    = 3,
         GGML_NUMA_STRATEGY_MIRROR     = 4,
+        GGML_NUMA_STRATEGY_SHARD      = 5,
         GGML_NUMA_STRATEGY_COUNT
     };
 
@@ -980,6 +986,34 @@ extern "C" {
 
     GGML_API void    ggml_numa_init(enum ggml_numa_strategy numa); // call once for better performance on NUMA systems
     GGML_API bool    ggml_is_numa(void); // true if init detected that system has >1 NUMA node
+
+    // NUMA shard (GGML_NUMA_STRATEGY_SHARD, Linux, two nodes): large weights are split by rows between the nodes
+    GGML_API int      ggml_numa_node_count(void);                  // number of NUMA nodes detected (>= 1)
+    GGML_API bool     ggml_numa_shard_active(void);                // strategy SHARD on two nodes
+    GGML_API int      ggml_numa_node_for_thread(int ith, int nth); // block split of threads across nodes
+
+    // memory bound to a NUMA node (mmap + mbind)
+    GGML_API void *   ggml_numa_alloc(size_t size, int node);
+    // address space only: the whole range is PROT_NONE (no commit charge); the caller makes the parts it
+    // populates writable with mprotect. Free with ggml_numa_free. Linux only (NULL elsewhere).
+    GGML_API void *   ggml_numa_reserve(size_t size, int node);
+    GGML_API void     ggml_numa_free(void * ptr, size_t size);
+    // best-effort migration of a populated range to a node (mbind + MPOL_MF_MOVE); false (errno set) on failure
+    GGML_API bool     ggml_numa_bind(void * ptr, size_t size, int node);
+    GGML_API size_t   ggml_numa_page_size(void);                   // base page size (4096 if unknown)
+    // attach/detach per-node copies of a tensor's data; node_data has ggml_numa_node_count() entries
+    GGML_API void     ggml_numa_tensor_set_copies(struct ggml_tensor * tensor, void * const * node_data);
+    GGML_API void     ggml_numa_tensor_clear_copies(struct ggml_tensor * tensor);
+    // a node's copy of a (possibly view) tensor's data, or tensor->data when it has none
+    GGML_API void *   ggml_numa_tensor_node_data(const struct ggml_tensor * tensor, int node);
+    // mark a weight with copies as sharded: unit = rows of one ownership unit (the tensor's rows, or one half of a
+    // merged gate/up expert tensor); its views inherit it. 0 = not sharded.
+    GGML_API void     ggml_numa_tensor_set_shard_unit(struct ggml_tensor * tensor, int64_t unit);
+    GGML_API int64_t  ggml_numa_tensor_shard_unit(const struct ggml_tensor * tensor);
+    // node 0 owns rows [0, B) of a sharded weight, node 1 the rest: B = rows/2 rounded down to 16
+    GGML_API int64_t  ggml_numa_owner_boundary(int64_t rows);
+    // copy node 0's data to the other nodes' copies after a write outside the graph (state restore, K-shift, clear)
+    GGML_API void     ggml_numa_tensor_resync(struct ggml_tensor * tensor);
 
     GGML_API void    ggml_print_object (const struct ggml_object * obj);
     GGML_API void    ggml_print_objects(const struct ggml_context * ctx);
