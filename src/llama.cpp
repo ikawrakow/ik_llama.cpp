@@ -1280,7 +1280,8 @@ static inline bool llama_kv_qnext_seq_id_in_range(const llama_kv_cache & cache, 
     return n_slots > 0 && seq_id >= 0 && (uint32_t) seq_id < n_slots;
 }
 
-static bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache);
+static bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache, const llama_hparams & hparams);
+static void llama_numa_preplace_kv(struct llama_kv_cache & cache, const llama_hparams & hparams, ggml_backend_buffer_t buf);
 
 static bool llama_mtp_tail_uses_layer_cache(const llama_model & model) {
     return model.hparams.nextn_predict_layers > 0 &&
@@ -1845,6 +1846,13 @@ static bool llama_kv_cache_init(
                 LLAMA_LOG_ERROR("%s: failed to allocate buffer for kv cache\n", __func__);
                 return false;
             }
+            // --numa shard: node policy of the buffer and of the recurrent state's head ranges, before the clear
+            try {
+                llama_numa_preplace_kv(cache, hparams, buf);
+            } catch (...) {
+                ggml_backend_buffer_free(buf);   // not owned by cache.bufs yet
+                throw;
+            }
             ggml_backend_buffer_clear(buf, 0);
             LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
             cache.bufs.push_back(buf);
@@ -1878,7 +1886,7 @@ static bool llama_kv_cache_init(
 #endif
 
     // --numa shard: a copy of the KV cache per node (writes are replicated in the graph, reads are node-local)
-    if (!llama_numa_copy_kv_cache(cache)) {
+    if (!llama_numa_copy_kv_cache(cache, hparams)) {
         return false;
     }
 
@@ -2522,8 +2530,117 @@ bool  llama_kv_cache::llama_ckpt_mode_equal(llama_ckpt_data ckpt_type, int mode)
     return ckpt.selected_spec_mode == mode;
 }
 
-bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens) {
+// --numa shard: placement of the per-step delta-net checkpoints. The fused delta-net op writes each step's state
+// from the threads that own each head range; the restore copies node k's 1/n_nodes byte share with node k's
+// threads, and the active state is placed by equal head ranges. When the writer partition of node k's threads is
+// exactly the k-th equal head range, those pages of every step are bound to node k; otherwise they are left where
+// they are. On allocation the bind comes before the clear, so pages fault on their node; on reuse the bind
+// migrates them with their contents (best effort). n_threads = batch threads (per-step saves run in batches).
+struct llama_ckpt_numa_plan {
+    struct range { uintptr_t a0, a1; int node; };
+    std::vector<range> ranges;
+    int n_layers = 0, n_failed = 0, n_nodes = 1, n_threads = 0, steps = 0;
+    uintptr_t pg = 4096;
+    const char * when = "";
+};
+
+static llama_ckpt_numa_plan llama_per_step_numa_bind(llama_kv_cache::gpu_checkpoint & ckpt, const llama_model & model,
+        int max_tokens, int n_threads, const char * when) {
+    llama_ckpt_numa_plan plan;
+    plan.when = when;
+    plan.n_threads = n_threads;
+    plan.steps = max_tokens - 1;
+    const int n_nodes = ggml_numa_shard_active() ? ggml_numa_node_count() : 1;
+    plan.n_nodes = n_nodes;
+    if (n_nodes <= 1 || max_tokens <= 1) {
+        return plan;
+    }
+    ckpt.per_step_numa_threads = n_threads;
+    const int num_v_heads = model.hparams.ssm_dt_rank;
+    const int head_v_dim  = num_v_heads > 0 ? (int) (model.hparams.ssm_d_inner / num_v_heads) : 0;
+    const char * skip = nullptr;
+    if (num_v_heads <= 0 || head_v_dim <= 0) {
+        skip = "no delta-net heads";
+    } else if (n_threads <= 0) {
+        skip = "thread count unknown";
+    } else if (num_v_heads % n_nodes != 0) {
+        skip = "head count not divisible by the node count";
+    }
+    for (int n = 0; n < n_nodes && !skip; ++n) {
+        int first = -1, cnt = 0;
+        for (int t = 0; t < n_threads; ++t) {
+            if (ggml_numa_node_for_thread(t, n_threads) == n) { if (first < 0) first = t; ++cnt; }
+        }
+        int h0 = 0, h1 = 0;
+        if (cnt == 0 || !ggml_delta_net_thread_heads(head_v_dim, num_v_heads, first, first + cnt, n_threads, &h0, &h1)) {
+            skip = "writer partition splits a head or is not known";
+        } else if (h0 != num_v_heads * n / n_nodes || h1 != num_v_heads * (n + 1) / n_nodes) {
+            skip = "writer head ranges differ from the equal split used by restore";
+        }
+    }
+    if (skip) {
+        LLAMA_LOG_INFO("%s: NUMA shard (%s): per-step checkpoints not bound%s: %s (%d threads)\n", __func__, when,
+                ckpt.per_step_numa_bound ? ", earlier placement kept" : "", skip, n_threads);
+        return plan;
+    }
+
+    const uintptr_t pg = (uintptr_t) ggml_numa_page_size();
+    plan.pg = pg;
+    auto rd = [pg](uintptr_t a) { return a & ~(pg - 1); };
+    auto ru = [pg](uintptr_t a) { return (a + pg - 1) & ~(pg - 1); };
+    const size_t head_bytes = (size_t) head_v_dim * head_v_dim * sizeof(float);
+    const size_t step_bytes = (size_t) num_v_heads * head_bytes;
+    for (const auto & per_layer : ckpt.per_step_ssm) {
+        // unsplit host tensors only (split recurrent state lives on other backends)
+        if (per_layer.size() != 1) continue;
+        const ggml_tensor * t = per_layer.front();
+        if (!t || !t->data || !t->buffer || !ggml_backend_buffer_is_host(t->buffer) ||
+                ggml_nbytes(t) != (size_t) (max_tokens - 1) * step_bytes) {
+            continue;
+        }
+        for (int st = 0; st < max_tokens - 1; ++st) {
+            const uintptr_t base = (uintptr_t) t->data + (size_t) st * step_bytes;
+            for (int n = 0; n < n_nodes; ++n) {
+                const uintptr_t s0 = base + (size_t) (num_v_heads * n / n_nodes) * head_bytes;
+                const uintptr_t s1 = base + (size_t) (num_v_heads * (n + 1) / n_nodes) * head_bytes;
+                // a page across an internal boundary goes to the earlier node (as for the state); pages shared
+                // with the neighbouring step or tensor are left alone
+                const uintptr_t a0 = ru(s0);
+                const uintptr_t a1 = n + 1 == n_nodes ? rd(s1) : ru(s1);
+                if (a1 > a0) plan.ranges.push_back({ a0, a1, n });
+            }
+        }
+        ++plan.n_layers;
+    }
+    for (const auto & r : plan.ranges) {
+        if (!ggml_numa_bind((void *) r.a0, (size_t) (r.a1 - r.a0), r.node)) {
+            if (plan.n_failed++ == 0) {
+                LLAMA_LOG_WARN("%s: NUMA shard: binding checkpoint range %p + %zu to node %d failed: %s\n",
+                        __func__, (void *) r.a0, (size_t) (r.a1 - r.a0), r.node, strerror(errno));
+            }
+        }
+    }
+    if (!plan.ranges.empty()) {
+        ckpt.per_step_numa_bound = plan.n_failed < (int) plan.ranges.size();
+    }
+    return plan;
+}
+
+static void llama_per_step_numa_report(const llama_ckpt_numa_plan & plan) {
+    if (plan.ranges.empty()) {
+        return;
+    }
+    LLAMA_LOG_INFO("%s: NUMA shard (%s): per-step checkpoints of %d layers x %d steps bound by head range across %d nodes "
+                   "(%d threads): %zu ranges, %d binds failed\n", __func__, plan.when, plan.n_layers, plan.steps,
+                   plan.n_nodes, plan.n_threads, plan.ranges.size(), plan.n_failed);
+}
+
+bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, int n_threads) {
     if (ckpt.per_step_max_allocated >= max_tokens) {
+        // reused: place again if the batch thread count changed (the writer partition depends on it)
+        if (n_threads > 0 && n_threads != ckpt.per_step_numa_threads) {
+            llama_per_step_numa_report(llama_per_step_numa_bind(ckpt, model, ckpt.per_step_max_allocated, n_threads, "reuse"));
+        }
         return true;
     }
 
@@ -2683,7 +2800,6 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens) {
             ckpt.release_per_step();
             return false;
         }
-        ggml_backend_buffer_clear(buf, 0);
         LLAMA_LOG_INFO("%s: %10s per-step buffer = %8.2f MiB (max_tokens=%d)\n", __func__,
                        ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0, max_tokens);
         ckpt.per_step_ctxs.push_back(ctx);
@@ -2691,6 +2807,12 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens) {
     }
 
     ckpt.per_step_max_allocated = max_tokens;
+    // bind before the first touch, then clear (the clear populates the pages on their node)
+    const llama_ckpt_numa_plan numa_plan = llama_per_step_numa_bind(ckpt, model, max_tokens, n_threads, "alloc");
+    for (ggml_backend_buffer_t b : ckpt.per_step_bufs) {
+        ggml_backend_buffer_clear(b, 0);
+    }
+    llama_per_step_numa_report(numa_plan);
     return true;
 }
 
@@ -2810,6 +2932,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
     for (auto backend : backends_to_sync) {
         ggml_backend_synchronize(backend);
     }
+
 
     size_t host_bytes = 0;
     for (const auto & c : host_copies) host_bytes += c.bytes;
@@ -10380,9 +10503,91 @@ static bool llama_numa_place_weights(const llama_model & model) {
     return llama_numa_shard_model_weights(model);
 }
 
+// Recurrent state (the s_l tensors in the KV cache): each row is one slot,
+// [conv state | delta-net state, head-major (+ optional tail)]. The fused delta-net op splits whole heads over
+// threads in contiguous ranges and threads are split into contiguous blocks per node, so node k processes the
+// k-th 1/n_nodes range of heads of the active slot. Calls fn(a0, a1, k) with the whole pages of
+// node k's range in every slot row (a page shared by two nodes' ranges goes to the earlier node; pages before
+// the delta-net state or past its end are never included), for the tensors in `buf` (all host ones if null).
+// Returns the number of state tensors visited; *n_rows (if set) gets the number of slot rows.
+static int llama_numa_state_ranges(const llama_kv_cache & cache, const llama_hparams & hparams, int n_nodes,
+                                   ggml_backend_buffer_t buf, const std::function<void(uintptr_t, uintptr_t, int)> & fn,
+                                   int * n_rows) {
+    if (n_rows) *n_rows = 0;
+    if (!hparams.use_qnext_state_layout || hparams.ssm_dt_rank <= 0 || hparams.ssm_d_inner <= 0 || n_nodes < 2) {
+        return 0;
+    }
+    const size_t key_dim        = (size_t) hparams.ssm_d_state * hparams.ssm_n_group;
+    const size_t conv_dim       = 2*key_dim + hparams.ssm_d_inner;
+    const size_t conv_state_dim = (hparams.ssm_d_conv > 0 ? hparams.ssm_d_conv - 1 : 0) * conv_dim;
+    const size_t n_heads        = hparams.ssm_dt_rank;
+    const size_t head_v_dim     = hparams.ssm_d_inner / hparams.ssm_dt_rank;
+    const size_t head_bytes     = head_v_dim*head_v_dim*sizeof(float);
+    const uintptr_t pg = (uintptr_t) ggml_numa_page_size();
+    auto rd = [pg](uintptr_t a) { return a & ~(pg - 1); };
+    auto ru = [pg](uintptr_t a) { return (a + pg - 1) & ~(pg - 1); };
+    int n_tensors = 0;
+    for (auto * t : cache.s_l) {
+        if (!t || !t->data || !t->buffer || !ggml_backend_buffer_is_host(t->buffer) || t->type != GGML_TYPE_F32) {
+            continue;
+        }
+        if (buf && t->buffer != buf) {
+            continue;
+        }
+        if ((size_t) t->ne[0] < conv_state_dim + n_heads*head_v_dim*head_v_dim) {
+            continue;
+        }
+        for (int64_t r = 0; r < t->ne[1]; ++r) {
+            const uintptr_t ssm = (uintptr_t) t->data + r*t->nb[1] + conv_state_dim*sizeof(float);
+            for (int n = 0; n < n_nodes; ++n) {
+                const uintptr_t s0 = ssm + (n_heads*n/n_nodes)*head_bytes;
+                const uintptr_t s1 = ssm + (n_heads*(n + 1)/n_nodes)*head_bytes;
+                const uintptr_t a0 = ru(s0);
+                const uintptr_t a1 = n + 1 == n_nodes ? rd(s1) : ru(s1);
+                if (a1 > a0) {
+                    fn(a0, a1, n);
+                }
+            }
+            if (n_rows) ++*n_rows;
+        }
+        ++n_tensors;
+    }
+    return n_tensors;
+}
+
+// --numa shard: set the node policy of a host KV buffer before its initial clear: the whole buffer on node 0, whose
+// copy it is, and each node's head range of the recurrent state on that node. The pages are then allocated on
+// their node at first touch, at a size the policy allows (a 2 MiB block holding two nodes' ranges gets 4 KiB pages).
+// Migrating them after the clear instead can require splitting populated huge pages, which can fail silently.
+static void llama_numa_preplace_kv(struct llama_kv_cache & cache, const llama_hparams & hparams, ggml_backend_buffer_t buf) {
+    if (!buf || !ggml_backend_buffer_is_host(buf) || !ggml_numa_shard_active()) {
+        return;
+    }
+    const int n_nodes = ggml_numa_node_count();
+    if (!ggml_numa_bind(ggml_backend_buffer_get_base(buf), ggml_backend_buffer_get_size(buf), 0)) {
+        LLAMA_LOG_WARN("%s: NUMA shard: could not set node 0 policy on a KV buffer (%s); it will be migrated after the clear\n",
+                __func__, strerror(errno));
+        return;
+    }
+    size_t failed = 0;
+    int n_rows = 0;
+    const int n_tensors = llama_numa_state_ranges(cache, hparams, n_nodes, buf, [&](uintptr_t a0, uintptr_t a1, int n) {
+        if (!ggml_numa_bind((void *) a0, (size_t) (a1 - a0), n)) ++failed;
+    }, &n_rows);
+    if (failed > 0) {
+        LLAMA_LOG_WARN("%s: NUMA shard: %zu recurrent state ranges could not be bound before the clear; they will be migrated after it\n",
+                __func__, failed);
+    }
+    cache.numa_preplaced_bufs.push_back(buf);
+    LLAMA_LOG_INFO("%s: NUMA shard: KV buffer %.2f MiB node 0 policy set before clear%s\n", __func__,
+            ggml_backend_buffer_get_size(buf)/1048576.0,
+            n_tensors > 0 ? (", recurrent state of " + std::to_string(n_tensors) + " tensors (" + std::to_string(n_rows) +
+                             " slots) by head range").c_str() : "");
+}
+
 // --numa shard: a copy of each host KV buffer per node, each K/V tensor pointed at its copies. The copies start
 // zeroed (as the cleared cache); writes are replicated by ggml_numa_replicate_kv_write, reads are node-local.
-static bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache) {
+static bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache, const llama_hparams & hparams) {
     if (!ggml_numa_shard_active() || !cache.numa_copy_bufs.empty()) {
         return true;
     }
@@ -10434,7 +10639,9 @@ static bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache) {
             mb.node_base[n] = nullptr;
         }
         mb.node_base[0] = base;            // node 0's copy is the original (cleared) buffer
-        llama_numa_bind_parallel(base, mb.size, 0);  // best effort
+        if (std::find(cache.numa_preplaced_bufs.begin(), cache.numa_preplaced_bufs.end(), buf) == cache.numa_preplaced_bufs.end()) {
+            llama_numa_bind_parallel(base, mb.size, 0);  // best effort
+        }
         // whole pages inside the recurrent-state tensors of this buffer: never writable or populated in the copies
         std::vector<std::pair<size_t, size_t>> holes;
         {
@@ -10523,6 +10730,22 @@ static bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache) {
     }
     LLAMA_LOG_INFO("%s: NUMA shard: %d KV tensors copied to %d nodes\n", __func__, n_copied, n_nodes);
 
+    // recurrent state: node k processes the k-th 1/n_nodes range of heads of the active slot (see
+    // llama_numa_state_ranges), so those pages of every slot go to node k. For buffers placed before their clear
+    // this re-asserts the policy; otherwise it migrates the populated pages (best effort).
+    int n_state_rows = 0;
+    size_t n_state_failed = 0;
+    const int n_state_bound = llama_numa_state_ranges(cache, hparams, n_nodes, nullptr,
+        [&](uintptr_t a0, uintptr_t a1, int n) {
+            if (!ggml_numa_bind((void *) a0, (size_t) (a1 - a0), n)) ++n_state_failed;
+        }, &n_state_rows);
+    if (n_state_failed > 0) {
+        LLAMA_LOG_WARN("%s: NUMA shard: %zu recurrent state ranges could not be bound\n", __func__, n_state_failed);
+    }
+    if (n_state_bound > 0) {
+        LLAMA_LOG_INFO("%s: NUMA shard: recurrent state of %d tensors (%d slots) placed by head range\n",
+                __func__, n_state_bound, n_state_rows);
+    }
     return true;
 }
 
@@ -12324,7 +12547,7 @@ static bool alloc_conv_windows(llama_kv_cache & kv, int history, int max_tokens)
     return true;
 }
 
-static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, llama_ckpt_data ckpt_type, int max_tokens) {
+static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, llama_ckpt_data ckpt_type, int max_tokens, int n_threads) {
     if (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_LFM2) {
         return ckpt_type.type == LLAMA_CHECKPOINT_SPEC && kv.checkpoint_alloc_shadows(ckpt_type) &&
             alloc_conv_windows(kv, model.hparams.n_shortconv_l_cache - 1, max_tokens);
@@ -12370,7 +12593,7 @@ static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & mode
     }
 
 
-    if (!kv.per_step_alloc(model, max_tokens)) {
+    if (!kv.per_step_alloc(model, max_tokens, n_threads)) {
         kv.save_per_step_ssm = false;
         return false;
     }
@@ -12494,7 +12717,7 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
     const auto prepare_per_step = [&]() {
         return is_dsv4
             ? llama_dsv4_spec_ckpt_prepare(ctx, ckpt_type, LLAMA_SPEC_CKPT_PER_STEP, max_tokens)
-            : spec_ckpt_try_per_step(kv, ctx->model, ckpt_type, max_tokens);
+            : spec_ckpt_try_per_step(kv, ctx->model, ckpt_type, max_tokens, (int) ctx->cparams.n_threads_batch);
     };
     const auto prepare_gpu_fallback = [&]() {
         // the standard Mamba-2 layout keeps the conv window in k_l; checkpoint_alloc_shadows

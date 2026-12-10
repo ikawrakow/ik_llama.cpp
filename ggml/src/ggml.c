@@ -5656,6 +5656,22 @@ size_t ggml_numa_page_size(void) {
 #endif
 }
 
+bool ggml_delta_net_thread_heads(int head_dim, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1) {
+#if GGML_USE_IQK_MULMAT
+    return iqk_fused_delta_net_thread_heads(head_dim, n_heads, ith0, ith1, nth, h0, h1);
+#else
+    // ggml_compute_forward_delta_net_f32 fallback: whole-head split
+    UNUSED(head_dim);
+    if (nth <= 0 || ith0 < 0 || ith1 < ith0 || ith1 > nth || n_heads <= 0 || !h0 || !h1) {
+        return false;
+    }
+    const int hpt = (n_heads + nth - 1) / nth;
+    *h0 = MIN(ith0 * hpt, n_heads);
+    *h1 = MIN(ith1 * hpt, n_heads);
+    return true;
+#endif
+}
+
 // Configure the hierarchical barrier for a thread count, single-threaded before the workers start. Active with
 // --numa shard only, where threads are pinned per node by the same block split as ggml_numa_node_for_thread.
 static void ggml_numa_barrier_setup(int n_threads) {
@@ -32523,6 +32539,9 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
     if (nt <= 1 || n_items <= 0) {
         return false;
     }
+    // --numa shard: each node's threads copy that node's share of every range
+    const bool shard   = ggml_numa_shard_active();
+    const int  n_nodes = shard ? ggml_numa_node_count() : 1;
 #if defined(__gnu_linux__)
     cpu_set_t saved_affinity;
     const bool restore_affinity = pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
@@ -32543,12 +32562,22 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
             }
         }
 #endif
+        // this thread's node and its rank among that node's threads (block split, as in compute)
+        const int node = shard ? ggml_numa_node_for_thread(ith, nth) : 0;
+        int first = 0, cnt = 0;
+        for (int t = 0; t < nth; ++t) {
+            const int tn = shard ? ggml_numa_node_for_thread(t, nth) : 0;
+            if (tn == node) { if (cnt == 0) first = t; ++cnt; }
+        }
+        const int r = ith - first;
         for (int k = 0; k < n_items; ++k) {
             const size_t bytes = items[k].bytes;
-            const size_t first = bytes * ith / nth;
-            const size_t last  = bytes * (ith + 1) / nth;
-            if (last > first) {
-                memcpy((char *) items[k].dst + first, (const char *) items[k].src + first, last - first);
+            const size_t a  = bytes * node / n_nodes;
+            const size_t b  = bytes * (node + 1) / n_nodes;
+            const size_t ta = a + (b - a) * r / cnt;
+            const size_t tb = a + (b - a) * (r + 1) / cnt;
+            if (tb > ta) {
+                memcpy((char *) items[k].dst + ta, (const char *) items[k].src + ta, tb - ta);
             }
         }
     }

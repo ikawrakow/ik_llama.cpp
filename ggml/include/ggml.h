@@ -1001,6 +1001,9 @@ extern "C" {
     // best-effort migration of a populated range to a node (mbind + MPOL_MF_MOVE); false (errno set) on failure
     GGML_API bool     ggml_numa_bind(void * ptr, size_t size, int node);
     GGML_API size_t   ggml_numa_page_size(void);                   // base page size (4096 if unknown)
+    // heads whose state the fused delta-net op writes from threads [ith0, ith1) of nth (one sequence);
+    // false when that range does not start and end on head boundaries or the split is not known
+    GGML_API bool     ggml_delta_net_thread_heads(int head_dim, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1);
     // attach/detach per-node copies of a tensor's data; node_data has ggml_numa_node_count() entries
     GGML_API void     ggml_numa_tensor_set_copies(struct ggml_tensor * tensor, void * const * node_data);
     GGML_API void     ggml_numa_tensor_clear_copies(struct ggml_tensor * tensor);
