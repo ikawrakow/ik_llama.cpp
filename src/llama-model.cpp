@@ -2273,6 +2273,13 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
             { LLM_TENSOR_NEXTN_ENORM,        "blk.%d.nextn.enorm" },
             { LLM_TENSOR_NEXTN_HNORM,        "blk.%d.nextn.hnorm" },
             { LLM_TENSOR_LAYER_OUT_NORM,     "blk.%d.layer_output_norm" },
+            { LLM_TENSOR_LOOP_ATTN_CTRL_DOWN,   "blk.%d.loop_attn_ctrl_down" },
+            { LLM_TENSOR_LOOP_ATTN_CTRL_FORGET, "blk.%d.loop_attn_ctrl_forget" },
+            { LLM_TENSOR_LOOP_ATTN_CTRL_GAIN,   "blk.%d.loop_attn_ctrl_gain" },
+            { LLM_TENSOR_LOOP_FFN_CTRL_DOWN,    "blk.%d.loop_ffn_ctrl_down" },
+            { LLM_TENSOR_LOOP_FFN_CTRL_FORGET,  "blk.%d.loop_ffn_ctrl_forget" },
+            { LLM_TENSOR_LOOP_FFN_CTRL_GAIN,    "blk.%d.loop_ffn_ctrl_gain" },
+            { LLM_TENSOR_LOOP_MSG_QUERY,        "blk.%d.loop_msg_query" },
         },
     },
     {
@@ -2999,6 +3006,8 @@ std::string llama_model_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_IQ5_KS_R4:return "IQ5_KS_R4 - 5.25 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ5_KS_R16:return "IQ5_KS_R16 - 5.25 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ4_KSS:  return "IQ4_KSS - 4.0 bpw";
+        case LLAMA_FTYPE_MOSTLY_IQ4_NT:   return "IQ4_NT - 4.1 bpw";
+        case LLAMA_FTYPE_MOSTLY_IQ3_NT:   return "IQ3_NT - 3.1 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ5_KS:   return "IQ5_KS - 5.25 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ2_K:    return "IQ2_K - 2.375 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ2_K_R4: return "IQ2_K_R4 - 2.375 bpw";

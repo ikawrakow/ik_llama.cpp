@@ -17,6 +17,13 @@ static ggml_tensor * qwen4exp_grouped_rms(
     return ggml_fused_grouped_rms_norm(ctx0, t, w, hparams.f_norm_rms_eps, hc_dim / x->ne[0]);
 }
 
+static bool qwen4exp_has_lora(llama_context & lctx, ggml_tensor * w) {
+    for (auto & it : lctx.lora_adapters) {
+        if (it.first->get_weight(w)) return true;
+    }
+    return false;
+}
+
 // the low-rank down/up pair is a gate over the normalized streams, not a mixing matrix
 static ggml_tensor * qwen4exp_hc_mix(
         ggml_context      * ctx0,
@@ -39,10 +46,26 @@ static ggml_tensor * qwen4exp_hc_mix(
     ggml_tensor * xn = qwen4exp_grouped_rms(ctx0, hparams, x, w_norm, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
-    ggml_tensor * lo = llm_build_context::llm_build_lora_mm(lctx, ctx0, w_down, xn);
+    ggml_tensor * lo;
+    ggml_tensor * w_both = inject && nt == 1 ? w_down->view_src : nullptr;
+    if (w_both && ggml_is_quantized(w_both->type) &&
+            !qwen4exp_has_lora(lctx, w_down) && !qwen4exp_has_lora(lctx, w_inject)) {
+        ggml_tensor * both = ggml_mul_mat(ctx0, w_both, xn);
+        cb(both, "mix_down_inject", il);
+        const int32_t n_lo  = w_down->ne[1];
+        const int32_t n_inj = w_inject->ne[1];
+        const size_t  o_lo  = w_down->view_offs/w_both->nb[1]*both->nb[0];
+        const size_t  o_inj = w_inject->view_offs/w_both->nb[1]*both->nb[0];
+        lo      = ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, both, n_lo, o_lo), n_lo, 1);
+        *inject = ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, both, n_inj, o_inj), n_inj, 1);
+    } else {
+        lo = llm_build_context::llm_build_lora_mm(lctx, ctx0, w_down, xn);
+        if (inject) {
+            *inject = llm_build_context::llm_build_lora_mm(lctx, ctx0, w_inject, xn);
+        }
+    }
     cb(lo, "mix_down", il);
     if (inject) {
-        *inject = llm_build_context::llm_build_lora_mm(lctx, ctx0, w_inject, xn);
         cb(*inject, "hc_inject", il);
         ggml_build_forward_expand(gf, lo);
         ggml_build_forward_expand(gf, *inject);

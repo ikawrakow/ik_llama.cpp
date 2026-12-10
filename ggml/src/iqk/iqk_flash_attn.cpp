@@ -646,6 +646,16 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                     R += j*Dv;
                     accumulate_qkv(Dv, M, S, Mj[j], Sj[j], Racc, R);
                 }
+                if (sinks) {
+                    float s = ((const float *)sinks)[j];
+                    if (s > M) {
+                        float m = expf(M - s);
+                        for (int i = 0; i < Dv; ++i) Racc[i] *= m;
+                        S = S*m + 1;
+                    } else {
+                        S += expf(s - M);
+                    }
+                }
                 float norm = S > 0 ? 1/S : 1;
                 for (int i = 0; i < Dv; ++i) Racc[i] *= norm;
             }
@@ -715,6 +725,16 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                         auto Sj = Mj + nq_this_j;
                         R += jj*Dv;
                         accumulate_qkv(Dv, M, S, Mj[jj], Sj[jj], Racc, R);
+                    }
+                    if (sinks) {
+                        float s = ((const float *)sinks)[j];
+                        if (s > M) {
+                            float m = expf(M - s);
+                            for (int i = 0; i < Dv; ++i) Racc[i] *= m;
+                            S = S*m + 1;
+                        } else {
+                            S += expf(s - M);
+                        }
                     }
                     float norm = S > 0 ? 1/S : 1;
                     for (int i = 0; i < Dv; ++i) Racc[i] *= norm;

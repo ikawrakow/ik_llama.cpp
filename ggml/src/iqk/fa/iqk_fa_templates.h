@@ -610,9 +610,14 @@ struct HelperQ40 final : public BaseHelper {
 
 struct HelperQ41 final : public BaseHelper {
     using Base = BaseHelper;
-    using block_q8 = block_q8_2;
     constexpr static ggml_type type = GGML_TYPE_Q4_1;
+#ifdef __aarch64__
+    using block_q8 = block_q8_1;
+    constexpr static int block_size_q = QK8_1;
+#else
+    using block_q8 = block_q8_2;
     constexpr static int block_size_q = QK8_2;
+#endif
     HelperQ41(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)

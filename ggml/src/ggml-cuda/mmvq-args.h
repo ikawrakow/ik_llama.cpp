@@ -25,5 +25,6 @@ struct mmvq_args {
     float          limit;
     float          beta;
     float          beta_linear;
+    float        * dst_g = nullptr;
 };
 

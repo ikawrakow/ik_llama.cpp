@@ -386,6 +386,13 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate_tid2eid = nullptr;
 
     struct ggml_tensor * loop_msg_query = nullptr;
+    // two-site cross-pass adapter: attention and FFN gates
+    struct ggml_tensor * loop_attn_ctrl_down   = nullptr;
+    struct ggml_tensor * loop_attn_ctrl_forget = nullptr;
+    struct ggml_tensor * loop_attn_ctrl_gain   = nullptr;
+    struct ggml_tensor * loop_ffn_ctrl_down    = nullptr;
+    struct ggml_tensor * loop_ffn_ctrl_forget  = nullptr;
+    struct ggml_tensor * loop_ffn_ctrl_gain    = nullptr;
     std::array<struct ggml_tensor *, 4> loop_ctrl_down = {};
     std::array<struct ggml_tensor *, 4> loop_ctrl_forget = {};
     std::array<struct ggml_tensor *, 4> loop_ctrl_gain = {};
@@ -575,6 +582,15 @@ struct llama_model {
 
     llama_hparams hparams = {};
     llama_vocab   vocab;
+
+    struct nt_exact { struct ggml_tensor * cols = nullptr; struct ggml_tensor * vals = nullptr; };
+    std::unordered_map<const struct ggml_tensor *, nt_exact> nt_exact_map;
+    const nt_exact * nt_exact_cols(const struct ggml_tensor * t) const {
+        if (!t || nt_exact_map.empty()) return nullptr;
+        while (t->view_src && t->view_offs == 0 && ggml_are_same_shape(t, t->view_src)) t = t->view_src;
+        auto it = nt_exact_map.find(t);
+        return it == nt_exact_map.end() ? nullptr : &it->second;
+    }
 
     // Prism ternary Hadamard rotations, keyed by GGUF weight name (empty for other models)
     std::unordered_map<std::string, llama_hadamard_transform> hadamard_map;

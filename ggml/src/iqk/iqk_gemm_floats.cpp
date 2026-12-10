@@ -896,33 +896,59 @@ IQK_NOINLINE void mul_mat_Qx_Qy_NxN(int n, const char * cx, size_t bx, int ix0, 
 
 template <int nrc_y, int nrc_x, bool is_multiple_of_k_step>
 IQK_NOINLINE void mul_mat_f16_f16_NxN(int n, const char * cx, size_t bx, int ix0, const DataInfo& info) {
-    assert(n%QF16Base::k_step == 0);
+    assert(!is_multiple_of_k_step || n%QF16Base::k_step == 0);
     int nb = n/QF16Base::k_step;
     QF16<nrc_y> y(info);
     QF16<nrc_x> x(cx + ix0*bx, bx);
     QF16Base::Data xv[nrc_x];
     QF16Base::Acc  acc[nrc_x*nrc_y];
-    auto yv = y.load1(0, 0);
-    for (int ix = 0; ix < nrc_x; ++ix) {
-        xv[ix] = x.load1(ix, 0);
-        acc[ix] = QF16Base::acc_first(yv, xv[ix]);
-    }
-    for (int iy = 1; iy < nrc_y; ++iy) {
-        yv = y.load1(iy, 0);
-        for (int ix = 0; ix < nrc_x; ++ix) acc[nrc_x*iy + ix] = QF16Base::acc_first(yv, xv[ix]);
-    }
-    for (int i = 1; i < nb; ++i) {
-        yv = y.load1(0, i);
+    QF16Base::Data yv;
+    if constexpr (is_multiple_of_k_step) {
+        auto yv = y.load1(0, 0);
         for (int ix = 0; ix < nrc_x; ++ix) {
-            xv[ix] = x.load1(ix, i);
-            acc[ix] = QF16Base::acc(acc[ix], yv, xv[ix]);
+            xv[ix] = x.load1(ix, 0);
+            acc[ix] = QF16Base::acc_first(yv, xv[ix]);
         }
         for (int iy = 1; iy < nrc_y; ++iy) {
-            yv = y.load1(iy, i);
-            for (int ix = 0; ix < nrc_x; ++ix) acc[nrc_x*iy + ix] = QF16Base::acc(acc[nrc_x*iy + ix], yv, xv[ix]);
+            yv = y.load1(iy, 0);
+            for (int ix = 0; ix < nrc_x; ++ix) acc[nrc_x*iy + ix] = QF16Base::acc_first(yv, xv[ix]);
         }
-    }
-    if constexpr (!is_multiple_of_k_step) {
+        for (int i = 1; i < nb; ++i) {
+            yv = y.load1(0, i);
+            for (int ix = 0; ix < nrc_x; ++ix) {
+                xv[ix] = x.load1(ix, i);
+                acc[ix] = QF16Base::acc(acc[ix], yv, xv[ix]);
+            }
+            for (int iy = 1; iy < nrc_y; ++iy) {
+                yv = y.load1(iy, i);
+                for (int ix = 0; ix < nrc_x; ++ix) acc[nrc_x*iy + ix] = QF16Base::acc(acc[nrc_x*iy + ix], yv, xv[ix]);
+            }
+        }
+    } else {
+        if (nb == 0) {
+            for (int i = 0; i < nrc_x*nrc_y; ++i) acc[i] = vdupq_n_f16(0);
+        } else {
+            yv = y.load1(0, 0);
+            for (int ix = 0; ix < nrc_x; ++ix) {
+                xv[ix] = x.load1(ix, 0);
+                acc[ix] = QF16Base::acc_first(yv, xv[ix]);
+            }
+            for (int iy = 1; iy < nrc_y; ++iy) {
+                yv = y.load1(iy, 0);
+                for (int ix = 0; ix < nrc_x; ++ix) acc[nrc_x*iy + ix] = QF16Base::acc_first(yv, xv[ix]);
+            }
+        }
+        for (int i = 1; i < nb; ++i) {
+            yv = y.load1(0, i);
+            for (int ix = 0; ix < nrc_x; ++ix) {
+                xv[ix] = x.load1(ix, i);
+                acc[ix] = QF16Base::acc(acc[ix], yv, xv[ix]);
+            }
+            for (int iy = 1; iy < nrc_y; ++iy) {
+                yv = y.load1(iy, i);
+                for (int ix = 0; ix < nrc_x; ++ix) acc[nrc_x*iy + ix] = QF16Base::acc(acc[nrc_x*iy + ix], yv, xv[ix]);
+            }
+        }
         int nb4 = n/4;
         for (int i = (QF16Base::k_step/4)*nb; i < nb4; ++i) {
             yv = y.load_tail(0, i);
@@ -1009,20 +1035,24 @@ void mul_mat_f16_f16_T(int n, const void * vx, size_t bx, const DataInfo& info, 
 
 template <int nrc_x, bool is_multiple_of_k_step>
 IQK_NOINLINE void mul_mat_f16_f16_Nx1(int n, const char * cx, size_t bx, int ix0, const DataInfo& info) {
-    assert(n%QF16Base::k_step == 0);
+    assert(!is_multiple_of_k_step || n%QF16Base::k_step == 0);
     int nb = n/QF16Base::k_step;
     QF16<1> y(info);
     QF16<nrc_x> x(cx + ix0*bx, bx);
     QF16Base::Acc  acc[4*nrc_x];
-    auto yv = y.loadx(0, 0);
-    for (int ix = 0; ix < nrc_x; ++ix) {
-        for (int k = 0; k < 4; ++k) {
-            auto xv = x.load1(ix, k);
-            acc[4*ix+k] = QF16Base::acc_first(yv.val[k], xv);
+    if (nb < 4) {
+        for (int i = 0; i < 4*nrc_x; ++i) acc[i] = vdupq_n_f16(0);
+    } else {
+        auto yv = y.loadx(0, 0);
+        for (int ix = 0; ix < nrc_x; ++ix) {
+            for (int k = 0; k < 4; ++k) {
+                auto xv = x.load1(ix, k);
+                acc[4*ix+k] = QF16Base::acc_first(yv.val[k], xv);
+            }
         }
     }
     for (int i = 1; i < nb/4; ++i) {
-        yv = y.loadx(0, i);
+        auto yv = y.loadx(0, i);
         for (int ix = 0; ix < nrc_x; ++ix) {
             for (int k = 0; k < 4; ++k) {
                 auto xv = x.load1(ix, 4*i+k);

@@ -99,9 +99,6 @@ lookup_result lookup(
     const auto share_maps = lctx.moe_cache->get_cpu_share_maps(il, n_tokens, selected_experts->ne[0]);
     if (complete && cache_backend && share_maps.gpu && share_maps.cpu &&
             share_maps.gpu_bias && share_maps.cpu_bias) {
-        // direct ids: no separate map-lookup splits in the overlap path. The GPU map lookup opens the cached-expert
-        // split (planning + fills run in its input copy, after the CPU inputs were pre-copied), the CPU map lookup
-        // runs on the CPU in the CPU expert split. Only for layers without expert biases (allow_direct).
         const bool direct = allow_direct;
         ggml_tensor * direct_lookup_ids = nullptr;
         auto lookup_ids_for = [&]() {
