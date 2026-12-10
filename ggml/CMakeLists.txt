@@ -220,6 +220,7 @@ include(CMakePackageConfigHelpers)
 # all public headers
 set(GGML_PUBLIC_HEADERS
     include/ggml.h
+    include/ggml-numa.h
     include/ggml-alloc.h
     include/ggml-backend.h
     include/ggml-cann.h

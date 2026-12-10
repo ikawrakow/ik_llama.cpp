@@ -7,6 +7,7 @@
 #include "llama-spec-features.h"
 
 struct llama_model;
+void llama_numa_free_kv_copies(struct llama_kv_cache & cache);
 class llama_moe_cache;
 
 #include <vector>
@@ -169,6 +170,17 @@ struct llama_kv_cache {
     std::vector<struct ggml_context *> ctxs;
     std::vector<ggml_backend_buffer_t> bufs;
 
+    // --numa shard: per-node copies of each host KV buffer. node_base[0] is the original buffer; the others are
+    // allocated with ggml_numa_alloc and freed in the destructor.
+    struct numa_copy_buffer {
+        ggml_backend_buffer_t buf;
+        size_t size;
+        std::vector<void *> node_base;
+    };
+    std::vector<numa_copy_buffer> numa_copy_bufs;
+    // KV buffers placed before their first touch (llama_numa_preplace_kv): not migrated again
+    std::vector<ggml_backend_buffer_t> numa_preplaced_bufs;
+
     size_t total_size() const {
         size_t size = 0;
         for (ggml_backend_buffer_t buf : bufs) {
@@ -210,6 +222,8 @@ struct llama_kv_cache {
         int32_t conv_offset = -1;
         int32_t per_step_n_tokens = 0;
         int32_t per_step_max_allocated = 0;
+        int32_t per_step_numa_threads = -1;   // batch threads the NUMA placement was decided for (-1: never)
+        bool    per_step_numa_bound = false;  // checkpoints currently bound by head range
         int64_t per_step_ssm_state_size = 0;
         int64_t per_step_conv_state_dim = 0;
         int64_t per_step_conv_dim = 0;
@@ -280,6 +294,8 @@ struct llama_kv_cache {
             conv_restore_graphs.clear();
             per_step_n_tokens = 0;
             per_step_max_allocated = 0;
+            per_step_numa_threads = -1;
+            per_step_numa_bound = false;
             per_step_ssm_state_size = 0;
             per_step_conv_state_dim = 0;
             per_step_conv_dim = 0;
@@ -327,10 +343,11 @@ struct llama_kv_cache {
     bool llama_ckpt_mode_equal(llama_ckpt_data ckpt_type, int mode) const;
 
     // Per-step checkpoint: allocate, restore step k's full state (SSM + conv) to cache
-    bool per_step_alloc(const llama_model & model, int max_tokens);
+    bool per_step_alloc(const llama_model & model, int max_tokens, int n_threads = 0);
     bool per_step_restore(ggml_backend_sched_t sched, llama_ckpt_data ckpt_type, int step, uint32_t slot);
 
     ~llama_kv_cache() {
+        llama_numa_free_kv_copies(*this);
         for (struct ggml_context * ctx : ctxs) {
             ggml_free(ctx);
         }
