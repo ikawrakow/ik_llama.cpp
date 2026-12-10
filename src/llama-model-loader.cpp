@@ -1809,26 +1809,60 @@ bool llama_model_loader::load_all_data(
         if (fd < 0) {
             return false;
         }
-        std::unique_ptr<uint8_t, decltype(&std::free)> bounce((uint8_t *) std::aligned_alloc(align, chunk), &std::free);
-        if (!bounce) {
-            close(fd);
-            return false;
-        }
-        const size_t end = offs + n_size;
-        for (size_t pos = offs & ~(align - 1); pos < end; ) {
-            const size_t  want = std::min(chunk, ((end - pos) + align - 1) & ~(align - 1));
-            const ssize_t got  = pread(fd, bounce.get(), want, (off_t) pos);
-            if (got <= 0) {
-                const int err = errno;
-                close(fd);
-                throw std::runtime_error(format("direct read error in tensor '%s': %s", name,
-                            got < 0 ? strerror(err) : "unexpected end of file"));
+        // Very large tensors (e.g. a 150 GiB per-layer embedding table) would otherwise be read by a
+        // single worker at ~8 GB/s while the others are idle: split them into interleaved 64 MiB
+        // chunks read by several threads (LLAMA_LOAD_DIRECT_SPLIT, default 8; 1 disables it).
+        static const int n_split_max = getenv("LLAMA_LOAD_DIRECT_SPLIT") ? std::max(1, atoi(getenv("LLAMA_LOAD_DIRECT_SPLIT"))) : 8;
+        const int n_split = n_size >= (size_t(16) << 30) ? n_split_max : 1;
+        const size_t end   = offs + n_size;
+        const size_t first = offs & ~(align - 1);
+        const size_t n_chunks = (end - first + chunk - 1) / chunk;
+        std::atomic<bool> ok{true};
+        std::string err_msg;
+        std::mutex err_mutex;
+        auto read_chunks = [&](int ith) {
+            std::unique_ptr<uint8_t, decltype(&std::free)> bounce((uint8_t *) std::aligned_alloc(align, chunk), &std::free);
+            if (!bounce) {
+                std::lock_guard<std::mutex> lock(err_mutex);
+                ok = false; err_msg = "bounce buffer allocation failed";
+                return;
             }
-            const size_t lo = std::max(pos, offs), hi = std::min(pos + (size_t) got, end);
-            memcpy(dst + (lo - offs), bounce.get() + (lo - pos), hi - lo);
-            pos += (size_t) got;
+            for (size_t ic = ith; ic < n_chunks && ok; ic += n_split) {
+                const size_t pos = first + ic*chunk;
+                size_t done = 0;
+                const size_t want = std::min(chunk, ((end - pos) + align - 1) & ~(align - 1));
+                while (done < want) {
+                    const ssize_t got = pread(fd, bounce.get() + done, want - done, (off_t) (pos + done));
+                    if (got <= 0) {
+                        const int err = errno;
+                        std::lock_guard<std::mutex> lock(err_mutex);
+                        ok = false; err_msg = got < 0 ? strerror(err) : "unexpected end of file";
+                        return;
+                    }
+                    done += (size_t) got;
+                    if (pos + done >= end) {
+                        break;
+                    }
+                }
+                const size_t lo = std::max(pos, offs), hi = std::min(pos + done, end);
+                memcpy(dst + (lo - offs), bounce.get() + (lo - pos), hi - lo);
+            }
+        };
+        if (n_split == 1) {
+            read_chunks(0);
+        } else {
+            std::vector<std::thread> threads;
+            for (int ith = 0; ith < n_split; ++ith) {
+                threads.emplace_back(read_chunks, ith);
+            }
+            for (auto & t : threads) {
+                t.join();
+            }
         }
         close(fd);
+        if (!ok) {
+            throw std::runtime_error(format("direct read error in tensor '%s': %s", name, err_msg.c_str()));
+        }
         n_direct_bytes.fetch_add(n_size, std::memory_order_relaxed);
         return true;
     };
