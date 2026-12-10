@@ -4167,7 +4167,7 @@ bool create_tensors_helper::create_deepseek2_tensors(const LLM_TN & tn) {
             auto wq = ml.require_tensor_meta(q_name.c_str());
             auto wk = ml.require_tensor_meta(k_name.c_str());
             GGML_ASSERT(wq && wk);
-            if (wq->type == wk->type) {
+            if (wq->type == wk->type && wq->type != GGML_TYPE_IQ4_NT && wq->type != GGML_TYPE_IQ3_NT) {
                 GGML_ASSERT(wq->ne[0] == wk->ne[0]);
                 layer.wkq_a_mqa = ggml_new_tensor_2d(ctx_split, wq->type, wq->ne[0], wq->ne[1] + wk->ne[1]);
                 if (wq->type == GGML_TYPE_F8_E4M3_KS || wq->type == GGML_TYPE_F8_E4M3_B128) {
@@ -4519,7 +4519,7 @@ bool create_tensors_helper::create_glm_dsa_tensors(const LLM_TN & tn) {
             auto wq = ml.require_tensor_meta(q_name.c_str());
             auto wk = ml.require_tensor_meta(k_name.c_str());
             GGML_ASSERT(wq && wk);
-            if (wq->type == wk->type) {
+            if (wq->type == wk->type && wq->type != GGML_TYPE_IQ4_NT && wq->type != GGML_TYPE_IQ3_NT) {
                 GGML_ASSERT(wq->ne[0] == wk->ne[0]);
                 layer.wkq_a_mqa = ggml_new_tensor_2d(ctx_split, wq->type, wq->ne[0], wq->ne[1] + wk->ne[1]);
                 if (wq->type == GGML_TYPE_F8_E4M3_KS || wq->type == GGML_TYPE_F8_E4M3_B128) {
@@ -6298,6 +6298,10 @@ bool create_tensors_helper::merge_up_gate_exps(const LLM_TN & tn, int i, int bia
     auto g_meta = ml.require_tensor_meta(g_name.c_str());
 
     const bool same_scale = ggml_get_input_scale(u_meta) == ggml_get_input_scale(g_meta);
+    if (u_meta->type == GGML_TYPE_IQ4_NT || u_meta->type == GGML_TYPE_IQ3_NT) {
+        LLAMA_LOG_INFO("%s: not merging %s up/gate (per-tensor exact columns)\n", __func__, ggml_type_name(u_meta->type));
+        return false;
+    }
     if (u_meta->type != g_meta->type || u_meta->ne[0] != g_meta->ne[0] || u_meta->ne[2] != g_meta->ne[2] || !same_scale) {
         LLAMA_LOG_INFO("%s: not merging because up/gate meta info is different\n", __func__);
         return false;
@@ -6445,7 +6449,8 @@ bool create_tensors_helper::merge_qkv(const LLM_TN & tn, int i, int bias, bool i
     const bool same_qk_scale = ggml_get_input_scale(wq) == ggml_get_input_scale(wk);
     const bool same_qv_scale = ggml_get_input_scale(wq) == ggml_get_input_scale(wv);
     bool fused_qkv = false;
-    if (ml.merge_qkv && same_qk_scale && same_qv_scale && wq->type == wk->type && wq->type == wv->type && (ignore_attn_scale || hparams.f_attention_scale == 0.0f)) {
+    if (ml.merge_qkv && same_qk_scale && same_qv_scale && wq->type == wk->type && wq->type == wv->type && wq->type != GGML_TYPE_IQ4_NT && wq->type != GGML_TYPE_IQ3_NT &&
+        (ignore_attn_scale || hparams.f_attention_scale == 0.0f)) {
         GGML_ASSERT(wq->ne[0] == n_embd && wq->ne[1] == n_head * n_embd_head_k);
         GGML_ASSERT(wk->ne[0] == n_embd && wk->ne[1] == n_embd_gqa);
         GGML_ASSERT(wv->ne[0] == n_embd && wv->ne[1] == n_embd_gqa);
@@ -6486,7 +6491,8 @@ bool create_tensors_helper::merge_qkv(const LLM_TN & tn, int i, int bias, bool i
             }
         }
     }
-    if (!fused_qkv && ml.merge_qkv && same_qk_scale && wq->type == wk->type && (ignore_attn_scale || hparams.f_attention_scale == 0.0f)) {
+    if (!fused_qkv && ml.merge_qkv && same_qk_scale && wq->type == wk->type && wq->type != GGML_TYPE_IQ4_NT && wq->type != GGML_TYPE_IQ3_NT &&
+        (ignore_attn_scale || hparams.f_attention_scale == 0.0f)) {
         GGML_ASSERT(wq->ne[0] == n_embd && wq->ne[1] == n_head * n_embd_head_k);
         GGML_ASSERT(wk->ne[0] == n_embd && wk->ne[1] == n_embd_gqa);
         layer.wqk = ggml_new_tensor_2d(ctx_split, wq->type, n_embd, n_embd_head_k * (n_head + n_head_kv));

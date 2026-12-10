@@ -68,7 +68,7 @@ ggml_cgraph * llm_build_context::build_step5() {
                 : ggml_moe_up_gate(ctx0, layer.ffn_up_exps, layer.ffn_gate_exps, expert_in, ids, GGML_UNARY_OP_SILU);
             const float limit = hparams.swiglu_limits[il];
             memcpy(act->op_params + 1, &limit, sizeof(limit));
-            auto experts = ggml_mul_mat_id(ctx0, layer.ffn_down_exps, act, ids);
+            auto experts = llm_build_mm(model, ctx0, layer.ffn_down_exps, act, ids);
             auto routed = ggml_mul_multi_add(ctx0, experts, weights);
             auto shared = mlp(input, layer.ffn_gate_shexp, layer.ffn_up_shexp,
                     layer.ffn_down_shexp, hparams.swiglu_limits_shared[il]);

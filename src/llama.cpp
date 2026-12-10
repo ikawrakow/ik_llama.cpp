@@ -3539,6 +3539,11 @@ static void llm_prepare_mla(llama_model & model, int mla) {
         if (!l.wk_b && l.wkv_b) ++n_to_compute;
     }
     if (mla > 0 && n_to_compute > 0) {
+        for (auto & l : model.layers) {
+            if (!l.wk_b && l.wkv_b && model.nt_exact_cols(l.wkv_b)) {
+                throw std::runtime_error(format("%s has NT exact columns; wk_b and wv_b cannot be derived from it (use -mla 0)", ggml_get_name(l.wkv_b)));
+            }
+        }
         // Prepare wk_b tensors to enable MLA usage also for model files that do not include
         // the wk_b tensors (because, e.g., they were converted using mainline llama.cpp)
         // We do it here because otherwise wkv_b may get run-time-repacked, which will make
@@ -4270,7 +4275,7 @@ static void llm_apply_khad_pretransform(llama_model & model) {
                t == GGML_TYPE_IQ4_NL ||
                t == GGML_TYPE_Q4_K  || t == GGML_TYPE_Q5_K  || t == GGML_TYPE_Q6_K ||
                t == GGML_TYPE_IQ4_K || t == GGML_TYPE_IQ5_K ||
-               t == GGML_TYPE_IQ4_KS|| t == GGML_TYPE_IQ4_KSS||
+               t == GGML_TYPE_IQ4_KS|| t == GGML_TYPE_IQ4_KSS|| t == GGML_TYPE_IQ4_NT || t == GGML_TYPE_IQ3_NT ||
                t == GGML_TYPE_IQ5_KS;
     };
 
@@ -5382,6 +5387,56 @@ static bool llm_load_tensors(
     }
 
     use_mmap_buffer = cth->create_tensors();
+
+    {
+        std::vector<std::pair<ggml_context *, ggml_tensor *>> nt_weights, nt_views;
+        for (auto & it : ctx_map) {
+            for (ggml_tensor * t = ggml_get_first_tensor(it.second); t; t = ggml_get_next_tensor(it.second, t)) {
+                if (t->type == GGML_TYPE_IQ4_NT || t->type == GGML_TYPE_IQ3_NT) (t->view_src ? nt_views : nt_weights).push_back({it.second, t});
+            }
+        }
+        auto nt_companions = [&ml](const ggml_tensor * t, std::string & cname, std::string & vname) {
+            std::string base = ggml_get_name(t);
+            if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) base.resize(base.size() - 7);
+            cname = base + ".nt_cols";
+            vname = base + ".nt_vals";
+            return std::make_pair(ml.get_tensor_meta(cname.c_str()), ml.get_tensor_meta(vname.c_str()));
+        };
+        for (auto & [ctx, t] : nt_views) {
+            std::string cname, vname;
+            if (nt_companions(t, cname, vname).first) {
+                throw std::runtime_error(format("%s has NT exact columns but is loaded as a view of a merged tensor", ggml_get_name(t)));
+            }
+        }
+        for (auto & [ctx, t] : nt_weights) {
+            std::string cname, vname;
+            const auto [cm, vm] = nt_companions(t, cname, vname);
+            if (!cm || !vm) continue;
+            if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH && t->extra) {
+                throw std::runtime_error(format("%s has NT exact columns, which split mode graph does not support", ggml_get_name(t)));
+            }
+            if (cm->type != GGML_TYPE_I32 || (vm->type != GGML_TYPE_BF16 && vm->type != GGML_TYPE_F32) || vm->ne[0] != t->ne[1] ||
+                vm->ne[1] != cm->ne[0] || vm->ne[2] != cm->ne[1] || cm->ne[1] != t->ne[2]) {
+                throw std::runtime_error(format("NT companion tensors of %s have unexpected shapes", ggml_get_name(t)));
+            }
+            auto & ex = model.nt_exact_map[t];
+            ex.cols = ml.create_tensor(ctx, cname, {cm->ne[0], cm->ne[1]});
+            ex.vals = ml.create_tensor(ctx, vname, {vm->ne[0], vm->ne[1], vm->ne[2]});
+        }
+        std::unordered_set<std::string> attached;
+        for (auto & it : model.nt_exact_map) { attached.insert(ggml_get_name(it.second.cols)); attached.insert(ggml_get_name(it.second.vals)); }
+        std::vector<std::pair<std::string, std::vector<int64_t>>> orphans;
+        for (const auto & w : ml.weights) {
+            const std::string n = ggml_get_name(w.tensor);
+            const bool companion = (n.size() > 8 && (n.compare(n.size() - 8, 8, ".nt_cols") == 0 || n.compare(n.size() - 8, 8, ".nt_vals") == 0));
+            if (companion && !attached.count(n)) orphans.push_back({n, std::vector<int64_t>(w.tensor->ne, w.tensor->ne + ggml_n_dims(w.tensor))});
+        }
+        for (auto & [n, ne] : orphans) ml.create_tensor(nullptr, n, ne, llama_model_loader::TENSOR_SKIP);
+        if (!model.nt_exact_map.empty()) {
+            LLAMA_LOG_INFO("%s: NT exact columns for %zu of %zu IQ4_NT/IQ3_NT tensors (%zu companions of unused weights skipped)\n", __func__,
+                    model.nt_exact_map.size(), nt_weights.size(), orphans.size());
+        }
+    }
     // Keep file mappings for deferred tables when the mmap path is off; what
     // aliases vs copies is decided per tensor at load (dense copies under --no-mmap).
     bool keep_ple_mapping = false;

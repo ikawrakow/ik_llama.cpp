@@ -28,7 +28,7 @@ ggml_cgraph * llm_build_context::build_bitnet() {
         // self-attention
         {
             // compute Q and K and RoPE them
-            struct ggml_tensor * Qcur = ggml_mul_mat(ctx0, model.layers[il].wq, cur);
+            struct ggml_tensor * Qcur = llm_build_mm(model, ctx0, model.layers[il].wq, cur);
             float q_scale; std::memcpy(&q_scale, model.layers[il].wq->op_params, sizeof(float));
             // Note: we could save this scale operation by applying the Q scale on the K * Q product further down
             // (which also uses a scale). This works on the CPU and Metal backends, but produces NaNs on CUDA.
@@ -40,7 +40,7 @@ ggml_cgraph * llm_build_context::build_bitnet() {
             }
 
             // B1.K
-            struct ggml_tensor * Kcur = ggml_mul_mat(ctx0, model.layers[il].wk, cur);
+            struct ggml_tensor * Kcur = llm_build_mm(model, ctx0, model.layers[il].wk, cur);
             float k_scale; std::memcpy(&k_scale, model.layers[il].wk->op_params, sizeof(float));
             if (fabsf(k_scale-1) > 1e-4f) Kcur = ggml_scale(ctx0, Kcur, k_scale);
             cb(Kcur, "Kcur", il);
@@ -50,7 +50,7 @@ ggml_cgraph * llm_build_context::build_bitnet() {
             }
 
             // B1.V
-            struct ggml_tensor * Vcur = ggml_mul_mat(ctx0, model.layers[il].wv, cur);
+            struct ggml_tensor * Vcur = llm_build_mm(model, ctx0, model.layers[il].wv, cur);
             float v_scale; std::memcpy(&v_scale, model.layers[il].wv->op_params, sizeof(float));
             if (model.layers[il].bv) {
                 if (fabsf(v_scale-1) > 1e-4f) Vcur = ggml_scale(ctx0, Vcur, v_scale);
@@ -83,7 +83,7 @@ ggml_cgraph * llm_build_context::build_bitnet() {
 
             ggml_build_forward_expand(gf, cur_attn);
 
-            cur = ggml_mul_mat(ctx0, model.layers[il].wo, cur_attn);
+            cur = llm_build_mm(model, ctx0, model.layers[il].wo, cur_attn);
             float wo_scale; std::memcpy(&wo_scale, model.layers[il].wo->op_params, sizeof(float));
             if (fabsf(wo_scale-1) > 1e-4f) cur = ggml_scale(ctx0, cur, wo_scale);
 
@@ -105,12 +105,12 @@ ggml_cgraph * llm_build_context::build_bitnet() {
             cur = llm_build_norm(ctx0, ffn_inp, hparams, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, cb, il);
             cb(cur, "ffn_norm", il);
 
-            struct ggml_tensor *tmp = ggml_mul_mat(ctx0, model.layers[il].ffn_up, cur);
+            struct ggml_tensor *tmp = llm_build_mm(model, ctx0, model.layers[il].ffn_up, cur);
             float ffn_up_scale; std::memcpy(&ffn_up_scale, model.layers[il].ffn_up->op_params, sizeof(float));
 
             cb(tmp, "ffn_up", il);
 
-            cur = ggml_mul_mat(ctx0, model.layers[il].ffn_gate, cur);
+            cur = llm_build_mm(model, ctx0, model.layers[il].ffn_gate, cur);
             float ffn_gate_scale; std::memcpy(&ffn_gate_scale, model.layers[il].ffn_gate->op_params, sizeof(float));
             if (fabsf(ffn_gate_scale-1) > 1e-4f) cur = ggml_scale(ctx0, cur, ffn_gate_scale);
 
@@ -122,7 +122,7 @@ ggml_cgraph * llm_build_context::build_bitnet() {
             cur = llm_build_norm(ctx0, cur, hparams, model.layers[il].ffn_sub_norm, NULL, LLM_NORM_RMS, cb, il, 1/(ffn_up_scale*ffn_up_scale));
             cb(cur, "ffn_sub_norm", il);
 
-            cur = ggml_mul_mat(ctx0, model.layers[il].ffn_down, cur);
+            cur = llm_build_mm(model, ctx0, model.layers[il].ffn_down, cur);
             float ffn_down_scale; std::memcpy(&ffn_down_scale, model.layers[il].ffn_down->op_params, sizeof(float));
             if (fabsf(ffn_down_scale-1) > 1e-4f) cur = ggml_scale(ctx0, cur, ffn_down_scale);
             cb(cur, "ffn_down", il);

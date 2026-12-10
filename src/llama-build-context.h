@@ -563,6 +563,9 @@ struct llm_build_context {
     static ggml_tensor * llm_build_lora_mm(llama_context & lctx, ggml_context * ctx0,
             ggml_tensor * w, ggml_tensor * cur);
 
+    static ggml_tensor * llm_build_mm(const llama_model & model, ggml_context * ctx0,
+            ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids = nullptr);
+
     ggml_tensor * build_mla_expanded_pp(const mla_pp_params & p);
 
     static ggml_tensor * build_mla_output_gate(llama_context & lctx, ggml_context * ctx0,
