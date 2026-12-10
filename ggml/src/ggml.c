@@ -5326,6 +5326,13 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
         return;
     }
 
+#if !GGML_USE_IQK_MULMAT
+    // the owned-row dispatch of --numa shard exists only in the IQK kernels
+    if (numa_flag == GGML_NUMA_STRATEGY_SHARD) {
+        GGML_ABORT("--numa shard needs a build with the IQK kernels (GGML_USE_IQK_MULMAT)");
+    }
+#endif
+
 #if defined(__gnu_linux__)
     struct stat st;
     char path[256];
@@ -19423,7 +19430,6 @@ static void ggml_compute_forward_group_norm(
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
-    const int numa_node,
     const int64_t num_rows_per_vec_dot,
     const int64_t ir0_start,
     const int64_t ir0_end,
@@ -19434,8 +19440,6 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_tensor * src1 = dst->src[1];
 
     GGML_TENSOR_BINARY_OP_LOCALS
-
-    const char * const src0_data = (const char *) ggml_numa_tensor_data(src0, numa_node);
 
     const enum ggml_type type = src0->type;
 
@@ -19486,7 +19490,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 const int64_t i2 = i12;
                 const int64_t i3 = i13;
 
-                const char * src0_row = src0_data + (0 + i02 * nb02 + i03 * nb03);
+                const char * src0_row = (const char*)src0->data + (0 + i02 * nb02 + i03 * nb03);
 
                 // desc: when src1 is not a contiguous memory block we have to calculate the offset using the strides
                 //       if it is, then we have either copied the data to params->wdata and made it contiguous or we are using
@@ -19557,9 +19561,11 @@ static int ggml_compute_forward_mul_mat(
     const int ith = params->ith;
     const int nth = params->nth;
 
+#if GGML_USE_IQK_MULMAT
     // each thread reads its node's copy of the weights (src0->data without --numa shard)
     const int numa_node = ggml_numa_node_for_thread(ith, nth);
     const void * src0_data = ggml_numa_tensor_data(src0, numa_node);
+#endif
 
     const enum ggml_type type = src0->type;
 
@@ -19667,7 +19673,8 @@ static int ggml_compute_forward_mul_mat(
 
     }
 
-    const void * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+#if GGML_USE_IQK_MULMAT
+    const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
 
     if (src1->type != vec_dot_type && dst->type == GGML_TYPE_F32) {
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
@@ -19728,8 +19735,13 @@ static int ggml_compute_forward_mul_mat(
             }
             return node_n;
         }
-        // no IQK kernel: fall through to the generic vec_dot path
+        // No IQK kernel: reject sharded weights below; complete originals may use the generic path.
     }
+
+#endif
+
+    // Sharded weights must never reach generic kernels: their originals contain inaccessible rows.
+    ggml_numa_no_fallback(dst, "IQK rejected the matmul input types or shape");
 
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
@@ -19748,15 +19760,6 @@ static int ggml_compute_forward_mul_mat(
     // this check can be removed once they are extended to support odd numbered rows/cols too
     if ((nr0 % 2 != 0) || (ne11 % 2 != 0)) {
         num_rows_per_vec_dot = 1;
-    }
-
-    // IQK may decline the shape or type: the vec-dot fallback keeps the same row ownership
-    if (own_split && !gemv) {
-        int64_t first, last;
-        ggml_numa_owner_thread_rows(own_r0, own_r1, num_rows_per_vec_dot, own_ith, own_nth, &first, &last);
-        ggml_compute_forward_mul_mat_one_chunk(params, dst, numa_node, num_rows_per_vec_dot,
-                                               first, last, 0, nr1);
-        return node_n;
     }
 
     // Now select a reasonable chunk size.
@@ -19793,31 +19796,17 @@ static int ggml_compute_forward_mul_mat(
         int64_t src0_end   = ((ith + 1) * ne01) / nth;
         src0_start = (src0_start % matmul_num_cols) ? src0_start + matmul_num_cols - (src0_start % matmul_num_cols): src0_start;
         src0_end   = (src0_end   % matmul_num_cols) ? src0_end   + matmul_num_cols - (src0_end   % matmul_num_cols): src0_end;
-        if (own_split) {
-            ggml_numa_owner_thread_rows(own_r0, own_r1, matmul_num_cols, own_ith, own_nth, &src0_start, &src0_end);
-        }
         if (src0_start >= src0_end) return node_n;
 
-        // every batch slice of src1/dst (ne12*ne13 > 1 broadcasts the 2D src0): the converted src1 in wdata is
-        // laid out [ne11 rows][ne12][ne13], an unconverted one by its own strides
-        const size_t wrow = ggml_row_size(vec_dot_type, ne10);
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                char * dst_b = (char *) dst->data + i12*nb2 + i13*nb3;
-                const char * src1_b = src1->type == vec_dot_type
-                    ? (const char *) src1_wdata + i12*nb12 + i13*nb13
-                    : (const char *) src1_wdata + (i13*ne12 + i12)*ne11*wrow;
-                // If there are more than three rows in src1, use gemm; otherwise, use gemv.
-                if (gemm && (ne11 > 3)) {
-                    gemm(ne00, (float *) dst_b + src0_start, ne01, (const char *) src0_data + src0_start * nb01,
-                         src1_b, ne11 - ne11 % 4, src0_end - src0_start);
-                }
-                for (int iter = gemm ? ne11 - ne11 % 4 : 0; iter < ne11; iter++) {
-                    gemv(ne00, (float *)(dst_b + (iter * nb1)) + src0_start, ne01,
-                         (const char *) src0_data + src0_start * nb01, src1_b + (src1_col_stride * iter), 1,
-                         src0_end - src0_start);
-                }
-            }
+        // If there are more than three rows in src1, use gemm; otherwise, use gemv.
+        if (gemm && (ne11 > 3)) {
+            gemm(ne00, (float *)((char *) dst->data) + src0_start, ne01, (const char *) src0->data + src0_start * nb01,
+                 (const char *) src1_wdata, ne11 - ne11 % 4, src0_end - src0_start);
+        }
+        for (int iter = gemm ? ne11 - ne11 % 4 : 0; iter < ne11; iter++) {
+            gemv(ne00, (float *)((char *) dst->data + (iter * nb1)) + src0_start, ne01,
+                 (const char *) src0->data + src0_start * nb01, (const char *) src1_wdata + (src1_col_stride * iter), 1,
+                 src0_end - src0_start);
         }
         return node_n;
     }
@@ -19835,7 +19824,7 @@ static int ggml_compute_forward_mul_mat(
         const int64_t ir1_start = dr1 * ith1;
         const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
-        ggml_compute_forward_mul_mat_one_chunk(params, dst, numa_node, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
+        ggml_compute_forward_mul_mat_one_chunk(params, dst, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
 
         if (nth >= nchunk0 * nchunk1) {
             break;
@@ -19896,8 +19885,10 @@ static void ggml_compute_forward_mul_mat_id(
     const int ith = params->ith;
     const int nth = params->nth;
 
+#if GGML_USE_IQK_MULMAT
     const int numa_node = ggml_numa_node_for_thread(ith, nth);
     const char * const src0_data = (const char *) ggml_numa_tensor_data(src0, numa_node);
+#endif
 
     const enum ggml_type type = src0->type;
 
@@ -20052,8 +20043,10 @@ static void ggml_compute_forward_mul_mat_id(
                         vec_dot_type, (const char *)wdata_mm, row_size_mm,
                         (float *)dst->data + r0, nb1, nb2,
                         matrix_rows + cur_a*ne12, local_chunk, chunks_per_expert)) {
-                // workers of the other node may have returned already: there is no team-wide fallback
-                GGML_ABORT("NUMA shard: expert kernel unavailable for %s", ggml_type_name(src0->type));
+                // Other node workers may already have returned; a team-wide fallback is unsafe.
+                // Abort even for complete weights: node-owned work cannot resume through the generic path.
+                ggml_numa_no_fallback(dst, "IQK rejected node-owned expert rows");
+                GGML_ABORT("fatal error");
             }
             chunk_id = atomic_fetch_add(&params->shared->node_chunk[own_node].v, 1);
         }
@@ -20090,7 +20083,10 @@ static void ggml_compute_forward_mul_mat_id(
                         src0->type, src0_cur, nb01,
                         vec_dot_type, (const char *)wdata_mm, row_size_mm,
                         (float *)dst->data, nb1, nb2,
-                        matrix_rows + cur_a*ne12, local_chunk, chunks_per_expert)) goto IQK_MulMat_Not_Available0;
+                        matrix_rows + cur_a*ne12, local_chunk, chunks_per_expert)) {
+                ggml_numa_no_fallback(dst, "IQK rejected expert chunking");
+                goto IQK_MulMat_Not_Available0;
+            }
 
             chunk_id = atomic_fetch_add(&params->shared->current_chunk, 1);
         }
@@ -20114,7 +20110,7 @@ IQK_MulMat_Not_Available0:;
             continue;
         }
 
-        const char * src0_cur = src0_data + cur_a*nb02;
+        const char * src0_cur = (const char *) src0->data + cur_a*nb02;
 
         const void * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
@@ -20125,7 +20121,7 @@ IQK_MulMat_Not_Available0:;
 #if GGML_USE_IQK_MULMAT
         if (ne13 == 1 && dst->type == GGML_TYPE_F32) {
            if (!iqk_mul_mat_moe(nr0, nr1, ne00, ne11,
-                       src0->type, (const char *)src0_cur, nb01, ///ggml_type_size(src0->type),
+                       src0->type, src0_data + cur_a*nb02, nb01, ///ggml_type_size(src0->type),
                        vec_dot_type, (const char *)wdata, row_size, ///ggml_type_size(vec_dot_type),
                        (float *)dst->data, nb1, nb2,
                        matrix_rows + cur_a*ne12, ith, nth)) goto IQK_MulMat_Not_Available;
@@ -20133,6 +20129,8 @@ IQK_MulMat_Not_Available0:;
         }
 IQK_MulMat_Not_Available:;
 #endif
+
+        ggml_numa_no_fallback(dst, "no IQK expert kernel for these input types or shape");
 
         if (((ggml_n_dims(src0) - 1) == 2) && gemv) {
             int64_t src0_cur_start = (ith * ne01) / nth;
@@ -20499,7 +20497,10 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
                             up_b_cur, gate_b_cur,
                             (float *)dst->data + own_r0, nb1, nb2,
                             matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, chunks_per_expert_ug,
-                            nt ? &nt_up : NULL, nt ? &nt_gate : NULL)) GGML_ABORT("fatal error");
+                            nt ? &nt_up : NULL, nt ? &nt_gate : NULL)) {
+            ggml_numa_no_fallback(dst, "IQK rejected a fused up/gate kernel");
+            GGML_ABORT("fatal error");
+        }
 
         chunk_id_ug = own_x ? atomic_fetch_add(&params->shared->node_chunk[own_node].v, 1)
                             : atomic_fetch_add(&params->shared->current_chunk, 1);
@@ -20556,7 +20557,10 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
                             up_b_cur, gate_b_cur,
                             (float *)dst->data, nb1, nb2,
                             matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, ith, nth,
-                            nt ? &nt_up : NULL, nt ? &nt_gate : NULL)) GGML_ABORT("fatal error");
+                            nt ? &nt_up : NULL, nt ? &nt_gate : NULL)) {
+            ggml_numa_no_fallback(dst, "IQK rejected a fused up/gate kernel");
+            GGML_ABORT("fatal error");
+        }
 
     }
 #endif
@@ -20649,7 +20653,10 @@ static void ggml_compute_forward_mul_mat_up_gate(
                          vec_dot_type, (const char *)wdata, row_size,
                          NULL, NULL,
                          (float *)dst->data + own_r0, nb1, nb2,
-                         NULL, limit, situ_beta, situ_beta_linear, own_ith, own_nth, NULL, NULL)) GGML_ABORT("fatal error");
+                         NULL, limit, situ_beta, situ_beta_linear, own_ith, own_nth, NULL, NULL)) {
+        ggml_numa_no_fallback(dst, "IQK rejected a fused up/gate kernel");
+        GGML_ABORT("fatal error");
+    }
 
 }
 #endif
@@ -25148,11 +25155,6 @@ void ggml_compute_forward_flash_attn_ext_f16(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // K/V from this thread's node's copy of the KV cache (k->data, v->data without --numa shard)
-    const int numa_node = ggml_numa_node_for_thread(ith, nth);
-    const void * const k_base = ggml_numa_tensor_data(k, numa_node);
-    const void * const v_base = ggml_numa_tensor_data(v, numa_node);
-
     const int64_t Dk = nek0;
     const int64_t Dv = nev0;
     const int64_t N  = neq1;
@@ -25210,6 +25212,11 @@ void ggml_compute_forward_flash_attn_ext_f16(
     }
 
 #if GGML_USE_IQK_MULMAT
+    // K/V from this thread's node's copy of the KV cache (k->data, v->data without --numa shard)
+    const int numa_node = ggml_numa_node_for_thread(ith, nth);
+    const void * const k_base = ggml_numa_tensor_data(k, numa_node);
+    const void * const v_base = ggml_numa_tensor_data(v, numa_node);
+
     // For now we do not implement sinks in the iqk FA implementation
     // DSV4 marks its FA nodes with the shared generic-FA backend hint.
     const bool use_iqk_fa = dst->op_params[4] != GGML_FLASH_ATTN_EXT_IQK_DISABLED;
@@ -25353,7 +25360,7 @@ void ggml_compute_forward_flash_attn_ext_f16(
 
             float s; // KQ value
 
-            const char * k_data = (const char *) k_base + ( ic*nbk1 + ik2*nbk2 + ik3*nbk3);
+            const char * k_data = (const char *) k->data + ( ic*nbk1 + ik2*nbk2 + ik3*nbk3);
             if (rs) {
                 const float * key = ggml_flash_attn_f32_row(k, k_data, V32, Dk);
                 ggml_vec_dot_f32(Dk, &s, 0, key, 0, pq, 0, 1);
@@ -25374,7 +25381,7 @@ void ggml_compute_forward_flash_attn_ext_f16(
             float ms = 1.0f; // upon new higher max val, scale VKQ and KQ sum with this value
             float vs = 1.0f; // post-softmax KQ value, expf(s - M)
 
-            const char * v_data = ((const char *) v_base + (ic*nbv1 + iv2*nbv2 + iv3*nbv3));
+            const char * v_data = ((const char *) v->data + (ic*nbv1 + iv2*nbv2 + iv3*nbv3));
 
             if (f16_acc) {
                 if (s > M) {

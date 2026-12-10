@@ -33,10 +33,12 @@ static inline void * ggml_numa_tensor_data(const struct ggml_tensor * t, int nod
 // Raw topology count (zero before initialization); unlike the extension API count, no fallback to one.
 int ggml_numa_detected_node_count(void);
 bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth, int64_t * row0, int64_t * row1, int * ith_n, int * nth_n);
-void ggml_numa_owner_thread_rows(int64_t row0, int64_t row1, int64_t unit, int ith, int nth, int64_t * first, int64_t * last);
 bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth, int * node, int * ith_n, int * nth_n, int nth_node[2]);
 void ggml_numa_shard_require(const struct ggml_tensor * w, int64_t rows, bool owned, const char * op);
 void ggml_numa_shard_check_graph(const struct ggml_cgraph * cgraph);
+// Reject an unavailable IQK path only when a weight operand is sharded (including views).
+// No-op for complete originals and for other NUMA strategies.
+void ggml_numa_no_fallback(const struct ggml_tensor * dst, const char * reason);
 
 // Includes copies inherited through views; all workers must use the same decision before synchronizing.
 bool ggml_numa_needs_kv_replication(const struct ggml_tensor * dst);

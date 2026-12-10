@@ -70,15 +70,6 @@ bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth,
     return true;
 }
 
-// split an owned row range among a node's threads in units of the kernel's rows (empty ranges are valid)
-void ggml_numa_owner_thread_rows(int64_t row0, int64_t row1, int64_t unit, int ith, int nth,
-                                        int64_t * first, int64_t * last) {
-    GGML_ASSERT(unit > 0 && (row1 - row0) % unit == 0);
-    const int64_t units = (row1 - row0) / unit;
-    *first = row0 + unit * (units * ith / nth);
-    *last  = row0 + unit * (units * (ith + 1) / nth);
-}
-
 // MoE experts: every expert's rows are split at B (per half for merged gate/up: the caller passes the half's
 // row count). Each node's threads take chunks of their node's rows of the active experts from a per-node
 // counter. Returns false when the split does not apply; else the thread's node, its index and the thread
@@ -110,6 +101,31 @@ void ggml_numa_shard_require(const struct ggml_tensor * w, int64_t rows, bool ow
     GGML_ABORT("NUMA shard: %s cannot read sharded weight %s through its owned rows "
                "(rule rows %lld, ownership unit %lld, owned path %d)",
                op, w->name, (long long) rows, (long long) unit, (int) owned);
+}
+
+// Called only after the IQK path is unavailable. Only sharded weights are unsafe in the generic kernels (their
+// released rows are PROT_NONE in the original); every other tensor's original is complete.
+// This checks storage safety only: a node-owned expert path must still abort on IQK failure, even for
+// complete weights, because other workers may already have returned and cannot join a team-wide fallback.
+void ggml_numa_no_fallback(const struct ggml_tensor * dst, const char * reason) {
+    if (!ggml_numa_shard_active()) {
+        return;
+    }
+    // weight operands: src[0], and src[1] for the fused up/gate ops
+    const struct ggml_tensor * src = NULL;
+    for (int i = 0; i < 2 && !src; ++i) {
+        if (dst->src[i] && ggml_numa_tensor_shard_unit(dst->src[i])) {
+            src = dst->src[i];
+        }
+    }
+    if (!src) {
+        return;
+    }
+    GGML_ABORT("NUMA shard: %s (%s): %s; weight %s, type %s, shape [%lld, %lld, %lld, %lld]. "
+               "Generic ggml fallback is not supported with --numa shard; use a supported IQK path "
+               "or another NUMA strategy",
+               ggml_op_desc(dst), dst->name, reason, src->name, ggml_type_name(src->type),
+               (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2], (long long) src->ne[3]);
 }
 
 #if defined(__gnu_linux__)
