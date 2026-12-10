@@ -1417,6 +1417,149 @@ static __global__ void k_rms_norm_mul_mat_final(const float * __restrict__ part,
     }
 }
 
+// Variant of k_rms_norm_mul_mat_final with the GGML_OP_HC_PRE math (k_hc_pre in sinkhorn.cu) as a
+// warp-parallel epilogue (bitwise identical; taken whenever the dsv4-hc fusion meets a GGML_OP_HC_PRE).
+//  - Reduction: one warp per output row (N+1 warps, no second pass). Each lane sums the chunks
+//    c = lane, lane+32, ... in ascending order, then warp_reduce_sum -> exactly the same additions
+//    as k_rms_norm_mul_mat_final; only the loads are issued up front (8 at a time) instead of one
+//    dependent load per add.
+//  - Epilogue (warp 0 only): lane l holds mix[l]. Lanes [0,S) -> pre, [S,2S) -> post,
+//    [2S, 2S+S*S) -> comb element (r, c) = (l-2S)/S, (l-2S)%S. Row/column sums are gathered with
+//    __shfl_sync and added in the same order as k_hc_pre (eps first, then index 0..S-1), each lane
+//    divides only its own element. The row softmax evaluates the S exps of its row redundantly
+//    in every lane of the row (same inputs, same order -> same values).
+template <int S>
+static __global__ void k_rms_norm_mul_mat_final_hc(const float * __restrict__ part, float * __restrict__ dst,
+        const int K, const int n_chunks, const int64_t sd1, const float eps,
+        const float * __restrict__ hc_scale, const float * __restrict__ hc_bias, float * __restrict__ hc_dst,
+        const int64_t T, const int iters, const float hc_eps, const int transposed, const float clamp) {
+    constexpr int N = S*(S + 2);
+    static_assert(N <= WARP_SIZE, "hc epilogue: S*(S+2) must fit into one warp");
+    constexpr int NL = 8; // loads in flight per lane
+
+    const int t    = blockIdx.x;
+    const int warp = threadIdx.x / WARP_SIZE;   // == output row, blockDim.x == (N+1)*WARP_SIZE
+    const int lane = threadIdx.x % WARP_SIZE;
+    const float * p = part + (int64_t) t * n_chunks * (N + 1);
+
+    __shared__ float sums[N + 1];
+    {
+        const int r = warp;
+        float sum = 0.0f;
+        for (int c0 = lane; c0 < n_chunks; c0 += NL*WARP_SIZE) {
+            float v[NL];
+#pragma unroll
+            for (int j = 0; j < NL; ++j) {
+                const int c = c0 + j*WARP_SIZE;
+                v[j] = c < n_chunks ? p[c*(N + 1) + r] : 0.0f;
+            }
+#pragma unroll
+            for (int j = 0; j < NL; ++j) {
+                if (c0 + j*WARP_SIZE < n_chunks) {
+                    sum += v[j];
+                }
+            }
+        }
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) {
+            sums[r] = sum;
+        }
+    }
+    __syncthreads();
+    if (warp != 0) {
+        return;
+    }
+
+    const float scale = rsqrtf(sums[N] / K + eps);
+    const float v = lane < N ? sums[lane] * scale : 0.0f;
+    if (lane < N) {
+        dst[t*sd1 + lane] = v;
+    }
+
+    float * y_pre  = hc_dst + S*t;
+    float * y_post = hc_dst + S*(T + t);
+    float * y_comb = hc_dst + 2*S*T + S*S*t;
+
+    if (lane < S) {
+        const float val = v * hc_scale[0] + hc_bias[lane];
+        y_pre[lane] = 1.f / (1.f + expf(-val)) + hc_eps;
+    } else if (lane < 2*S) {
+        const float val = v * hc_scale[1] + hc_bias[lane];
+        y_post[lane - S] = 2.f / (1.f + expf(-val));
+    }
+
+    // comb: lanes outside [2S, N) run along on element 0 (keeps every shuffle full-warp), never store
+    const bool is_comb = lane >= 2*S && lane < N;
+    const int  ci      = is_comb ? lane - 2*S : 0;
+    const int  r       = ci / S;
+    const int  c       = ci % S;
+    const int  row0    = 2*S + r*S;  // lane holding (r, 0)
+    const int  col0    = 2*S + c;    // lane holding (0, c)
+
+    float m = v * hc_scale[2] + hc_bias[2*S + ci];
+    if (clamp > 0.0f) {
+        m = fminf(fmaxf(m, -clamp), clamp);
+    }
+
+    // row softmax + eps
+    {
+        float g[S];
+#pragma unroll
+        for (int k = 0; k < S; ++k) g[k] = __shfl_sync(0xffffffff, m, row0 + k);
+        float mx = g[0];
+#pragma unroll
+        for (int k = 1; k < S; ++k) mx = fmaxf(mx, g[k]);
+        float sum = 0.0f;
+        float e   = 0.0f;
+#pragma unroll
+        for (int k = 0; k < S; ++k) {
+            const float ek = expf(g[k] - mx);
+            sum += ek;
+            if (k == c) e = ek;
+        }
+        m = e/sum + hc_eps;
+    }
+    // first column normalization
+    {
+        float sum = hc_eps;
+#pragma unroll
+        for (int k = 0; k < S; ++k) sum += __shfl_sync(0xffffffff, m, col0 + k*S);
+        m /= sum;
+    }
+    for (int i = 0; i < iters - 1; ++i) {
+        {
+            float sum = hc_eps;
+#pragma unroll
+            for (int k = 0; k < S; ++k) sum += __shfl_sync(0xffffffff, m, row0 + k);
+            m /= sum;
+        }
+        {
+            float sum = hc_eps;
+#pragma unroll
+            for (int k = 0; k < S; ++k) sum += __shfl_sync(0xffffffff, m, col0 + k*S);
+            m /= sum;
+        }
+    }
+
+    if (is_comb) {
+        y_comb[transposed ? c*S + r : ci] = m;
+    }
+}
+
+bool ggml_cuda_can_fuse_rms_norm_mul_mat_hc(const ggml_tensor * mm, const ggml_tensor * hc) {
+    if (!hc || hc->op != GGML_OP_HC_PRE || hc->src[0] != mm) return false;
+    const int S = hc->op_params[0];
+    if (S != 4 || hc->op_params[1] < 1) return false;
+    if (mm->ne[0] != S*(S + 2) || mm->ne[1] < 1 || !ggml_is_contiguous(mm)) return false;
+    const ggml_tensor * sc = hc->src[1];
+    const ggml_tensor * bi = hc->src[2];
+    if (!sc || !bi || sc->type != GGML_TYPE_F32 || bi->type != GGML_TYPE_F32 || hc->type != GGML_TYPE_F32) return false;
+    if (!ggml_is_contiguous(hc) || !ggml_is_contiguous(sc) || !ggml_is_contiguous(bi)) return false;
+    if (ggml_nrows(sc) != 1 || ggml_nrows(bi) != 1 || sc->ne[0] < 3 || bi->ne[0] < S*(S + 2)) return false;
+    if (ggml_nelements(hc) != (int64_t) S*(S + 2)*mm->ne[1]) return false;
+    return true;
+}
+
 // Different summation order than rms_norm + mul_mat, so opt-in (-cuda dsv4-hc=1, checked by the caller).
 bool ggml_cuda_can_fuse_rms_norm_mul_mat(const ggml_tensor * norm, const ggml_tensor * mm) {
     const ggml_tensor * x = norm->src[0];
@@ -1429,7 +1572,7 @@ bool ggml_cuda_can_fuse_rms_norm_mul_mat(const ggml_tensor * norm, const ggml_te
     return true;
 }
 
-void ggml_cuda_op_rms_norm_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * norm, ggml_tensor * mm) {
+void ggml_cuda_op_rms_norm_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * norm, ggml_tensor * mm, ggml_tensor * hc) {
     const ggml_tensor * x = norm->src[0];
     const ggml_tensor * w = mm->src[0];
     float eps;
@@ -1457,6 +1600,17 @@ void ggml_cuda_op_rms_norm_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor 
             k_rms_norm_mul_mat_partial<<<grid1, k_rms_mm_chunk, 0, stream>>>((const float *) x->data, (const nv_bfloat16 *) w->data, part.get(), K, N, sx1, sw1, n_chunks);
             break;
     }
+    if (hc) {
+        // caller checked ggml_cuda_can_fuse_rms_norm_mul_mat_hc (S == 4, N == 24)
+        GGML_ASSERT(N == 24 && hc->op_params[0] == 4);
+        float hc_eps, clamp;
+        memcpy(&hc_eps, &hc->op_params[2], sizeof(float));
+        memcpy(&clamp,  &hc->op_params[4], sizeof(float));
+        k_rms_norm_mul_mat_final_hc<4><<<nt, (N + 1)*WARP_SIZE, 0, stream>>>(part.get(), (float *) mm->data,
+                K, n_chunks, mm->nb[1] / sizeof(float), eps,
+                (const float *) hc->src[1]->data, (const float *) hc->src[2]->data, (float *) hc->data,
+                nt, hc->op_params[1], hc_eps, hc->op_params[3], clamp);
+        return;
+    }
     k_rms_norm_mul_mat_final<<<nt, 512, 0, stream>>>(part.get(), (float *) mm->data, K, N, n_chunks, mm->nb[1] / sizeof(float), eps);
 }
-
