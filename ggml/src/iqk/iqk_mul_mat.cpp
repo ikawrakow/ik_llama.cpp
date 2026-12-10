@@ -2740,11 +2740,54 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             auto this_q = (const char *)q->data + iq*q->nb[2];
             auto this_w = (const float *)((const char *)w->data + w->nb[1]*iq);
             bool done = false;
+            int first_k = 0, last_k = k->ne[1];
+            if (false && c && m->type == GGML_TYPE_F16 && group_size > 1) {
+                // Something is wrong with this code (and that's why the 'false && ...').
+                // Do you see the bug?
+                // If you do, fix it! It saves a buch of computations when we have multiple sequences.
+                const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
+                auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
+                auto frow = (const ggml_half *)row;
+                int last_visible = -1;
+                int first_visible = 0;
+                for (; first_visible < n_kv && row[first_visible] != 0; first_visible += group_size);
+                if (first_visible < n_kv) {
+                    for (int j = first_visible + group_size-1; j < n_kv; j += group_size) {
+                        if (row[j] == 0) last_visible = j;
+                    }
+                    int nhave = (last_visible + 1 - first_visible) / group_size;
+                    int nneed = n_top_k / group_size;
+                    if (nhave <= nneed) {
+                        auto result = (int *)((char *)dst->data + dst->nb[1]*iq);
+                        for (int j = 0; j < group_size*nhave; ++j) result[j] = first_visible + j;
+                        int nin = group_size*nhave;
+                        for (int j = first_visible + group_size*nhave + 1; j < n_kv && nin < n_top_k; ++j) {
+                            if (frow[j] == h_boost) result[nin++] = j;
+                        }
+                        for (; nin < n_top_k; ++nin) result[nin] = n_kv - 1;
+                        continue;
+                    }
+                    first_k = first_visible / group_size;
+                    last_k  = (last_visible + 1) / group_size;
+                    if ((last_k - first_k) % 32 != 0) {
+                        int n32 = 32*((last_k - first_k)/32) + 32;
+                        last_k  = std::min<int>(first_k + n32, k->ne[1]);
+                        first_k = last_k - n32;
+                        GGML_ASSERT(first_k >= 0);
+                    }
+                    for (int j = 0; j < first_k; ++j) score[j] = -INFINITY;
+                    for (int j = last_k; j < int(k->ne[1]); ++j) score[j] = -INFINITY;
+                } else {
+                    auto result = (int *)((char *)dst->data + dst->nb[1]*iq);
+                    for (int j = 0; j < n_top_k; ++j) result[j] = j;
+                    continue;
+                }
+            }
 #ifdef __AVX2__
             if (k_type == GGML_TYPE_F16 && q->type == GGML_TYPE_F32 && k->ne[1] % 32 == 0 && q->ne[1] % 8 == 0) {
                 auto k_repacked = (float *)(sorted + n_kv);
                 auto kq_local = k_repacked + 32*k->ne[0];
-                for (int ik = 0; ik < (int)k->ne[1]; ik += 32) {
+                for (int ik = first_k; ik < last_k; ik += 32) {
                     iqk_repack_f16(32, k->ne[0], (const char *)k->data + k->nb[1]*ik, k->nb[1], k_repacked);
                     for (int iq = 0; iq < (int)q->ne[1]; iq += 8) {
                         iqk_mul_f32_f32_r<8>(k->ne[0], 32, q->nb[1]/sizeof(float), k_repacked,
@@ -2782,17 +2825,18 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 for (int ih = 0; ih < q->ne[1]; ++ih) from_float((const float *)(this_q + ih*q->nb[1]), work + ih*row_size_q, q->ne[0]);
                 this_q = work;
             }
-            int n_step = (k->ne[1] + k_indexer_chunks - 1)/k_indexer_chunks;
+            int n_visible_k = last_k - first_k;
+            int n_step = (n_visible_k + k_indexer_chunks - 1)/k_indexer_chunks;
             for (int i_step = 0; i_step < n_step; ++i_step) {
-                int nk = std::min(k_indexer_chunks, int(k->ne[1]) - i_step*k_indexer_chunks);
+                int nk = std::min(k_indexer_chunks, last_k - (first_k + i_step*k_indexer_chunks));
                 DataInfo info{kq, this_q, (size_t)nk, (size_t)row_size_q, 0, 1, nullptr, 0};
-                mm.mul_mat_NxM(k->ne[0], (const char *)k_data + i_step*k_indexer_chunks*k_nb1, k_nb1, info, nk, q->ne[1]);
+                mm.mul_mat_NxM(k->ne[0], (const char *)k_data + first_k + i_step*k_indexer_chunks*k_nb1, k_nb1, info, nk, q->ne[1]);
 
                 auto kq_i = kq;
-                auto this_score = score + i_step*k_indexer_chunks;
+                auto this_score = score + first_k + i_step*k_indexer_chunks;
 
                 if (!c) {
-                    iqk_indexer_mask_row(m, iq, i_step*k_indexer_chunks, nk, this_score);
+                    iqk_indexer_mask_row(m, iq, first_k + i_step*k_indexer_chunks, nk, this_score);
                 } else {
                     for (int i = 0; i < nk; ++i) this_score[i] = 0;
                 }
@@ -2847,33 +2891,39 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             }
             for (int j = 0; j < n_kv; ++j) sorted[j] = j;
             if (c) {
-                if (m->type == GGML_TYPE_F16) {
+                if (m->type == GGML_TYPE_F16 && group_size > 1) {
                     const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
                     auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
                     auto frow = (const ggml_half *)row;
                     int last_visible = -1;
-                    for (int j = group_size-1; j < n_kv; j += group_size) {
-                        if (row[j] == 0) last_visible = j;
-                    }
-                    int nhave = last_visible / group_size;
-                    int nneed = n_top_k / group_size;
-                    if (nhave <= nneed) {
-                        for (int j = 0; j < group_size*nneed; ++j) sorted[j] = j;
-                    } else {
-                        GGML_ASSERT(nneed <= k->ne[1]);
-                        auto aux = (int *)score_c;
-                        for (int j = 0; j < n_kv; ++j) aux[j] = j;
-                        //std::nth_element is slightly faster than std::partial_sort. Living it here commented out so we remember we tried.
-                        //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
-                        std::nth_element(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
-                        for (int j = 0; j < nneed; ++j) {
-                            for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = group_size*aux[j] + k;
+                    int first_visible = 0;
+                    for (; first_visible < n_kv && row[first_visible] != 0 && frow[first_visible] != h_boost; first_visible += group_size);
+                    if (first_visible < n_kv) {
+                        for (int j = first_visible + group_size-1; j < n_kv; j += group_size) {
+                            if (row[j] == 0) last_visible = j;
                         }
-                    }
-                    int nextra = 0;
-                    auto extra_sorted = sorted + group_size*nneed;
-                    for (int j = nhave*group_size + 1; j < n_kv && nextra < group_size - 1; ++j) {
-                        if (frow[j] == h_boost) extra_sorted[nextra++] = j;
+                        int nhave = (last_visible + 1 - first_visible) / group_size;
+                        int nneed = n_top_k / group_size;
+                        if (nhave <= nneed) {
+                            for (int j = 0; j < n_top_k; ++j) sorted[j] = std::min<int>(first_visible + j, n_kv - 1);
+                        } else {
+                            GGML_ASSERT(nneed <= k->ne[1]);
+                            auto aux = (int *)score_c;
+                            first_visible /= group_size;
+                            for (int j = 0; j < nhave; ++j) aux[j] = first_visible + j;
+                            //std::nth_element is slightly faster than std::partial_sort. Living it here commented out so we remember we tried.
+                            //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                            std::nth_element(aux, aux + nneed, aux + nhave, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                            for (int j = 0; j < nneed; ++j) {
+                                for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = group_size*aux[j] + k;
+                            }
+                            int nextra = 0;
+                            auto extra_sorted = sorted + group_size*nneed;
+                            for (int j = (first_visible + nhave)*group_size + 1; j < n_kv && nextra < group_size - 1; ++j) {
+                                if (frow[j] == h_boost) extra_sorted[nextra++] = j;
+                            }
+                            for (; nextra < group_size - 1; ++nextra) extra_sorted[nextra++] = n_kv - 1;
+                        }
                     }
                 } else {
                     iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
@@ -2993,32 +3043,39 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             bool done = false;
             if (c) {
                 if (m->type == GGML_TYPE_F16 && group_size > 1) {
-                    int last_visible = -1;
                     const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
                     auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
                     auto frow = (const ggml_half *)row;
-                    for (int j = group_size-1; j < n_kv; j += group_size) {
-                        if (row[j] == 0) last_visible = j;
-                    }
-                    int nhave = last_visible / group_size;
-                    int nneed = n_top_k / group_size;
-                    if (nhave <= nneed) {
-                        for (int j = 0; j < group_size*nneed; ++j) sorted[j] = j;
+                    int first_visible = 0;
+                    for (; first_visible < n_kv && row[first_visible] != 0 && frow[first_visible] != h_boost; first_visible += group_size);
+                    if (first_visible >= n_kv) {
+                        for (int j = 0; j < n_top_k; ++j) sorted[j] = j;
                     } else {
-                        GGML_ASSERT(nneed <= k->ne[1]);
-                        auto aux = (int *)score_c;
-                        for (int j = 0; j < n_kv; ++j) aux[j] = j;
-                        //std::nth_element is slightly faster than std::partial_sort. Living it here commented out so we remember we tried.
-                        //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
-                        std::nth_element(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
-                        for (int j = 0; j < nneed; ++j) {
-                            for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = group_size*aux[j] + k;
+                        int last_visible = -1;
+                        for (int j = first_visible + group_size-1; j < n_kv; j += group_size) {
+                            if (row[j] == 0) last_visible = j;
                         }
-                    }
-                    int nextra = 0;
-                    auto extra_sorted = sorted + group_size*nneed;
-                    for (int j = nhave*group_size + 1; j < n_kv && nextra < group_size - 1; ++j) {
-                        if (frow[j] == h_boost) extra_sorted[nextra++] = j;
+                        int nhave = (last_visible + 1 - first_visible) / group_size;
+                        int nneed = n_top_k / group_size;
+                        if (nhave <= nneed) {
+                            for (int j = 0; j < n_top_k; ++j) sorted[j] = std::min<int>(n_kv - 1, first_visible + j);
+                        } else {
+                            GGML_ASSERT(nneed <= k->ne[1]);
+                            first_visible /= group_size;
+                            auto aux = (int *)score_c;
+                            for (int j = 0; j < nhave; ++j) aux[j] = first_visible + j;
+                            //std::nth_element is slightly faster than std::partial_sort. Living it here commented out so we remember we tried.
+                            //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                            std::nth_element(aux, aux + nneed, aux + nhave, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                            for (int j = 0; j < nneed; ++j) {
+                                for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = first_visible + group_size*aux[j] + k;
+                            }
+                            int nin = nneed*group_size;
+                            for (int j = first_visible + nhave*group_size + 1; j < n_kv && nin < n_top_k; ++j) {
+                                if (frow[j] == h_boost) sorted[nin++] = j;
+                            }
+                            for (; nin < n_top_k; ++nin) sorted[nin++] = n_kv - 1;
+                        }
                     }
                     done = true;
                 } else {
