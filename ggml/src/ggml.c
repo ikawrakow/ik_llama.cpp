@@ -5588,6 +5588,11 @@ static void * ggml_numa_map(size_t size, int node, bool reserve_only) {
             return NULL;
         }
     }
+#if defined(MADV_HUGEPAGE)
+    // huge pages for the node copies (THP "madvise" mode would otherwise give them 4 KiB pages); the caller
+    // refuses them on ranges that must stay sparse before anything there is populated
+    madvise(p, aligned, MADV_HUGEPAGE);
+#endif
     return p;
 }
 #endif
@@ -5620,6 +5625,22 @@ void ggml_numa_free(void * ptr, size_t size) {
 #else
     UNUSED(size);
     free(ptr);
+#endif
+}
+
+void ggml_numa_advise_huge_pages(void * ptr, size_t size, bool huge) {
+#if defined(__gnu_linux__) && defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
+    if (!ptr || !ggml_numa_shard_active()) {
+        return;
+    }
+    const uintptr_t unit = huge ? (uintptr_t) GGML_NUMA_HUGE_ALIGN : (uintptr_t) ggml_numa_page_size();
+    const uintptr_t lo = ((uintptr_t) ptr + unit - 1) & ~(unit - 1);
+    const uintptr_t hi = ((uintptr_t) ptr + size) & ~(unit - 1);
+    if (hi > lo) {
+        madvise((void *) lo, hi - lo, huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+    }
+#else
+    UNUSED(ptr); UNUSED(size); UNUSED(huge);
 #endif
 }
 

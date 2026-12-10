@@ -992,6 +992,10 @@ extern "C" {
     GGML_API bool     ggml_numa_shard_active(void);                // strategy SHARD on two nodes
     GGML_API int      ggml_numa_node_for_thread(int ith, int nth); // block split of threads across nodes
 
+    // --numa shard huge-page policy for CPU buffers: huge = true asks for huge pages on the whole 2 MiB blocks of
+    // [ptr, ptr + size) (MADV_HUGEPAGE), false refuses them on its whole pages (MADV_NOHUGEPAGE). Call before the
+    // range is populated. No-op without --numa shard or outside Linux.
+    GGML_API void     ggml_numa_advise_huge_pages(void * ptr, size_t size, bool huge);
     // memory bound to a NUMA node (mmap + mbind)
     GGML_API void *   ggml_numa_alloc(size_t size, int node);
     // address space only: the whole range is PROT_NONE (no commit charge); the caller makes the parts it
