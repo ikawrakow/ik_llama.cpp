@@ -1004,7 +1004,14 @@ extern "C" {
     GGML_API void     ggml_numa_free(void * ptr, size_t size);
     // best-effort migration of a populated range to a node (mbind + MPOL_MF_MOVE); false (errno set) on failure
     GGML_API bool     ggml_numa_bind(void * ptr, size_t size, int node);
+    // interleave policy over all nodes on a range before its first touch; false (errno set) on failure
+    GGML_API bool     ggml_numa_interleave(void * ptr, size_t size);
     GGML_API size_t   ggml_numa_page_size(void);                   // base page size (4096 if unknown)
+    // node of each page: status[i] = node, or -errno (-ENOENT: not present, -EFAULT: not mapped or not accessible).
+    // Returns 0 when answered by move_pages, which never faults pages in. Where move_pages is refused (EPERM, e.g.
+    // Docker's default seccomp profile; ENOSYS), falls back to mincore and get_mempolicy for resident pages and
+    // returns 1 (best effort: a page reclaimed between the two calls is faulted back in). -1 (errno set) on failure.
+    GGML_API int      ggml_numa_query_pages(void * const * pages, size_t n, int * status);
     // heads whose state the fused delta-net op writes from threads [ith0, ith1) of nth (one sequence);
     // false when that range does not start and end on head boundaries or the split is not known
     GGML_API bool     ggml_delta_net_thread_heads(int head_dim, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1);

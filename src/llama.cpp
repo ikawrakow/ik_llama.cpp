@@ -421,6 +421,24 @@ static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
 
+// --numa shard: the host weight buffers get an interleave policy over both nodes before loading, so the loaded
+// original is spread over both nodes instead of filling node 0 before the node copies are placed
+static void llama_numa_shard_interleave_buffer(ggml_backend_buffer_t buf) {
+    if (!buf || !ggml_numa_shard_active() || !ggml_backend_buffer_is_host(buf) || ggml_backend_buffer_is_multi_buffer(buf)) {
+        return;
+    }
+    void * base = ggml_backend_buffer_get_base(buf);
+    const size_t size = ggml_backend_buffer_get_size(buf);
+    if (!base || size < (32u << 20)) return;
+    if (ggml_numa_interleave(base, size)) {
+        LLAMA_LOG_INFO("%s: NUMA shard: interleave policy set on a %.2f GiB weight buffer before loading\n",
+                __func__, size/1073741824.0);
+    } else {
+        LLAMA_LOG_WARN("%s: NUMA shard: could not set an interleave policy on a %.2f GiB weight buffer (%s); "
+                "it is filled by first touch\n", __func__, size/1073741824.0, strerror(errno));
+    }
+}
+
 static const char * llama_expert_gating_func_name(llm_expert_gating_func_type type) {
     switch (type) {
         case LLM_EXPERT_GATING_FUNC_SOFTMAX: return "softmax";
@@ -5769,6 +5787,7 @@ static bool llm_load_tensors(
                     throw std::runtime_error("unable to allocate backend buffer");
                 }
                 model.bufs.push_back(buf);
+                llama_numa_shard_interleave_buffer(buf);   // before any tensor data is loaded into it
                 if (use_mlock && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
                     model.mlock_bufs.emplace_back(new llama_mlock);
                     auto & mlock_buf = model.mlock_bufs.back();
@@ -10189,6 +10208,25 @@ static bool llama_numa_is_lookup_table(const ggml_tensor * t) {
     return n >= k && strcmp(t->name + n - k, suffix) == 0;
 }
 
+// MemFree + reclaimable file pages of a node (host-wide sysfs view), 0 if unreadable
+static size_t llama_numa_node_available(int node) {
+    char path[96];
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", node);
+    FILE * f = fopen(path, "r");
+    if (!f) return 0;
+    size_t free_kb = 0, file_kb = 0, shmem_kb = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        int nd; char key[64]; size_t v;
+        if (sscanf(line, "Node %d %63[^:]: %zu", &nd, key, &v) != 3) continue;
+        if (strcmp(key, "MemFree") == 0) free_kb = v;
+        else if (strcmp(key, "FilePages") == 0) file_kb = v;
+        else if (strcmp(key, "Shmem") == 0) shmem_kb = v;
+    }
+    fclose(f);
+    return (free_kb + (file_kb > shmem_kb ? file_kb - shmem_kb : 0)) * 1024;
+}
+
 // buffer offset o rounded up / down to a whole huge page of the absolute address base + o
 static size_t llama_numa_huge_up(const char * base, size_t o, size_t huge) {
     const uintptr_t b = (uintptr_t) base;
@@ -10345,6 +10383,137 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         LLAMA_LOG_ERROR("%s: NUMA shard: insufficient free RAM for the node copies (need %.2f GiB, %.2f GiB available)\n",
                 __func__, peak_growth/1073741824.0, avail/1073741824.0);
         return false;
+    }
+
+    // Per-node check: each copy is bound to its node, so one node can run out while the total fits (the kernel then
+    // kills the process). The placement is replayed in its real order: buffer by buffer, window by window, each
+    // window adds both nodes' copy pages, then releases the original's sharded pages it has finished; after each
+    // buffer, its remaining original moves (to node 0, the second halves of the single-copy tables to node 1).
+    // Where the original's pages are is sampled per 2 MiB chunk (16 pages with alternating page parity, since the
+    // original was interleaved), giving each chunk's share on node 0, node 1 and unknown. The peak growth per node
+    // plus 2 GiB must fit the node's free memory plus its file pages less shmem: an optimistic estimate, not a bound.
+    {
+        const size_t chunk = 2u << 20;
+        double cur[2] = { 0.0, 0.0 }, peak[2] = { 0.0, 0.0 };
+        auto bump = [&](int n, double d) { cur[n] += d; peak[n] = std::max(peak[n], cur[n]); };
+        // bytes of the sorted, merged ranges inside [lo, hi)
+        auto overlap = [](const std::vector<llama_byte_range> & v, size_t lo, size_t hi) {
+            size_t sum = 0;
+            auto it = std::partition_point(v.begin(), v.end(), [lo](const llama_byte_range & r) { return r.second <= lo; });
+            for (; it != v.end() && it->first < hi; ++it) sum += std::min(it->second, hi) - std::max(it->first, lo);
+            return sum;
+        };
+        bool sampled_any = false;
+        double unknown = 0.0;   // bytes in chunks whose node could not be read
+        const int k_samples = 16;
+        for (const auto & p : plans) {
+            const size_t n_chunks = (p.size + chunk - 1) / chunk;
+            // frac[c][0 / 1 / 2] = share of chunk c on node 0 / node 1 / unknown
+            std::vector<std::array<double, 3>> frac(n_chunks, std::array<double, 3>{ 0.0, 0.0, 1.0 });
+            {
+                std::vector<void *> addrs;
+                std::vector<int> status;
+                addrs.reserve(n_chunks * k_samples);
+                const size_t pages_per_chunk = chunk / page;
+                const size_t step = pages_per_chunk / k_samples;   // even (32 pages with 4 KiB pages)
+                for (size_t c = 0; c < n_chunks; ++c) {
+                    const size_t c0 = c * chunk, c1 = std::min(c0 + chunk, p.size);
+                    for (int k = 0; k < k_samples; ++k) {
+                        const size_t off = c0 + ((size_t) k * step + (size_t) (k & 1)) * page;
+                        addrs.push_back(off < c1 ? (void *) (p.base + (off & ~(page - 1))) : nullptr);
+                    }
+                }
+                status.assign(addrs.size(), -EINVAL);
+                const size_t batch = 4096;
+                for (size_t i0 = 0; i0 < addrs.size(); i0 += batch) {
+                    // pack the valid addresses of this batch (samples past a short last chunk are skipped)
+                    std::vector<void *> a; std::vector<size_t> idx;
+                    for (size_t i = i0; i < std::min(i0 + batch, addrs.size()); ++i) if (addrs[i]) { a.push_back(addrs[i]); idx.push_back(i); }
+                    if (a.empty()) continue;
+                    std::vector<int> st(a.size(), -EINVAL);
+                    if (ggml_numa_query_pages(a.data(), a.size(), st.data()) < 0) continue;   // stays unknown
+                    for (size_t j = 0; j < a.size(); ++j) status[idx[j]] = st[j];
+                }
+                for (size_t c = 0; c < n_chunks; ++c) {
+                    int n0 = 0, n1 = 0, nv = 0;
+                    for (int k = 0; k < k_samples; ++k) {
+                        const size_t i = c * k_samples + k;
+                        if (!addrs[i]) continue;
+                        ++nv;
+                        if (status[i] == 0) ++n0; else if (status[i] == 1) ++n1;
+                    }
+                    if (nv == 0) continue;
+                    frac[c] = { (double) n0 / nv, (double) n1 / nv, (double) (nv - n0 - n1) / nv };
+                    if (n0 + n1 > 0) sampled_any = true;
+                }
+            }
+            // released bytes per chunk: whole pages inside the sharded extents
+            std::vector<llama_byte_range> rel;
+            for (const auto & r : p.ext) {
+                const size_t lo = pg_up(r.first), hi = pg_dn(r.second);
+                if (lo < hi) rel.push_back({lo, hi});
+            }
+            size_t next_chunk = 0;   // first chunk whose release is not yet counted
+            for (size_t lo = 0; lo < p.size; ) {
+                const size_t hi = lo + std::min(window_cap, p.size - lo);
+                for (int n = 0; n < 2; ++n) bump(n, (double) overlap(p.keep[n], pg_dn(lo), std::min(pg_up(hi), p.alloc)));
+                for (; next_chunk < n_chunks && std::min((next_chunk + 1) * chunk, p.size) <= hi; ++next_chunk) {
+                    // released pages free memory on the node they are on; the unknown share frees nothing
+                    const size_t c0 = next_chunk * chunk, c1 = std::min(c0 + chunk, p.size);
+                    const double r = (double) overlap(rel, c0, c1);
+                    for (int n = 0; n < 2; ++n) if (frac[next_chunk][n] > 0) bump(n, -r * frac[next_chunk][n]);
+                }
+                lo = hi;
+            }
+            // remaining original: retained bytes per chunk, then the moves (node 0 ranges first, then to node 1)
+            std::vector<llama_byte_range> to1;
+            for (const auto & r : p.single) {
+                const size_t mid = std::min(llama_numa_huge_up(p.base, r.first + (r.second - r.first) / 2, huge), r.second);
+                const size_t hi  = llama_numa_huge_dn(p.base, r.second, huge);
+                if (mid < hi) to1.push_back({mid, hi});
+            }
+            // a chunk of unknown placement is taken at its worst: released pages free nothing, retained pages
+            // land on their destination without freeing anything
+            double move[2][2] = { { 0, 0 }, { 0, 0 } };   // [from][to]
+            double unk_to[2] = { 0, 0 };
+            for (size_t c = 0; c < n_chunks; ++c) {
+                const size_t c0 = c * chunk, c1 = std::min(c0 + chunk, p.size);
+                const double kept = (double) (c1 - c0) - (double) overlap(rel, c0, c1);
+                const double to_1 = (double) overlap(to1, c0, c1);
+                const double fu = frac[c][2];
+                unknown   += (double) (c1 - c0) * fu;
+                unk_to[0] += (kept - to_1) * fu;
+                unk_to[1] += to_1 * fu;
+                for (int n = 0; n < 2; ++n) {
+                    move[n][0] += (kept - to_1) * frac[c][n];
+                    move[n][1] += to_1 * frac[c][n];
+                }
+            }
+            bump(0, move[1][0] + unk_to[0]); bump(1, -move[1][0]);   // node 0 phase: node 1's part comes over
+            bump(1, move[0][1] + unk_to[1]); bump(0, -move[0][1]);   // node 1 phase: second halves of single-copy tables
+        }
+        if (!sampled_any) {
+            LLAMA_LOG_WARN("%s: NUMA shard: page placement not readable, per-node check inconclusive and skipped\n",
+                    __func__);
+        } else if (unknown > 0) {
+            LLAMA_LOG_INFO("%s: NUMA shard: placement of %.2f GiB of the original not readable; counted at worst case\n",
+                    __func__, unknown/1073741824.0);
+        }
+        for (int n = 0; n < 2 && sampled_any; ++n) {
+            const size_t node_avail = llama_numa_node_available(n);
+            if (node_avail == 0) {
+                LLAMA_LOG_WARN("%s: NUMA shard: node %d memory not readable, per-node check skipped\n", __func__, n);
+                continue;
+            }
+            LLAMA_LOG_INFO("%s: NUMA shard: node %d: estimated peak growth %.2f GiB during placement; %.2f GiB free + "
+                    "reclaimable file pages (optimistic)\n", __func__, n, peak[n]/1073741824.0, node_avail/1073741824.0);
+            if (peak[n] + (double) (2ull << 30) > (double) node_avail) {
+                LLAMA_LOG_ERROR("%s: NUMA shard: insufficient free RAM on node %d for its copy (estimated peak growth "
+                        "%.2f GiB + 2 GiB margin, %.2f GiB free + reclaimable)\n", __func__, n, peak[n]/1073741824.0,
+                        node_avail/1073741824.0);
+                return false;
+            }
+        }
     }
 
     // reserve the bookkeeping while the original is intact: no allocation failure between release and registration

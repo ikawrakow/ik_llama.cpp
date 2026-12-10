@@ -5668,12 +5668,71 @@ bool ggml_numa_bind(void * ptr, size_t size, int node) {
 #endif
 }
 
+bool ggml_numa_interleave(void * ptr, size_t size) {
+#if defined(__gnu_linux__)
+    const int n_nodes = (int) g_state.numa.n_nodes;
+    if (!ptr || size == 0 || n_nodes < 2) {
+        errno = EINVAL;
+        return false;
+    }
+    const uintptr_t pg = (uintptr_t) ggml_numa_page_size();
+    const uintptr_t start = (uintptr_t) ptr;
+    const uintptr_t aligned_start = start & ~(pg - 1);
+    const size_t len = size + (size_t) (start - aligned_start);
+    const size_t bits = 8 * sizeof(unsigned long);
+    unsigned long nodemask[(GGML_NUMA_MAX_NODES + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long))];
+    memset(nodemask, 0, sizeof(nodemask));
+    for (int n = 0; n < n_nodes && n < GGML_NUMA_MAX_NODES; ++n) {
+        nodemask[n / bits] |= 1UL << (n % bits);
+    }
+    // no MPOL_MF_MOVE: a policy for pages not yet faulted in
+    return ggml_sys_mbind((void *) aligned_start, len, MPOL_INTERLEAVE, nodemask, GGML_NUMA_MAX_NODES + 1, 0) == 0;
+#else
+    UNUSED(ptr); UNUSED(size);
+    errno = ENOSYS;
+    return false;
+#endif
+}
+
 size_t ggml_numa_page_size(void) {
 #if defined(__gnu_linux__)
     const long pg = sysconf(_SC_PAGESIZE);
     return pg > 0 ? (size_t) pg : 4096;
 #else
     return 4096;
+#endif
+}
+
+int ggml_numa_query_pages(void * const * pages, size_t n, int * status) {
+#if defined(__gnu_linux__) && defined(SYS_get_mempolicy)
+    if (n == 0) return 0;
+#if defined(SYS_move_pages)
+    static atomic_int move_pages_refused = 0;
+    if (!atomic_load(&move_pages_refused)) {
+        if (syscall(SYS_move_pages, 0, (unsigned long) n, (void **) (uintptr_t) pages, NULL, status, 0) == 0) return 0;
+        if (errno != EPERM && errno != ENOSYS) return -1;
+        atomic_store(&move_pages_refused, 1);
+    }
+#endif
+    // best-effort fallback: mincore does not fault pages in, and get_mempolicy is asked only about pages mincore
+    // saw resident. Not strictly non-faulting: a page that leaves memory between the two calls (reclaim, swap) is
+    // faulted back in by get_mempolicy. move_pages above is the only strictly non-faulting query.
+    const uintptr_t pg = (uintptr_t) ggml_numa_page_size();
+    for (size_t i = 0; i < n; ++i) {
+        void * a = (void *) ((uintptr_t) pages[i] & ~(pg - 1));
+        unsigned char vec = 0;
+        if (mincore(a, pg, &vec) != 0) { status[i] = -(errno == ENOMEM ? EFAULT : errno); continue; }
+        if (!(vec & 1))                { status[i] = -ENOENT; continue; }
+        int node = -1;
+        status[i] = syscall(SYS_get_mempolicy, &node, NULL, 0, a, 1 | 2) == 0 ? node : -errno;
+    }
+    return 1;
+#else
+    UNUSED(pages);
+    UNUSED(n);
+    UNUSED(status);
+    errno = ENOSYS;
+    return -1;
 #endif
 }
 
