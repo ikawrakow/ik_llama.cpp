@@ -902,21 +902,21 @@ struct FlashMS : Bias {
             }
             return vmaxvq_f32(vmax);
         }
-        auto vzero = vdupq_n_f16(0);
         auto vinf  = vdupq_n_f32(-INFINITY);
-        for (int l = 0; l < k_step/8; ++l) {
-            auto vm = vceqq_f16(vzero, vld1q_f16((const float16_t *)mask + 8*l));
-            auto vm1 = vzip1q_u16(vm, vm);
-            auto vm2 = vzip2q_u16(vm, vm);
-            auto kq  = vld1q_f32_x2(cache + k_step*j + 8*l);
-            vk[2*l+0] = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(kq.val[0]), vm1),
-                                                        vbicq_u32(vreinterpretq_u32_f32(vinf), vm1)));
-            vk[2*l+1] = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(kq.val[1]), vm2),
-                                                        vbicq_u32(vreinterpretq_u32_f32(vinf), vm2)));
-        }
         float32x4_t vmax = vdupq_n_f32(-INFINITY);
         auto vscale32 = vcvt_f32_f16(vget_low_f16(vscale));
         if (softcap <= 0.0f) {
+            auto vzero = vdupq_n_f16(0);
+            for (int l = 0; l < k_step/8; ++l) {
+                auto vm = vceqq_f16(vzero, vld1q_f16((const float16_t *)mask + 8*l));
+                auto vm1 = vzip1q_u16(vm, vm);
+                auto vm2 = vzip2q_u16(vm, vm);
+                auto kq  = vld1q_f32_x2(cache + k_step*j + 8*l);
+                vk[2*l+0] = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(kq.val[0]), vm1),
+                                                            vbicq_u32(vreinterpretq_u32_f32(vinf), vm1)));
+                vk[2*l+1] = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(kq.val[1]), vm2),
+                                                            vbicq_u32(vreinterpretq_u32_f32(vinf), vm2)));
+            }
             for (int l = 0; l < k_step/4; ++l) {
                 vk[l] = vmulq_f32(vscale32, vk[l]);
                 vmax = vmaxq_f32(vmax, vk[l]);
@@ -924,8 +924,9 @@ struct FlashMS : Bias {
         } else {
             auto v_softcap = vdupq_n_f32(softcap);
             for (int l = 0; l < k_step/4; ++l) {
-                vk[l] = vmulq_f32(vscale32, vk[l]);
-                vk[l] = vmulq_f32(v_softcap, v_tanh(vk[l]));
+                auto visible = vceqzq_f32(vcvt_f32_f16(vld1_f16((const float16_t *)mask + 4*l)));
+                auto kq = vmulq_f32(v_softcap, v_tanh(vmulq_f32(vscale32, vld1q_f32(cache + k_step*j + 4*l))));
+                vk[l] = vbslq_f32(visible, kq, vinf);
                 vmax = vmaxq_f32(vmax, vk[l]);
             }
         }
@@ -989,14 +990,17 @@ struct FlashMS : Bias {
         }
 #else
         auto vinf  = F16::set1(-INFINITY);
-        for (int l = 0; l < k_step/F16::block_size; ++l) {
-            vk[l] = apply_mask(l, mask, F16::load(cache + k_step*j + F16::block_size*l), vinf);
-        }
         if (softcap <= 0) {
+            for (int l = 0; l < k_step/F16::block_size; ++l) {
+                vk[l] = apply_mask(l, mask, F16::load(cache + k_step*j + F16::block_size*l), vinf);
+            }
             for (int l = 0; l < k_step/F16::block_size; ++l) vk[l] = F16::mul(vscale, vk[l]);
         } else {
             auto v_softcap = F16::set1(softcap);
-            for (int l = 0; l < k_step/F16::block_size; ++l) vk[l] = F16::mul(v_softcap, v_tanh(F16::mul(vscale, vk[l])));
+            for (int l = 0; l < k_step/F16::block_size; ++l) {
+                auto val = F16::load(cache + k_step*j + F16::block_size*l);
+                vk[l] = apply_mask(l, mask, F16::mul(v_softcap, v_tanh(F16::mul(vscale, val))), vinf);
+            }
         }
 #endif
         return F16::reduce_max<k_step>(vk);
