@@ -2331,6 +2331,14 @@ llm_expert_gating_func_type   gating_op,
             cb(cpu_down, "ffn_moe_down_cpu", il);
             cb(experts, "ffn_moe_down_merged", il);
             cb(result, "ffn_moe_cpu_share_out", il);
+            if (overlap && llm_moe_cache_detail::overlap_extra()) {
+                // Shared expert inside the overlap window: expand the cached GPU experts first (they open the
+                // marked split), then the independent extra work, so both run on the GPU while the CPU
+                // computes its experts. The merge still waits for the CPU result; the caller's add is unchanged.
+                ggml_build_forward_expand(graph, gpu_down);
+                ggml_build_forward_expand(graph, llm_moe_cache_detail::overlap_extra());
+                llm_moe_cache_detail::overlap_extra() = nullptr;
+            }
             return result;
         }
         if (!cache_ids) cached_up_gate = cached_up = cached_gate = cached_down = nullptr;
