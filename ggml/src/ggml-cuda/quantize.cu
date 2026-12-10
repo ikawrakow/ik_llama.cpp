@@ -28,13 +28,12 @@ static __global__ void quantize_q8_1(const float * __restrict__ x, void * __rest
 
     const float xi = ix0 < kx ? x[ix1*kx + ix0] : 0.0f;
     float amax = fabsf(xi);
-    float sum = xi;
 
     amax = warp_reduce_max(amax);
-    sum = warp_reduce_sum(sum);
 
     const float d = amax / 127;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const float sum = d*warp_reduce_sum(float(q));
 
     y[ib].qs[iqs] = q;
 
@@ -64,13 +63,12 @@ static __global__ void quantize_q8_1(const float * __restrict__ x, void * __rest
 
     const float xi = ix0 < kx ? x[ix1*stride + ix0] : 0.0f;
     float amax = fabsf(xi);
-    float sum = xi;
 
     amax = warp_reduce_max(amax);
-    sum = warp_reduce_sum(sum);
 
     const float d = amax / 127;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const float sum = d*warp_reduce_sum(float(q));
 
     y[ib].qs[iqs] = q;
 
@@ -118,17 +116,6 @@ static __device__ __forceinline__ void quantize_mmq_q8_1_row(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, WARP_SIZE));
     }
 
-    float sum;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = xi.x + xi.y + xi.z + xi.w;
-
-        // Calculate sum across vals_per_sum/4 threads.
-#pragma unroll
-        for (int mask = vals_per_sum/8; mask > 0; mask >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, mask, WARP_SIZE);
-        }
-    }
-
     float d = amax/127.f;
     const float d_inv = d > 0 ? 1/d : 0.f;
     char4 q;
@@ -136,6 +123,19 @@ static __device__ __forceinline__ void quantize_mmq_q8_1_row(
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
     q.w = roundf(xi.w*d_inv);
+
+    float sum = 0.0f;
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+
+        // Calculate sum across vals_per_sum/4 threads.
+#pragma unroll
+        for (int mask = vals_per_sum/8; mask > 0; mask >>= 1) {
+            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, mask, WARP_SIZE);
+        }
+
+        sum = d*sum_q;
+    }
 
     // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
     char4 * yqs4 = (char4 *) y[ib].qs;
@@ -220,17 +220,6 @@ static __global__ void quantize_mmq_q8_1_id(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, WARP_SIZE));
     }
 
-    float sum;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = xi.x + xi.y + xi.z + xi.w;
-
-        // Calculate sum across vals_per_sum/4 threads.
-#pragma unroll
-        for (int mask = vals_per_sum/8; mask > 0; mask >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, mask, WARP_SIZE);
-        }
-    }
-
     const float d = amax/127.f;
     const float d_inv = d > 0 ? 1/d : 0.f;
     char4 q;
@@ -238,6 +227,19 @@ static __global__ void quantize_mmq_q8_1_id(
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
     q.w = roundf(xi.w*d_inv);
+
+    float sum = 0.0f;
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+
+        // Calculate sum across vals_per_sum/4 threads.
+#pragma unroll
+        for (int mask = vals_per_sum/8; mask > 0; mask >>= 1) {
+            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, mask, WARP_SIZE);
+        }
+
+        sum = d*sum_q;
+    }
 
     // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
     char4 * yqs4 = (char4 *) y[ib].qs;
@@ -270,6 +272,28 @@ static __global__ void quantize_mmq_q8_1_id(
     }
 }
 
+static __global__ void quantize_q8_1_nt(const float * __restrict__ x, void * __restrict__ vy, const int64_t kx, const int64_t kx0_padded) {
+    const int64_t ix0 = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
+    if (ix0 >= kx0_padded) {
+        return;
+    }
+    const int64_t ix1 = blockIdx.y;
+    char * col = (char *) vy + ix1*(kx0_padded/QK8_1)*sizeof(block_q8_1);
+    const int64_t ib = ix0 / QK8_1, iqs = ix0 % QK8_1;
+
+    const float xi = ix0 < kx ? x[ix1*kx + ix0] : 0.0f;
+    float amax = fabsf(xi);
+    amax = warp_reduce_max(amax);
+    const float d = amax / 127;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+    ((int8_t *) col)[ix0] = q;
+    if (iqs > 0) {
+        return;
+    }
+    ((half *) (col + kx0_padded))[ib] = d;
+}
+
 void quantize_row_q8_1_cuda(
     const float * x, void * vy, const int64_t kx0, const int64_t kx1, const int64_t channels,
     const int64_t kx0_padded, const ggml_type type_x, cudaStream_t stream) {
@@ -279,9 +303,12 @@ void quantize_row_q8_1_cuda(
     const int64_t block_num_x = (kx0_padded + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
     const dim3 num_blocks(block_num_x, kx1*channels, 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+    if ((type_x == GGML_TYPE_IQ4_NT || type_x == GGML_TYPE_IQ3_NT) && kx1 > 1) {
+        GGML_ASSERT(kx0_padded % 256 == 0);
+        quantize_q8_1_nt<<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx0_padded);
+        return;
+    }
     quantize_q8_1<<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx0_padded);
-
-    GGML_UNUSED(type_x);
 }
 
 void quantize_mmq_q8_1_cuda(

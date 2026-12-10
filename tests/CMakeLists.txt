@@ -245,5 +245,5 @@ if (GGML_CUDA)
     target_link_libraries(test-cuda-router-fusion PRIVATE ggml)
 endif()
 
-# DeepSeek-V4 HC pre-mix chain (-cuda dsv4-hc=1): CUDA vs CPU, fused epilogue bitwise vs the two-kernel path (needs a GPU)
+# DeepSeek-V4 HC pre-mix chain (-cuda dsv4-hc, on by default): CUDA vs CPU, fused epilogue bitwise vs the two-kernel path (needs a GPU)
 llama_build(test-hc-epilogue.cpp)

@@ -9665,7 +9665,8 @@ const Modify * get_modify_info(ggml_type type) {
 }
 bool is_forbidden_tensor(const std::string& name) {
     static const std::vector<std::string> k_exact_matches = { {"token_embd.weight"}, {"per_layer_token_embd.weight"} };
-    static const std::vector<std::string> k_patterns = { {"engram_k.weight"}, {"engram_q.weight"}, {"engram_embd.weight"} };
+    static const std::vector<std::string> k_patterns = { {"engram_k.weight"}, {"engram_q.weight"}, {"engram_embd.weight"},
+                                                         {"ple_conv1d.weight"} };
     for (auto & match : k_exact_matches) {
         if (name == match) return true;
     }
@@ -12659,4 +12660,371 @@ bool iqk_validate_tensor(const ggml_tensor * tensor) {
         default: break;
     }
     return true;
+}
+
+#include "iqk_nt4_codec.h"
+#include "iqk_nt3_codec.h"
+
+namespace {
+
+bool nt_exact_columns(const float * imatrix, int n, int * cols) {
+    if (!imatrix) {
+        for (int k = 0; k < iqk_nt4::kNx; ++k) cols[k] = k;
+        return false;
+    }
+    std::vector<int> ord(n);
+    for (int j = 0; j < n; ++j) ord[j] = j;
+    std::partial_sort(ord.begin(), ord.begin() + iqk_nt4::kNx, ord.end(),
+            [imatrix] (int p, int q) { return imatrix[p] > imatrix[q] || (imatrix[p] == imatrix[q] && p < q); });
+    for (int k = 0; k < iqk_nt4::kNx; ++k) cols[k] = ord[k];
+    return true;
+}
+
+void nt_search_weights(const float * imatrix, const float * x, int n, float * h, float * w) {
+    constexpr float kEps = 1e-9f, kEps2 = kEps*kEps;
+    for (int ib = 0; ib < n/32; ++ib) {
+        const float * xb = x + 32*ib;
+        if (!imatrix) {
+            for (int j = 0; j < 32; ++j) h[32*ib + j] = 1.f;
+            continue;
+        }
+        const float * wi = imatrix + 32*ib; float sw2 = 0, sx2 = 0, swx = 0;
+        for (int j = 0; j < 32; ++j) { sw2 += wi[j]*wi[j]; sx2 += xb[j]*xb[j]; swx += wi[j]*std::fabs(xb[j]); }
+        const bool ok = sw2 > 32*kEps2 && sx2 > 32*kEps2 && swx > 32*kEps2;
+        for (int j = 0; j < 32; ++j) h[32*ib + j] = ok ? wi[j] : kEps;
+    }
+    for (int j0 = 0; j0 < n; j0 += 256) {
+        const int len = std::min(256, n - j0);
+        float s2 = 0; for (int j = 0; j < len; ++j) s2 += x[j0 + j]*x[j0 + j];
+        s2 *= 2.f/len;
+        for (int j = 0; j < len; ++j) w[j0 + j] = h[j0 + j]*std::sqrt(s2 + x[j0 + j]*x[j0 + j]);
+    }
+}
+
+struct Nt4Codec {
+    static constexpr ggml_type type = GGML_TYPE_IQ4_NT;
+    static constexpr int kBlock = iqk_nt4::kBlock;
+    static constexpr int kNx = iqk_nt4::kNx;
+    using Labels = iqk_nt4::Labels;
+    using EncState = iqk_nt4::EncState;
+    using Work = iqk_nt4::Work;
+    static const Labels & labels() { return iqk_nt4::labels(); }
+    static int stream_column(int t) { return iqk_nt4::stream_column(t); }
+    static void enc_init(const Labels & L, const float * x, const float * w, int n, EncState & st) { iqk_nt4::enc_init(L, x, w, n, st); }
+    static void enc_targets(const EncState & st, const float * x, const float * w, int n, float * xn, float * ww) { iqk_nt4::enc_targets(st, x, w, n, xn, ww); }
+    static void enc_finish(const Labels & L, const float * x, const float * w, int n, const uint8_t * sym, EncState & st) { iqk_nt4::enc_finish(L, x, w, n, sym, st); }
+    static void encode_stream(const Labels & L, const float * x, const float * w, int n, int passes, uint8_t * sym, float & d, uint8_t * q, Work & wk) {
+        iqk_nt4::encode_stream(L, x, w, n, passes, sym, d, q, wk);
+    }
+    static const uint8_t * best(const EncState & st) { return st.nib_best.data(); }
+    static void pack(int n, float d, const uint8_t * q, const uint8_t * nib, uint8_t * row) {
+        const size_t hdr = iqk_nt4::header_size(n);
+        std::memset(row, 0, hdr + n/2);
+        std::memcpy(row, &d, 4);
+        std::memcpy(row + 4, q, n/iqk_nt4::kBlock);
+        uint8_t * qs = row + hdr;
+        for (int t = 0; t < n; ++t) {
+            const int ch = t/iqk_nt4::kChunk, p = t%iqk_nt4::kChunk;
+            qs[ch*(iqk_nt4::kChunk/2) + p/2] |= nib[t] << ((p & 1) ? 4 : 0);
+        }
+    }
+};
+
+struct Nt3Codec {
+    static constexpr ggml_type type = GGML_TYPE_IQ3_NT;
+    static constexpr int kBlock = iqk_nt3::kBlock;
+    static constexpr int kNx = iqk_nt3::kNx;
+    using Labels = iqk_nt3::Labels;
+    using EncState = iqk_nt3::EncState;
+    using Work = iqk_nt3::Work;
+    static const Labels & labels() { return iqk_nt3::labels(); }
+    static int stream_column(int t) { return iqk_nt3::stream_column(t); }
+    static void enc_init(const Labels & L, const float * x, const float * w, int n, EncState & st) { iqk_nt3::enc_init(L, x, w, n, st); }
+    static void enc_targets(const EncState & st, const float * x, const float * w, int n, float * xn, float * ww) { iqk_nt3::enc_targets(st, x, w, n, xn, ww); }
+    static void enc_finish(const Labels & L, const float * x, const float * w, int n, const uint8_t * sym, EncState & st) { iqk_nt3::enc_finish(L, x, w, n, sym, st); }
+    static void encode_stream(const Labels & L, const float * x, const float * w, int n, int passes, uint8_t * sym, float & d, uint8_t * q, Work & wk) {
+        iqk_nt3::encode_stream(L, x, w, n, passes, sym, d, q, wk);
+    }
+    static const uint8_t * best(const EncState & st) { return st.sym_best.data(); }
+    static void pack(int n, float d, const uint8_t * q, const uint8_t * sym, uint8_t * row) {
+        const size_t hdr = iqk_nt3::header_size(n);
+        std::memset(row, 0, hdr + 3*n/8);
+        std::memcpy(row, &d, 4);
+        std::memcpy(row + 4, q, n/iqk_nt3::kBlock);
+        iqk_nt3::pack_symbols(sym, n, row + hdr);
+    }
+};
+
+template <typename C> struct NTTensor {
+    NTTensor(int n, const float * imatrix) : n(n), imatrix(imatrix), col(n) {
+        has_exact = nt_exact_columns(imatrix, n, cols);
+        for (int t = 0; t < n; ++t) col[t] = C::stream_column(t);
+    }
+    void prepare(const float * x, float * h, float * w, float * xs, float * ws) const {
+        nt_search_weights(imatrix, x, n, h, w);
+        if (has_exact) for (int k = 0; k < C::kNx; ++k) w[cols[k]] = 0;
+        for (int t = 0; t < n; ++t) { xs[t] = x[col[t]]; ws[t] = w[col[t]]; }
+    }
+    const int n;
+    const float * imatrix;
+    std::vector<int> col;
+    int cols[C::kNx];
+    bool has_exact;
+};
+
+template <typename C> struct NTRowCoder {
+    NTRowCoder(int n, const float * imatrix) : T(n, imatrix), h(n), w(n), xs(n), ws(n), sym(n), q(n/C::kBlock) {}
+    void encode(const float * x, uint8_t * row) {
+        const int n = T.n;
+        T.prepare(x, h.data(), w.data(), xs.data(), ws.data());
+        float d = 0;
+        C::encode_stream(C::labels(), xs.data(), ws.data(), n, 2, sym.data(), d, q.data(), wk);
+        C::pack(n, d, q.data(), sym.data(), row);
+    }
+    NTTensor<C> T;
+    std::vector<float> h, w, xs, ws;
+    std::vector<uint8_t> sym, q;
+    typename C::Work wk;
+};
+
+template <typename F> void nt_parallel(int64_t count, int nthread, F && f) {
+    std::atomic<int64_t> next{0};
+    auto work = [&] () { for (;;) { const int64_t i = next++; if (i >= count) break; f(i); } };
+    std::vector<std::thread> th;
+    for (int k = 1; k < nthread; ++k) th.emplace_back(work);
+    work();
+    for (auto & t : th) t.join();
+}
+
+template <typename C> size_t nt_quantize(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    GGML_ASSERT(n_per_row%C::kBlock == 0 && n_per_row <= 65536);
+    auto row_size = ggml_row_size(C::type, n_per_row);
+    NTRowCoder<C> coder(n_per_row, imatrix);
+    auto cdst = (uint8_t *)dst;
+    for (int64_t row = 0; row < nrows; ++row) {
+        coder.encode(src, cdst);
+        src  += n_per_row;
+        cdst += row_size;
+    }
+    return nrows * row_size;
+}
+
+template <typename C> size_t nt_quantize_batched(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
+        iqk_nt_search_t search, void * ctx, int max_rows, int nthread) {
+    GGML_ASSERT(n_per_row%C::kBlock == 0 && n_per_row <= 65536);
+    if (max_rows < 1 || nrows < 1) return 0;
+    const int n = (int)n_per_row;
+    const size_t row_size = ggml_row_size(C::type, n_per_row);
+    const auto & L = C::labels();
+    NTTensor<C> T(n, imatrix);
+    const int64_t R = std::min<int64_t>(max_rows, nrows);
+    std::vector<typename C::EncState> st(R);
+    std::vector<float> xs(R*n), ws(R*n), xn(R*n), ww(R*n);
+    std::vector<uint8_t> sym(R*n);
+    nthread = std::max(1, nthread);
+    for (int64_t r0 = 0; r0 < nrows; r0 += R) {
+        const int64_t nr = std::min(R, nrows - r0);
+        nt_parallel(nr, nthread, [&] (int64_t i) {
+            thread_local std::vector<float> h, w;
+            h.resize(n); w.resize(n);
+            T.prepare(src + (r0 + i)*n, h.data(), w.data(), xs.data() + i*n, ws.data() + i*n);
+            C::enc_init(L, xs.data() + i*n, ws.data() + i*n, n, st[i]);
+        });
+        for (int pass = 0; pass < 2; ++pass) {
+            nt_parallel(nr, nthread, [&] (int64_t i) {
+                C::enc_targets(st[i], xs.data() + i*n, ws.data() + i*n, n, xn.data() + i*n, ww.data() + i*n);
+            });
+            if (search(ctx, xn.data(), ww.data(), (int)nr, n, sym.data()) != 0) return 0;
+            nt_parallel(nr, nthread, [&] (int64_t i) {
+                C::enc_finish(L, xs.data() + i*n, ws.data() + i*n, n, sym.data() + i*n, st[i]);
+            });
+        }
+        nt_parallel(nr, nthread, [&] (int64_t i) {
+            C::pack(n, st[i].d_best, st[i].q_best.data(), C::best(st[i]), (uint8_t *)dst + (r0 + i)*row_size);
+        });
+    }
+    return nrows*row_size;
+}
+
+}
+
+size_t quantize_iq4_nt(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
+        [[maybe_unused]] const quantize_user_data * user_data) {
+    return nt_quantize<Nt4Codec>(src, dst, nrows, n_per_row, imatrix);
+}
+
+size_t iqk_quantize_iq4_nt_batched(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
+        iqk_nt_search_t search, void * ctx, int max_rows, int nthread) {
+    return nt_quantize_batched<Nt4Codec>(src, dst, nrows, n_per_row, imatrix, search, ctx, max_rows, nthread);
+}
+
+const int8_t * iqk_nt4_label_table(void) {
+    static const std::vector<int8_t> lab = [] {
+        std::vector<int8_t> v(65536);
+        for (int i = 0; i < 65536; ++i) v[i] = (int8_t)iqk_nt4::label(i >> 12, (i >> 8) & 15, (i >> 4) & 15, i & 15);
+        return v;
+    }();
+    return lab.data();
+}
+
+void quantize_row_iq4_nt_ref(const float * x, void * y, int64_t k) {
+    quantize_iq4_nt(x, y, 1, k, nullptr, nullptr);
+}
+
+void quantize_row_iq4_nt(const float * x, void * y, int64_t k) {
+    quantize_iq4_nt(x, y, 1, k, nullptr, nullptr);
+}
+
+int iqk_nt_exact_columns(const float * imatrix, int64_t n, int32_t * cols) {
+    if (!imatrix) return 0;
+    int c[iqk_nt4::kNx];
+    nt_exact_columns(imatrix, (int)n, c);
+    for (int k = 0; k < iqk_nt4::kNx; ++k) cols[k] = c[k];
+    return iqk_nt4::kNx;
+}
+
+void dequantize_row_iq4_nt(const void * x, float * y, int64_t k) {
+    GGML_ASSERT(k%iqk_nt4::kBlock == 0);
+    iqk_nt4::decode_row(x, y, k);
+}
+
+void vec_dot_iq4_nt_q8_k128(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    GGML_ASSERT(n%iqk_nt4::kBlock == 0);
+    GGML_ASSERT(nrc == 1);
+    GGML_UNUSED(bs);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    const block_q8_K128 * y = (const block_q8_K128 *)vy;
+    const auto r = iqk_nt4::row_view(vx, n);
+    const int nb = n/iqk_nt4::kBlock;
+#ifdef HAVE_FANCY_SIMD
+    constexpr int kOff = iqk_nt4::kTableMax;
+    const iqk_nt4::LabelsAvx512 L(kOff);
+    const __m512 vd = _mm512_set1_ps(r.d*(1.f/255));
+    const uint8_t * qs = r.qs;
+    __m512 accf = _mm512_setzero_ps(), offs = _mm512_setzero_ps();
+    for (int g = 0; g < nb; g += 16) {
+        const int nbg = std::min(16, nb - g);
+        const __mmask16 km = (__mmask16)((1u << nbg) - 1);
+        float dy[16], ysf[16], f[16];
+        for (int b = 0; b < 16; ++b) {
+            if (b < nbg) { dy[b] = y[g + b].d; ysf[b] = -(float)(4*kOff)*y[g + b].d*(float)y[g + b].s; }
+            else dy[b] = ysf[b] = 0.f;
+        }
+        const __m512 s16 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_maskz_loadu_epi8(km, r.q + g))), vd);
+        offs = _mm512_fmadd_ps(s16, _mm512_loadu_ps(ysf), offs);
+        _mm512_storeu_ps(f, _mm512_mul_ps(s16, _mm512_loadu_ps(dy)));
+        for (int b = 0; b < nbg; ++b) {
+            const int8_t * yq = y[g + b].qs;
+            __m512i ve, vo;
+            L.labels(qs, ve, vo);
+            __m512i acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ve, _mm512_loadu_si512((const __m512i *)yq));
+            acc = _mm512_dpbusd_epi32(acc, vo, _mm512_loadu_si512((const __m512i *)(yq + 64)));
+            qs += 64;
+            accf = _mm512_fmadd_ps(_mm512_set1_ps(f[b]), _mm512_cvtepi32_ps(acc), accf);
+        }
+    }
+    *s = _mm512_reduce_add_ps(_mm512_add_ps(accf, offs));
+#else
+    const float ds = r.d*(1.f/255);
+    int n1 = 0, n2 = 0, n3 = 0;
+    float sumf = 0;
+    for (int ib = 0; ib < nb; ++ib) {
+        int sumi = 0;
+        for (int t = 128*ib; t < 128*(ib + 1); ++t) {
+            const int p = t%iqk_nt4::kChunk;
+            const uint8_t byte = r.qs[ib*(iqk_nt4::kChunk/2) + p/2];
+            const int n0 = (p & 1) ? byte >> 4 : byte & 15;
+            sumi += iqk_nt4::label(n0, n1, n2, n3)*y[ib].qs[iqk_nt4::stream_column(t) - 128*ib];
+            n3 = n2; n2 = n1; n1 = n0;
+        }
+        sumf += ds*(float)r.q[ib]*y[ib].d*(float)sumi;
+    }
+    *s = sumf;
+#endif
+}
+
+size_t iqk_quantize_iq3_nt_batched(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
+        iqk_nt_search_t search, void * ctx, int max_rows, int nthread) {
+    return nt_quantize_batched<Nt3Codec>(src, dst, nrows, n_per_row, imatrix, search, ctx, max_rows, nthread);
+}
+
+const int8_t * iqk_nt3_label_table(void) {
+    static const std::vector<int8_t> lab = [] {
+        std::vector<int8_t> v(32768);
+        for (int i = 0; i < 32768; ++i) v[i] = (int8_t)iqk_nt3::label(i >> 12, (i >> 9) & 7, (i >> 6) & 7, (i >> 3) & 7, i & 7);
+        return v;
+    }();
+    return lab.data();
+}
+
+size_t quantize_iq3_nt(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
+        [[maybe_unused]] const quantize_user_data * user_data) {
+    return nt_quantize<Nt3Codec>(src, dst, nrows, n_per_row, imatrix);
+}
+
+void quantize_row_iq3_nt_ref(const float * x, void * y, int64_t k) {
+    quantize_iq3_nt(x, y, 1, k, nullptr, nullptr);
+}
+
+void quantize_row_iq3_nt(const float * x, void * y, int64_t k) {
+    quantize_iq3_nt(x, y, 1, k, nullptr, nullptr);
+}
+
+void dequantize_row_iq3_nt(const void * x, float * y, int64_t k) {
+    GGML_ASSERT(k%iqk_nt3::kBlock == 0);
+    iqk_nt3::decode_row(x, y, k);
+}
+
+void vec_dot_iq3_nt_q8_k128(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    GGML_ASSERT(n%iqk_nt3::kBlock == 0);
+    GGML_ASSERT(nrc == 1);
+    GGML_UNUSED(bs);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    const block_q8_K128 * y = (const block_q8_K128 *)vy;
+    const auto r = iqk_nt3::row_view(vx, n);
+    const int nb = n/iqk_nt3::kBlock;
+#ifdef HAVE_FANCY_SIMD
+    constexpr int kOff = iqk_nt3::kTableMax;
+    const iqk_nt3::LabelsAvx512 L(kOff);
+    const __m512 vd = _mm512_set1_ps(r.d*(1.f/255));
+    __m512i S[2] = { _mm512_setzero_si512(), _mm512_setzero_si512() };
+    __m512 accf = _mm512_setzero_ps(), offs = _mm512_setzero_ps();
+    for (int g = 0; g < nb; g += 16) {
+        const int nbg = std::min(16, nb - g);
+        const __mmask16 km = (__mmask16)((1u << nbg) - 1);
+        float dy[16], ysf[16], f[16];
+        for (int b = 0; b < 16; ++b) {
+            if (b < nbg) { dy[b] = y[g + b].d; ysf[b] = -(float)(iqk_nt3::kLookups*kOff)*y[g + b].d*(float)y[g + b].s; }
+            else dy[b] = ysf[b] = 0.f;
+        }
+        const __m512 s16 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_maskz_loadu_epi8(km, r.q + g))), vd);
+        offs = _mm512_fmadd_ps(s16, _mm512_loadu_ps(ysf), offs);
+        _mm512_storeu_ps(f, _mm512_mul_ps(s16, _mm512_loadu_ps(dy)));
+        for (int b = 0; b < nbg; ++b) {
+            const int8_t * yq = y[g + b].qs;
+            __m512i v[2];
+            L.labels(r.lo, r.hi, g + b, S, v);
+            __m512i acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), v[0], _mm512_loadu_si512((const __m512i *)yq));
+            acc = _mm512_dpbusd_epi32(acc, v[1], _mm512_loadu_si512((const __m512i *)(yq + 64)));
+            accf = _mm512_fmadd_ps(_mm512_set1_ps(f[b]), _mm512_cvtepi32_ps(acc), accf);
+        }
+    }
+    *s = _mm512_reduce_add_ps(_mm512_add_ps(accf, offs));
+#else
+    const float ds = r.d*(1.f/255);
+    int s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+    float sumf = 0;
+    for (int ib = 0; ib < nb; ++ib) {
+        int sumi = 0;
+        for (int t = 128*ib; t < 128*(ib + 1); ++t) {
+            const int s0 = iqk_nt3::symbol(r, t);
+            sumi += iqk_nt3::label(s0, s1, s2, s3, s4)*y[ib].qs[iqk_nt3::stream_column(t) - 128*ib];
+            s4 = s3; s3 = s2; s2 = s1; s1 = s0;
+        }
+        sumf += ds*(float)r.q[ib]*y[ib].d*(float)sumi;
+    }
+    *s = sumf;
+#endif
 }

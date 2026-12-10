@@ -136,6 +136,7 @@ struct llama_hparams {
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_dt_rank_f = 0; // low-rank gate projection width (Raon-1: 128, while n_v_heads = 40)
     uint32_t ssm_n_group = 0;
+    bool     ssm_output_gate_silu = false;
     bool     kda_safe_gate = false;
     float    kda_gate_lower_bound = 0.0f;
 
@@ -287,6 +288,7 @@ struct llama_hparams {
     float    dflash_backbone_rotary_base = 0.0f;
     bool     dflash_laguna = false;
     bool     dflash_softcap_after_correction = false;
+    bool     dflash_target_attn_input = false;
     bool     dflash_dsv4 = false;
     bool     dflash_dsv41 = false;  // DSV4 draft with V4.1 rules: lagged hyper-connections, no output head
     // DSpark proposal blocks attend bidirectionally within the block and to one fixed window
@@ -324,6 +326,7 @@ struct llama_hparams {
         if (this->dflash_selector_top_k != other.dflash_selector_top_k) return true;
         if (this->dflash_laguna != other.dflash_laguna) return true;
         if (this->dflash_softcap_after_correction != other.dflash_softcap_after_correction) return true;
+        if (this->dflash_target_attn_input != other.dflash_target_attn_input) return true;
         if (this->dflash_dsv4   != other.dflash_dsv4)   return true;
         if (this->dflash_dsv41  != other.dflash_dsv41)  return true;
         if (this->dflash_block_bidir != other.dflash_block_bidir) return true;

@@ -745,7 +745,7 @@ static ggml_tensor * build_hc_pre(
     auto normed = ggml_rms_norm(ctx0, flat, norm_rms_eps);
     normed->op_params[1] = 1; // only consumed by the mixes mul_mat below -> the CUDA backend may fuse both
     cb(normed, "hc_pre", il);
-    auto mixes  = ggml_mul_mat(ctx0, hc_fn, normed);
+    auto mixes  = llm_build_context::llm_build_mm(llm.model, ctx0, hc_fn, normed);
     cb(mixes, "hc_pre_mixes", il);
 
     auto all = ggml_hc_pre(ctx0, mixes, hc_scale, hc_base, hc, hparams.dsv4_hc_sinkhorn_iters, hparams.dsv4_hc_eps, 0.0f);
@@ -1147,11 +1147,22 @@ static ggml_tensor * ds4_build_engram(ggml_context * ctx0, llm_build_context & l
         t = ggml_reshape_3d(ctx0, t, n_embd, hc, nt);
         t = ggml_rms_norm(ctx0, t, hparams.f_norm_rms_eps);
         t = ggml_reshape_2d(ctx0, t, hc_dim, nt);
-        t = ggml_mul(ctx0, t, w);
+        if (w != nullptr) {
+            t = ggml_mul(ctx0, t, w);
+        }
         return ggml_reshape_3d(ctx0, t, n_embd, hc, nt);
     };
-    ggml_tensor * k = grouped_norm(key, as_f32(layer.engram_k, "engram_k"));
-    ggml_tensor * q = grouped_norm(ggml_cont(ctx0, x), as_f32(layer.engram_q, "engram_q"));
+    ggml_tensor * k;
+    ggml_tensor * q;
+    if (layer.engram_gate != nullptr) {
+        // sum(norm(key)*wk * norm(x)*wq) == sum(norm(key) * norm(x)*(wq*wk)): the file stores wq*wk
+        // (unsloth's ple.* layout), so the key side is only normalized and the product scales the query
+        k = grouped_norm(key, nullptr);
+        q = grouped_norm(ggml_cont(ctx0, x), as_f32(layer.engram_gate, "engram_gate"));
+    } else {
+        k = grouped_norm(key, as_f32(layer.engram_k, "engram_k"));
+        q = grouped_norm(ggml_cont(ctx0, x), as_f32(layer.engram_q, "engram_q"));
+    }
 
     ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, k, q));                 // [1, hc, nt]
     s = ggml_scale(ctx0, s, 1.0f/sqrtf((float) n_embd));
@@ -1771,6 +1782,19 @@ ggml_cgraph * llm_build_context::build_deepseek4() {
                     ? selected_experts->ne[0]
                     : n_expert_used;
 
+            // shexp early (MoE cache with overlap only): build the shared expert first and let the overlap path queue it
+            // next to the cached GPU experts. Same ops and same final add as below.
+            ggml_tensor * ffn_shexp_early = nullptr;
+            if (lctx.moe_cache) {
+                ffn_shexp_early = llm_build_ffn(ctx0, lctx, nullptr, cur,
+                        model.layers[il].ffn_up_shexp,   nullptr, nullptr,
+                        model.layers[il].ffn_gate_shexp, nullptr, nullptr,
+                        model.layers[il].ffn_down_shexp, nullptr, nullptr,
+                        nullptr,
+                        LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
+            }
+            llm_moe_cache_detail::overlap_extra_scope shexp_scope(ffn_shexp_early);
+
             auto moe_out = llm_build_moe_ffn(ctx0, lctx, cur,
                         model.layers[il].ffn_gate_inp,
                         nullptr,
@@ -1791,7 +1815,7 @@ ggml_cgraph * llm_build_context::build_deepseek4() {
             ggml_build_forward_expand(gf, moe_out);
             cb(moe_out, "ffn_moe_out", il);
 
-            ggml_tensor * ffn_shexp = llm_build_ffn(ctx0, lctx, nullptr, cur,
+            ggml_tensor * ffn_shexp = ffn_shexp_early ? ffn_shexp_early : llm_build_ffn(ctx0, lctx, nullptr, cur,
                     model.layers[il].ffn_up_shexp,   nullptr, nullptr,
                     model.layers[il].ffn_gate_shexp, nullptr, nullptr,
                     model.layers[il].ffn_down_shexp, nullptr, nullptr,
@@ -3015,7 +3039,19 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
             ? layer.ffn_exp_probs_b_vl
             : layer.ffn_exp_probs_b;
         ggml_tensor * selected_experts = nullptr;
-        ggml_tensor * moe_out = llm_build_moe_ffn(ctx0, lctx, cur,
+        // shexp early (MoE cache with overlap only): shared expert built first, queued by the MoE overlap path (see build_deepseek4).
+        ggml_tensor * ffn_shexp_early = nullptr;
+        if (lctx.moe_cache) {
+            ffn_shexp_early = llm_build_ffn(ctx0, lctx, nullptr, cur,
+                    layer.ffn_up_shexp, nullptr, nullptr,
+                    layer.ffn_gate_shexp, nullptr, nullptr,
+                    layer.ffn_down_shexp, nullptr, nullptr,
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
+        }
+        ggml_tensor * moe_out = nullptr;
+        {
+            llm_moe_cache_detail::overlap_extra_scope shexp_scope(ffn_shexp_early);
+            moe_out = llm_build_moe_ffn(ctx0, lctx, cur,
                 layer.ffn_gate_inp, nullptr,
                 layer.ffn_up_exps, nullptr,
                 layer.ffn_gate_exps, nullptr,
@@ -3027,8 +3063,9 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
                 (enum llm_expert_gating_func_type) hparams.expert_gating_func,
                 cb, il, gf, false, layer.ffn_up_gate_exps, nullptr, nullptr, nullptr,
                 selected_experts);
+        }
         ggml_build_forward_expand(gf, moe_out);
-        ggml_tensor * ffn_shexp = llm_build_ffn(ctx0, lctx, nullptr, cur,
+        ggml_tensor * ffn_shexp = ffn_shexp_early ? ffn_shexp_early : llm_build_ffn(ctx0, lctx, nullptr, cur,
                 layer.ffn_up_shexp, nullptr, nullptr,
                 layer.ffn_gate_shexp, nullptr, nullptr,
                 layer.ffn_down_shexp, nullptr, nullptr,

@@ -428,8 +428,10 @@ You can download it from your Linux distro's package manager or from here: [ROCm
       cmake -S . -B build -DGGML_HIPBLAS=ON -DAMDGPU_TARGETS=gfx1030 -DCMAKE_BUILD_TYPE=Release \
       && cmake --build build --config Release -- -j 16
   ```
-  On Linux it is also possible to use unified memory architecture (UMA) to share main memory between the CPU and integrated GPU by setting `-DGGML_HIP_UMA=ON`.
-  However, this hurts performance for non-integrated GPUs (but enables working with integrated GPUs).
+  On Linux, integrated GPUs automatically use HIP managed memory so the GPU can grow past the GTT aperture into system RAM; no build option is needed.
+  `-DGGML_HIP_UMA=ON` forces managed memory for all GPUs, which hurts performance on discrete cards.
+  `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` also enables it at runtime, while `GGML_HIP_NO_UMA=1` disables the automatic choice.
+  On integrated GPUs the reported free memory comes from `MemAvailable` in `/proc/meminfo` instead of the HIP GTT/TTM aperture. Set `GGML_HIP_NO_MEMINFO_CAP=1` to use the driver-reported value as-is (useful when the GPU has a large dedicated VRAM carveout).
 
   Note that if you get the following error:
   ```

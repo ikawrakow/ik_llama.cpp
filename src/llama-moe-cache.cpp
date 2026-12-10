@@ -70,7 +70,7 @@ lookup_result lookup(
         const std::function<void(ggml_tensor *, const char *, int)> & cb, int il,
         int64_t n_tokens, int64_t n_expert_used, ggml_tensor * selected_experts,
         ggml_tensor * up_gate_exps, ggml_tensor * up_exps, ggml_tensor * gate_exps,
-        ggml_tensor * down_exps) {
+        ggml_tensor * down_exps, bool allow_direct) {
     lookup_result result;
     if (!lctx.moe_cache || !lctx.lora_adapters.empty()) {
         return result;
@@ -87,16 +87,28 @@ lookup_result lookup(
     const auto share_maps = lctx.moe_cache->get_cpu_share_maps(il, n_tokens, selected_experts->ne[0]);
     if (complete && cache_backend && share_maps.gpu && share_maps.cpu &&
             share_maps.gpu_bias && share_maps.cpu_bias) {
-        auto lookup = [&](ggml_tensor * map, ggml_backend_t backend) {
+        const bool direct = allow_direct;
+        ggml_tensor * direct_lookup_ids = nullptr;
+        auto lookup_ids_for = [&]() {
+            if (direct && direct_lookup_ids) return direct_lookup_ids;
             ggml_tensor * lookup_ids = ggml_is_contiguous(selected_experts) ? selected_experts :
                     ggml_cont(ctx, selected_experts);
+            // Direct: a cont must stay with the router split, not land in the cached-expert split
+            // (the CPU split reads it and is only pre-copied when its inputs come from earlier splits).
+            if (direct && lookup_ids != selected_experts) {
+                ggml_backend_sched_set_tensor_backend(lctx.sched, lookup_ids, cache_backend);
+            }
             if (n_tokens > 1) lookup_ids = ggml_reshape_1d(ctx, lookup_ids, ggml_nelements(lookup_ids));
-            ggml_tensor * ids = ggml_get_rows(ctx, map, lookup_ids);
+            if (direct) direct_lookup_ids = lookup_ids;
+            return lookup_ids;
+        };
+        auto lookup = [&](ggml_tensor * map, ggml_backend_t backend, bool mark) {
+            ggml_tensor * ids = ggml_get_rows(ctx, map, lookup_ids_for());
             llama_moe_cache_policy_detail::set_lookup_geometry(ids, n_expert_used);
             cb(ids, "lru_ids", il);
             const bool supported = ggml_backend_supports_op(backend, ids);
             if (supported) {
-                if (map == share_maps.cpu) {
+                if (mark) {
                     llm_moe_cache_detail::mark_share_lookup_boundary(ids);
                 }
                 ggml_backend_sched_set_tensor_backend(lctx.sched, ids, backend);
@@ -105,14 +117,26 @@ lookup_result lookup(
             return (ggml_tensor *) nullptr;
         };
         ggml_backend_t cpu_backend = lctx.backend_cpu;
-        if (cpu_backend) {
-            result.share_gpu_ids = lookup(share_maps.gpu, cache_backend);
+        if (cpu_backend && direct) {
+            // The GPU lookup is marked: it opens the cached-expert split, and its map copy (copy callback)
+            // plans the layer and writes all maps before that split is queued. The CPU lookup reads the host
+            // map directly in the CPU split, which the scheduler runs after the cached-expert split.
+            result.share_gpu_ids = lookup(share_maps.gpu, cache_backend, true);
+            result.share_cpu_ids = lookup(share_maps.cpu, cpu_backend, false);
+            result.share_gpu_bias_ids = result.share_gpu_ids;
+            result.share_cpu_bias_ids = result.share_cpu_ids;
+            result.share_ids_ready = result.share_gpu_ids && result.share_cpu_ids;
+            result.overlap = result.share_ids_ready;
+            result.direct = result.share_ids_ready;
+        } else if (cpu_backend) {
+            result.share_gpu_ids = lookup(share_maps.gpu, cache_backend, false);
             // Keep map lookups on the cache backend so CPU work waits for planning.
-            result.share_cpu_ids = lookup(share_maps.cpu, cache_backend);
-            result.share_gpu_bias_ids = lookup(share_maps.gpu_bias, cache_backend);
-            result.share_cpu_bias_ids = lookup(share_maps.cpu_bias, cache_backend);
+            result.share_cpu_ids = lookup(share_maps.cpu, cache_backend, true);
+            result.share_gpu_bias_ids = lookup(share_maps.gpu_bias, cache_backend, false);
+            result.share_cpu_bias_ids = lookup(share_maps.cpu_bias, cache_backend, false);
             result.share_ids_ready = result.share_gpu_ids && result.share_cpu_ids &&
                     result.share_gpu_bias_ids && result.share_cpu_bias_ids;
+            result.overlap = result.share_ids_ready;
         }
     }
     ggml_tensor * slot_map = lctx.moe_cache->get_slot_map(il, n_tokens, n_expert_used);

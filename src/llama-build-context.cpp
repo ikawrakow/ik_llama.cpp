@@ -817,7 +817,7 @@ ggml_tensor * llm_build_context::build_mhc_pre_projection(
     ggml_tensor * normed = gamma ? ggml_fused_rms_norm(ctx0, flat, gamma, hparams.f_norm_rms_eps) :
                                    ggml_rms_norm(ctx0, flat, norm_rms_eps);
 
-    return ggml_mul_mat(ctx0, fn, normed);
+    return llm_build_mm(model, ctx0, fn, normed);
 }
 
 ggml_tensor * llm_build_context::build_mhc_pre_weight_bias(
@@ -860,7 +860,7 @@ ggml_tensor * llm_build_context::build_per_layer_inputs(
         float eps_scale) {
     const int64_t n_tokens = inputs_embeds->ne[1];
 
-    ggml_tensor * proj = ggml_mul_mat(ctx0, model.per_layer_model_proj, inputs_embeds);
+    ggml_tensor * proj = llm_build_mm(model, ctx0, model.per_layer_model_proj, inputs_embeds);
     cb(proj, "per_layer_proj", -1);
     proj = ggml_reshape_3d(ctx0, proj, n_embd_per_layer, n_layer, n_tokens);
     proj = llm_build_norm(ctx0, proj, hparams, model.per_layer_proj_norm, nullptr,
@@ -1110,7 +1110,7 @@ void llm_build_context::llm_build_kv_store(
     const int64_t n_head_kv     = hparams.n_head_kv(il);
     const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
 
-    GGML_ASSERT(kv.size == n_ctx);
+    GGML_ASSERT(kv.size - kv.n_reserved == n_ctx);
 
     //struct ggml_tensor * k_cache_view = ggml_view_1d(ctx, kv.k_l[il], n_tokens*n_embd_k_gqa,
     //        (ggml_row_size(kv.k_l[il]->type, n_embd_k_gqa))*kv_head);
@@ -1155,6 +1155,28 @@ void llm_build_context::llm_build_kv_store(
     }
 }
 
+static llama_model::nt_exact llm_nt_exact_cols(ggml_context * ctx, const llama_model & model, const ggml_tensor * w) {
+    auto ex = model.nt_exact_cols(w);
+    if (!ex) return {};
+    if (!w->view_src) return *ex;
+    auto view = [ctx](ggml_tensor * t) {
+        auto v = ggml_view_tensor(ctx, t);
+        v->buffer = t->buffer;
+        ggml_set_name(v, t->name);
+        return v;
+    };
+    return { view(ex->cols), view(ex->vals) };
+}
+
+ggml_tensor * llm_build_context::llm_build_mm(const llama_model & model, ggml_context * ctx0,
+        ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids) {
+    ggml_tensor * res = ids ? ggml_mul_mat_id(ctx0, w, cur, ids) : ggml_mul_mat(ctx0, w, cur);
+    if (auto ex = llm_nt_exact_cols(ctx0, model, w); ex.cols) {
+        res = ggml_add_exact_cols(ctx0, res, cur, ex.cols, ex.vals, ids);
+    }
+    return res;
+}
+
 ggml_tensor * llm_build_context::llm_build_lora_mm(
         struct llama_context & lctx,
          struct ggml_context * ctx0,
@@ -1174,7 +1196,7 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
             lctx.hadamard_memo[memo_key] = cur_mm;
         }
     }
-    struct ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+    struct ggml_tensor * res = llm_build_mm(lctx.model, ctx0, w, cur_mm);
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
         if (lora == nullptr) {
@@ -1243,7 +1265,7 @@ ggml_tensor * llm_build_context::build_mla_expanded_pp(const mla_pp_params & p) 
         auto wkv_b = ggml_view_2d(ctx0, p.wkv_b, p.wkv_b->ne[0], n_per_head * n_max_head,
                 p.wkv_b->nb[1], p.wkv_b->nb[1] * n_per_head * n_max_head * iter);
 
-        auto kv_f32 = ggml_mul_mat(ctx0, wkv_b, kv_cache_nope);
+        auto kv_f32 = llm_build_mm(model, ctx0, wkv_b, kv_cache_nope);
         cb(kv_f32, "kv_f32", p.il);
 
         auto v_f32 = ggml_view_3d(ctx0, kv_f32, p.n_embd_head_v, n_kv, n_max_head,
@@ -1336,6 +1358,10 @@ ggml_tensor * llm_build_context::llm_build_lora_mm_id(
         }
     }
     struct ggml_tensor * res = ggml_mul_mat_id(ctx0, cache_w ? cache_w : w, cur_mm, cache_ids ? cache_ids : ids);
+    if (auto ex = llm_nt_exact_cols(ctx0, lctx.model, w); ex.cols) {
+        GGML_ASSERT(!cache_w && !cache_ids && "NT exact columns are not supported with the expert cache");
+        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex.cols, ex.vals, ids);
+    }
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
         if (lora == nullptr) {
@@ -1605,7 +1631,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
 
     // the fused up/gate op consumes the activation as-is; Hadamard-folded (Prism) weights need
     // their activation transform, which is only applied by llm_build_lora_mm -> keep them separate
-    if (lctx.cparams.fused_up_gate &&
+    if (lctx.cparams.fused_up_gate && !lctx.model.nt_exact_cols(up) && !lctx.model.nt_exact_cols(gate) &&
         up && gate && can_fuse_up_gate(up, gate) && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
         up->type != GGML_TYPE_PTQ1_0 && up->type != GGML_TYPE_PTQ1_0_R8 &&
         !up_b && !up_s && !gate_b && !gate_s && type_gate == LLM_FFN_PAR &&
@@ -1976,7 +2002,8 @@ llm_expert_gating_func_type   gating_op,
     }
 
     auto cache_lookup = llama_moe_cache_graph_detail::lookup(ctx, lctx, cb, il, n_tokens,
-            n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps);
+            n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps,
+            /*allow_direct=*/ !(up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b));
     ggml_tensor * cache_ids = cache_lookup.cache_ids;
     ggml_tensor * cached_up_gate = cache_lookup.cached_up_gate;
     ggml_tensor * cached_up = cache_lookup.cached_up;
@@ -2017,6 +2044,24 @@ llm_expert_gating_func_type   gating_op,
         *((float *)(op->op_params + 3)) = lctx.model.hparams.situ_linear_beta;
         if (lctx.cparams.force_experts_offload_device) {
             op->op_params[11] = lctx.model.default_layer_device[il] + 1;
+        }
+    };
+    const bool nt_experts = lctx.model.nt_exact_cols(up_exps) || lctx.model.nt_exact_cols(gate_exps) || lctx.model.nt_exact_cols(up_gate_exps);
+    if (nt_experts) {
+        const bool nt_pair = up_gate_exps ? lctx.model.nt_exact_cols(up_gate_exps) != nullptr :
+            up_exps && gate_exps && lctx.model.nt_exact_cols(up_exps) && lctx.model.nt_exact_cols(gate_exps) &&
+            up_exps->type == gate_exps->type && ggml_are_same_shape(up_exps, gate_exps);
+        can_use_fmoe = can_use_fmoe && nt_pair && type_op != LLM_FFN_SWIGLU_OAI && !share_ids_ready && lctx.lora_adapters.empty() &&
+            !up_gate_exps_b && !up_exps_b && !gate_exps_b;
+    }
+    auto nt_attach_exact_cols = [&](ggml_tensor * op) {
+        if (!nt_experts) return;
+        if (up_gate_exps) {
+            auto ex = llm_nt_exact_cols(ctx, lctx.model, up_gate_exps);
+            ggml_moe_up_gate_set_exact_cols(op, ex.cols, ex.vals, nullptr, nullptr);
+        } else {
+            auto exu = llm_nt_exact_cols(ctx, lctx.model, up_exps), exg = llm_nt_exact_cols(ctx, lctx.model, gate_exps);
+            ggml_moe_up_gate_set_exact_cols(op, exu.cols, exu.vals, exg.cols, exg.vals);
         }
     };
 
@@ -2229,8 +2274,17 @@ llm_expert_gating_func_type   gating_op,
             supported &= placement.force_op(gpu_backend, gpu_down, gpu_ops);
             supported &= placement.force_op(cpu_backend, cpu_down, cpu_ops);
         }
-        // Visit CPU first so planning precedes GPU consumption of the paired map.
-        ggml_tensor * experts = ggml_add(ctx, cpu_down, gpu_down);
+        // Visit CPU first so planning precedes GPU consumption of the paired map. With overlap the GPU
+        // side is visited first instead and starts a new split; the lookups are expanded ahead of it
+        // (below, once the mixed path is supported), so the scheduler can copy the CPU inputs early
+        // and the CPU experts run while the GPU computes the cached ones.
+        const bool overlap = cache_lookup.overlap && graph && !gpu_ops.empty();
+        // Direct ids: the marked GPU lookup already opens the cached-expert split; marking its first op
+        // would split it off again. The GPU side must come first in any case, since the CPU lookup reads a
+        // host map that the GPU lookup's copy writes.
+        const bool direct = cache_lookup.direct;
+        if (overlap && !direct) llm_moe_cache_detail::mark_share_split_start(gpu_ops.front());
+        ggml_tensor * experts = (overlap || direct) ? ggml_add(ctx, gpu_down, cpu_down) : ggml_add(ctx, cpu_down, gpu_down);
         supported &= placement.force_op(gpu_backend, experts, gpu_ops);
 
         if (down_exps_s && !lctx.cparams.fused_mmad) {
@@ -2264,12 +2318,32 @@ llm_expert_gating_func_type   gating_op,
         supported &= placement.force_op(gpu_backend, result, gpu_ops);
         supported &= placement.supports_all(gpu_backend, cpu_backend);
         if (supported) {
+            if (overlap && !direct) {
+                // CPU map first = split boundary
+                ggml_build_forward_expand(graph, share_cpu_ids);
+                ggml_build_forward_expand(graph, share_gpu_ids);
+                // The bias-map lookups only feed ggml_add_id of expert biases. Without biases they are dead
+                // work, but each one still costs its own split (map copy + stream sync + graph launch).
+                const bool has_exp_bias = up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b;
+                if (has_exp_bias) {
+                    ggml_build_forward_expand(graph, share_cpu_bias_ids);
+                    ggml_build_forward_expand(graph, share_gpu_bias_ids);
+                }
+            }
             cb(gpu_par, "ffn_moe_gate_par_gpu", il);
             cb(cpu_par, "ffn_moe_gate_par_cpu", il);
             cb(gpu_down, "ffn_moe_down_gpu", il);
             cb(cpu_down, "ffn_moe_down_cpu", il);
             cb(experts, "ffn_moe_down_merged", il);
             cb(result, "ffn_moe_cpu_share_out", il);
+            if (overlap && llm_moe_cache_detail::overlap_extra()) {
+                // Shared expert inside the overlap window: expand the cached GPU experts first (they open the
+                // marked split), then the independent extra work, so both run on the GPU while the CPU
+                // computes its experts. The merge still waits for the CPU result; the caller's add is unchanged.
+                ggml_build_forward_expand(graph, gpu_down);
+                ggml_build_forward_expand(graph, llm_moe_cache_detail::overlap_extra());
+                llm_moe_cache_detail::overlap_extra() = nullptr;
+            }
             return result;
         }
         if (!cache_ids) cached_up_gate = cached_up = cached_gate = cached_down = nullptr;
@@ -2302,6 +2376,7 @@ llm_expert_gating_func_type   gating_op,
         if (lctx.cparams.force_experts_offload_device) {
             par->op_params[11] = lctx.model.default_layer_device[il]+1;
         }
+        nt_attach_exact_cols(par);
     } else {
     if (up_gate_exps) {
         GGML_ASSERT(!cache_ids || cached_up_gate);
@@ -2402,6 +2477,7 @@ llm_expert_gating_func_type   gating_op,
             if (lctx.cparams.force_experts_offload_device) {
                 par->op_params[11] = lctx.model.default_layer_device[il]+1;
             }
+            nt_attach_exact_cols(par);
             up_gate_done = true;
         }
     }
@@ -3490,6 +3566,31 @@ struct ggml_cgraph * llm_build_context::llama_build_graph_dflash_kv_cache(llama_
     return result;
 }
 
+static void llm_check_nt_exact_cols(const llama_model & model, const ggml_cgraph * gf) {
+    if (model.nt_exact_map.empty()) return;
+    std::unordered_set<const ggml_tensor *> corrected;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (gf->nodes[i]->op == GGML_OP_ADD_EXACT_COLS) corrected.insert(gf->nodes[i]->src[0]);
+    }
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const ggml_tensor * node = gf->nodes[i];
+        if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) continue;
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * src = node->src[j];
+            if (!src) continue;
+            const ggml_tensor * base = src;
+            while (base->view_src) base = base->view_src;
+            if (base->op != GGML_OP_NONE || !model.nt_exact_cols(base)) continue;
+            const bool ok = model.nt_exact_cols(src) && ((j == 0 && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && corrected.count(node)) ||
+                    (j < 2 && node->op == GGML_OP_MOE_FUSED_UP_GATE && node->src[6]));
+            if (!ok) {
+                GGML_ABORT("%s: %s has NT exact columns, but %s (%s) uses it without them", __func__, ggml_get_name(base),
+                        ggml_get_name(node), ggml_op_name(node->op));
+            }
+        }
+    }
+}
+
 ggml_cgraph * llm_build_context::llama_build_graph(
          llama_context & lctx,
      const llama_batch & batch,
@@ -3717,6 +3818,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         case LLM_ARCH_MINICPM:
             {
                 result = llm.build_minicpm();
+            } break;
+        case LLM_ARCH_MINICPM5_MOE:
+            {
+                result = llm.build_minicpm5_moe();
             } break;
         case LLM_ARCH_GEMMA:
             {
@@ -3956,6 +4061,8 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         result = llm.append_pooling(result);
     }
 
+    llm_check_nt_exact_cols(lctx.model, result);
+
     llm.free();
 
 #if IK_PRINT_TIMING
@@ -4144,7 +4251,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                 const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
                 const int64_t n_head_kv     = split_wk->ne[1] / n_embd_head_k;
 
-                GGML_ASSERT(kv_self.size == cparams.n_ctx);
+                GGML_ASSERT(kv_self.size - kv_self.n_reserved == cparams.n_ctx);
 
                 auto idx = 2*wq->n_device*il + 2*id;
                 GGML_ASSERT(idx+1 < (int)lctx.cache_copies.size());
@@ -4241,11 +4348,8 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                         }
                     } else {
                         if (gate->ne[0] == n_embd_head_v * nh) {
-                            gate = ggml_sigmoid(ctx0, gate);
-                            cb(gate, "gate", il_cb);
                             cur = ggml_reshape_2d(ctx0, cur, gate->ne[0], gate->ne[1]);
-                            //gate = ggml_reshape_3d(ctx0, gate, cur->ne[0], cur->ne[1], cur->ne[2]);
-                            cur = ggml_mul(ctx0, cur, gate);
+                            cur = ggml_fused_mul_unary(ctx0, gate, cur, GGML_UNARY_OP_SIGMOID);
                         } else {
                             auto gate_3d = ggml_reshape_3d(ctx0, gate, 1, nh, n_tokens);
                             cur = ggml_fused_mul_unary(ctx0, gate_3d, attn_3d, GGML_UNARY_OP_SIGMOID);
@@ -4402,9 +4506,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                 cur = ggml_fused_mul_unary(ctx0, gate_3d, attn_3d, GGML_UNARY_OP_SIGMOID);
             } else {
                 GGML_ASSERT(gate->ne[0] == n_embd_head_v * n_head_l);
-                gate = ggml_sigmoid(ctx0, gate);
-                cur  = ggml_mul(ctx0, cur, gate);
-                //cur = ggml_fused_mul_unary(ctx0, gate, cur, GGML_UNARY_OP_SIGMOID);
+                cur = ggml_fused_mul_unary(ctx0, gate, cur, GGML_UNARY_OP_SIGMOID);
             }
         }
         cb(cur, "attn_gated_3d", il);
