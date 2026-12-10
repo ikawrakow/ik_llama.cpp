@@ -219,6 +219,10 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
+    // True if the graph computed last runs the sequential split loop with at most one non-CPU backend in use,
+    // the only topology the MoE cache lazy upload is meant for.
+    GGML_API bool                 ggml_backend_sched_single_gpu_sequential(ggml_backend_sched_t sched);
+
     // Reset all assignments and allocators - must be called before changing the node backends
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 

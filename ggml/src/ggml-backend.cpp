@@ -1220,6 +1220,9 @@ struct ggml_backend_sched {
     // MoE overlap: one event per backend for the CPU-input pre-copy, owned by this scheduler
     // (created on first use, freed in ggml_backend_sched_free before the backends go away)
     ggml_backend_event_t ovl_events[GGML_SCHED_MAX_BACKENDS];
+    // capability guard (MoE lazy upload): topology of the graph being computed
+    int  topo_gpu_backends;  // distinct non-CPU backends that own at least one split
+    bool topo_parallel;      // the parallel split loops (-sm graph with reduce) run this graph
     struct ggml_tensor * graph_inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_graph_inputs;
 
@@ -2454,7 +2457,23 @@ static ggml_status ggml_backend_sched_eval(ggml_backend_sched_t sched, ggml_back
     return GGML_STATUS_SUCCESS;
 }
 
+// Decided from the splits of the graph being computed, not from the visible devices.
+bool ggml_backend_sched_single_gpu_sequential(ggml_backend_sched_t sched) {
+    return sched && !sched->topo_parallel && sched->topo_gpu_backends <= 1;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+    {
+        bool used[GGML_SCHED_MAX_BACKENDS] = {};
+        int n_gpu = 0;
+        for (int i = 0; i < sched->n_splits; ++i) {
+            const int b = sched->splits[i].backend_id;
+            if (b >= 0 && b < GGML_SCHED_MAX_BACKENDS && !used[b] && !ggml_backend_is_cpu(sched->backends[b])) { used[b] = true; ++n_gpu; }
+        }
+        sched->topo_gpu_backends = n_gpu;
+        sched->topo_parallel = sched->is_async && sched->n_backends > 2 && sched->split_mode_graph && sched->has_reduce;
+    }
+
 
     for (auto & item : sched->needs_sync) item = true;
 
