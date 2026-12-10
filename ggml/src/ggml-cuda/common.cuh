@@ -1049,6 +1049,9 @@ struct ggml_backend_cuda_context {
     int   mmq_id_thresh = 32;
     float fa_offset = 0.6931f; // ln(2)
     bool  fabsum = false;      // opt-in: bound the fp16 accumulation error in the tile FA kernel
+    // opt-in DeepSeek-V4 kernels whose results are not bitwise identical to the generic path
+    bool  dsv4_router = false; // -cuda dsv4-router=1: fused sqrt-softplus top-k router
+    bool  dsv4_hc     = false; // -cuda dsv4-hc=1:     fused HC rms_norm + mixes GEMM (+ Sinkhorn epilogue)
 #ifdef USE_CUDA_GRAPH
     bool use_cuda_graph = true;
     int  max_graphs = 0;
