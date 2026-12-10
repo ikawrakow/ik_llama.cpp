@@ -931,7 +931,6 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
     }
 
     bool sync_after_copy = false;
-    bool user_input = false;
     auto & ctx = *(ggml_backend_cuda_context *)backend->context;
     for (int j = 0; j < n_inputs; ++j) {
         if (!inputs[j] || !inputs[j]->buffer) return false;
@@ -940,7 +939,7 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
         if (!ggml_backend_buffer_is_cuda(inputs[j]->buffer) && !ggml_backend_buffer_is_host(inputs[j]->buffer)) return false;
         auto cuda_ctx = (ggml_backend_cuda_buffer_context *)input_copies[j]->buffer->context;
         if (!cuda_ctx || cuda_ctx->device != ctx.device) return false;
-        if (inputs[j]->flags & GGML_TENSOR_FLAG_INPUT) sync_after_copy = user_input = true;
+        if (inputs[j]->flags & GGML_TENSOR_FLAG_INPUT) sync_after_copy = true;
     }
     ggml_tensor * experts[2] = { nullptr, nullptr };
     if (node0->op == GGML_OP_MUL_MAT_ID || node0->op == GGML_OP_MOE_FUSED_UP_GATE) {
@@ -997,13 +996,7 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
             GGML_ABORT("Fatal error");
         }
     }
-    // The MoE join (CPU expert result -> GPU merge, decode only) only needs the host
-    // intermediate to stay untouched until its copy ran; the scheduler waits for an event before the CPU
-    // writes again, so the host does not block here.
-    const bool defer_sync = sync_after_copy && !user_input && event_recorded.empty() && has_lru_cache &&
-            node0->op == GGML_OP_ADD && node0->ne[2] <= 32 &&
-            ggml_backend_sched_defer_input_sync(sched, backend);
-    if ((sync_after_copy && !defer_sync) || !event_recorded.empty()) {
+    if (sync_after_copy || !event_recorded.empty()) {
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
     }
     if (int(copied.size()) == n_inputs) return true;

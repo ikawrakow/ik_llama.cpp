@@ -219,15 +219,6 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
-    // A backend that just queued host->device copies of host intermediates may ask the
-    // scheduler to defer the host wait. Returns true if the scheduler recorded an event on the backend (after the
-    // queued copies) and will wait for it before the host can overwrite CPU-backend data; false = sync as before.
-    GGML_API bool                 ggml_backend_sched_defer_input_sync(ggml_backend_sched_t sched, ggml_backend_t backend);
-
-    // True if the graph computed last runs the sequential split loop with at most one non-CPU backend in use,
-    // the only topology the deferred input sync (and the MoE cache lazy upload) is meant for.
-    GGML_API bool                 ggml_backend_sched_single_gpu_sequential(ggml_backend_sched_t sched);
-
     // Reset all assignments and allocators - must be called before changing the node backends
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
