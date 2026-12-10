@@ -397,6 +397,14 @@ static __global__ void k_topk_select(const float * __restrict__ x, int * __restr
 #endif  // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11070
 
 #ifdef GGML_CUDA_USE_CUB
+#ifdef _WIN32
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#endif
 #include <cub/cub.cuh>
 #if (CCCL_MAJOR_VERSION > 3 || \
     (CCCL_MAJOR_VERSION == 3 && CCCL_MINOR_VERSION > 4) || \
