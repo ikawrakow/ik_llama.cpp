@@ -6613,33 +6613,73 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         for (int32_t j = 0; j < n_kv; ++j) {
             base_bias[j] = blk_of[j] < 0 ? h_inf : h_zero;
         }
-        const llama_seq_id seq0 = batch.n_tokens > 0 ? batch.seq_id[0][0] : 0;
-        std::vector<uint8_t> in_seq0(n_kv);
-        for (int32_t j = 0; j < n_kv; ++j) {
-            in_seq0[j] = kv_self.cells[j].has_seq_id(seq0);
+
+        // 1. Collect active cells per sequence ID appearing in `batch` and build flat cell -> ordinal lookup
+        std::unordered_map<llama_seq_id, std::vector<int32_t>> seq_ord_tables;
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id s = batch.seq_id[i][0];
+            if (seq_ord_tables.find(s) == seq_ord_tables.end()) {
+                std::vector<int32_t> ord_of_cell(n_kv, -1);
+                int32_t ord = 0;
+                for (int32_t j = 0; j < n_kv; ++j) {
+                    if (!kv_self.cells[j].is_empty() && kv_self.cells[j].has_seq_id(s)) {
+                        ord_of_cell[j] = ord++;
+                    }
+                }
+                seq_ord_tables.emplace(s, std::move(ord_of_cell));
+            }
         }
+
+        // 2. Single reverse pass over batch to get each token's ordinal in its sequence: O(n_tokens)
+        std::vector<int32_t> q_ord_of_batch(n_tokens, 0);
+        {
+            std::unordered_map<llama_seq_id, int32_t> seen_later;
+            for (int32_t i = n_tokens - 1; i >= 0; --i) {
+                const llama_seq_id s = batch.seq_id[i][0];
+                auto & later = seen_later[s];
+                q_ord_of_batch[i] = later++;
+            }
+            // Convert `later` into `q_ord = seq_len - 1 - later`
+            std::unordered_map<llama_seq_id, int32_t> seq_len_map;
+            for (const auto & kv : seq_ord_tables) {
+                int32_t cnt = 0;
+                for (int32_t v : kv.second) {
+                    if (v >= 0) ++cnt;
+                }
+                seq_len_map[kv.first] = cnt;
+            }
+            for (int32_t i = 0; i < n_tokens; ++i) {
+                const llama_seq_id s = batch.seq_id[i][0];
+                const int32_t s_len = seq_len_map[s];
+                const int32_t later = q_ord_of_batch[i];
+                q_ord_of_batch[i] = std::max<int32_t>(0, s_len - 1 - later);
+            }
+        }
+
         auto fill_bias = [&](int32_t i0, int32_t i1) {
             for (int32_t i = i0; i < i1; ++i) {
-                // n_kv times n_tokens reaches 2^31 at the model's full context, so index wide
-                ggml_half * cur_bias = dst_bias + (size_t) i*n_kv;
+                ggml_half * cur_bias = dst_bias + (size_t) i * n_kv;
 
-                const llama_pos    q          = batch.pos[i];
-                const llama_seq_id seq        = batch.seq_id[i][0];
-                const llama_pos    tail_start = (q + 1)/r*r;
+                const llama_pos    q              = batch.pos[i];
+                const llama_seq_id seq            = batch.seq_id[i][0];
+                const int32_t *    ord_of_cell    = seq_ord_tables[seq].data();
+                const int32_t      q_ord          = q_ord_of_batch[i];
+                const int32_t      tail_start_ord = ((q_ord + 1) / r) * r;
 
                 const llama_pos * pos_j  = cell_pos.data();
                 const ggml_half * base_j = base_bias.data();
-                auto visible = [&](int32_t j) {
-                    return pos_j[j] >= 0 && pos_j[j] <= q && (seq == seq0 ? in_seq0[j] : kv_self.cells[j].has_seq_id(seq));
-                };
+
                 for (int32_t j = 0; j < n_kv; ++j) {
-                    cur_bias[j] = !visible(j) ? h_inf
-                                : pos_j[j] >= tail_start ? h_boost // max. fp16 value in case math is done with fp16 precision
-                                : base_j[j];
+                    const int32_t j_ord = ord_of_cell[j];
+                    const bool vis = (j_ord >= 0) && (j_ord <= q_ord) && (pos_j[j] >= 0) && (pos_j[j] <= q);
+                    cur_bias[j] = !vis ? h_inf : j_ord >= tail_start_ord ? h_boost : base_j[j];
                 }
-                int32_t n_spare = r - 1 - (q + 1 - tail_start);
+
+                int32_t n_spare = (r - 1) - (q_ord + 1 - tail_start_ord);
                 for (int32_t j = n_kv - 1; j >= 0 && n_spare > 0; --j) {
-                    if (!visible(j)) {
+                    const int32_t j_ord = ord_of_cell[j];
+                    const bool vis = (j_ord >= 0) && (j_ord <= q_ord) && (pos_j[j] >= 0) && (pos_j[j] <= q);
+                    if (!vis) {
                         cur_bias[j] = h_boost;
                         --n_spare;
                     }
