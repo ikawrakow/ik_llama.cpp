@@ -12,6 +12,7 @@ static __global__ void k_add_exact_cols(float * __restrict__ dst, const char * _
     if (r >= nr) return;
     const int i1 = blockIdx.y, i2 = blockIdx.z;
     const int m = ids ? *(const int32_t *)(ids + i1*ids_nb0 + i2*ids_nb1) : 0;
+    if (m < 0) return;
     const float * xr = (const float *)(x + (ids ? i1 % x_ne1 : i1)*x_nb1 + i2*x_nb2);
     const int32_t * cm = cols + m*k;
     const char * vm = vals + m*vals_nb2;

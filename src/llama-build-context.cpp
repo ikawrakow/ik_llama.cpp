@@ -1359,8 +1359,13 @@ ggml_tensor * llm_build_context::llm_build_lora_mm_id(
     }
     struct ggml_tensor * res = ggml_mul_mat_id(ctx0, cache_w ? cache_w : w, cur_mm, cache_ids ? cache_ids : ids);
     if (auto ex = llm_nt_exact_cols(ctx0, lctx.model, w); ex.cols) {
-        GGML_ASSERT(!cache_w && !cache_ids && "NT exact columns are not supported with the expert cache");
-        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex.cols, ex.vals, ids);
+        if (cache_w) {
+            GGML_ASSERT(lctx.moe_cache);
+            ex.cols = lctx.moe_cache->get_experts(ex.cols);
+            ex.vals = lctx.moe_cache->get_experts(ex.vals);
+            GGML_ASSERT(ex.cols && ex.vals && "NT exact columns are missing from the expert cache");
+        }
+        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex.cols, ex.vals, cache_ids ? cache_ids : ids);
     }
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
@@ -2054,13 +2059,22 @@ llm_expert_gating_func_type   gating_op,
         can_use_fmoe = can_use_fmoe && nt_pair && type_op != LLM_FFN_SWIGLU_OAI && !share_ids_ready && lctx.lora_adapters.empty() &&
             !up_gate_exps_b && !up_exps_b && !gate_exps_b;
     }
-    auto nt_attach_exact_cols = [&](ggml_tensor * op) {
+    auto nt_attach_exact_cols = [&](ggml_tensor * op, bool cached) {
         if (!nt_experts) return;
+        auto exact_cols = [&](ggml_tensor * w) {
+            auto ex = llm_nt_exact_cols(ctx, lctx.model, w);
+            if (cached) {
+                ex.cols = lctx.moe_cache->get_experts(ex.cols);
+                ex.vals = lctx.moe_cache->get_experts(ex.vals);
+                GGML_ASSERT(ex.cols && ex.vals && "NT exact columns are missing from the expert cache");
+            }
+            return ex;
+        };
         if (up_gate_exps) {
-            auto ex = llm_nt_exact_cols(ctx, lctx.model, up_gate_exps);
+            auto ex = exact_cols(up_gate_exps);
             ggml_moe_up_gate_set_exact_cols(op, ex.cols, ex.vals, nullptr, nullptr);
         } else {
-            auto exu = llm_nt_exact_cols(ctx, lctx.model, up_exps), exg = llm_nt_exact_cols(ctx, lctx.model, gate_exps);
+            auto exu = exact_cols(up_exps), exg = exact_cols(gate_exps);
             ggml_moe_up_gate_set_exact_cols(op, exu.cols, exu.vals, exg.cols, exg.vals);
         }
     };
@@ -2376,7 +2390,7 @@ llm_expert_gating_func_type   gating_op,
         if (lctx.cparams.force_experts_offload_device) {
             par->op_params[11] = lctx.model.default_layer_device[il]+1;
         }
-        nt_attach_exact_cols(par);
+        nt_attach_exact_cols(par, cached_up_gate != nullptr);
     } else {
     if (up_gate_exps) {
         GGML_ASSERT(!cache_ids || cached_up_gate);
@@ -2477,7 +2491,7 @@ llm_expert_gating_func_type   gating_op,
             if (lctx.cparams.force_experts_offload_device) {
                 par->op_params[11] = lctx.model.default_layer_device[il]+1;
             }
-            nt_attach_exact_cols(par);
+            nt_attach_exact_cols(par, cached_up != nullptr);
             up_gate_done = true;
         }
     }
