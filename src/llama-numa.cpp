@@ -350,10 +350,24 @@ static std::vector<llama_byte_range> llama_byte_ranges_complement(const std::vec
     return out;
 }
 
+// Token-indexed embeddings and expert-routing tables stay complete in one original buffer,
+// with their two halves placed on the two nodes. A tied output head is copied to both nodes instead.
+static bool llama_numa_is_lookup_table(const ggml_tensor * t) {
+    const size_t n = strlen(t->name);
+    for (const char * suffix : { "token_embd.weight", "ffn_gate_tid2eid.weight" }) {
+        const size_t k = strlen(suffix);
+        if (n >= k && strcmp(t->name + n - k, suffix) == 0) return true;
+    }
+    return false;
+}
+
 // rows of one ownership unit when `t` (a non-view weight) is sharded, else 0. `views` are all views of t.
 static int64_t llama_numa_shard_unit(const ggml_tensor * t, const std::vector<const ggml_tensor *> * views) {
+    // Integer index tables are not matmul weights.
+    if (t->type == GGML_TYPE_I8 || t->type == GGML_TYPE_I16 ||
+        t->type == GGML_TYPE_I32 || t->type == GGML_TYPE_I64) return 0;
     if (!ggml_is_contiguous(t) || t->ne[3] != 1) return 0;
-    if (strstr(t->name, "token_embd") || strncmp(t->name, "output.", 7) == 0) return 0;
+    if (llama_numa_is_lookup_table(t) || strstr(t->name, "token_embd") || strncmp(t->name, "output.", 7) == 0) return 0;
     if (strstr(t->name, ".nt_")) return 0;   // NT exact-column companions: read whole by the matmul correction
     const bool experts = strstr(t->name, "_exps") != nullptr && t->ne[2] > 1;
     if (!experts) {
@@ -423,15 +437,6 @@ static size_t llama_count_maps() {
     for (int c; (c = fgetc(f)) != EOF; ) n += c == '\n';
     fclose(f);
     return n;
-}
-
-// Token-indexed lookup tables (token_embd, per-layer token embeddings): each token reads a few rows by token id,
-// so they are kept as one copy in the original buffer, its two halves on the two nodes. A table that is also the
-// output head (tied embeddings: all rows read every token) is copied to both nodes.
-static bool llama_numa_is_lookup_table(const ggml_tensor * t) {
-    static const char suffix[] = "token_embd.weight";
-    const size_t n = strlen(t->name), k = sizeof(suffix) - 1;
-    return n >= k && strcmp(t->name + n - k, suffix) == 0;
 }
 
 // MemFree + reclaimable file pages of a node (host-wide sysfs view), 0 if unreadable
