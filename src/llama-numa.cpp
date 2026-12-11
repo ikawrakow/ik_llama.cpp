@@ -90,24 +90,6 @@ void llama_numa_free_model_copies(llama_model & model) {
     model.numa_shard_protected.clear();
 }
 
-// --numa shard: the host weight buffers get an interleave policy over both nodes before loading, so the loaded
-// original is spread over both nodes instead of filling node 0 before the node copies are placed
-void llama_numa_shard_interleave_buffer(ggml_backend_buffer_t buf) {
-    if (!buf || !ggml_numa_shard_active() || !ggml_backend_buffer_is_host(buf) || ggml_backend_buffer_is_multi_buffer(buf)) {
-        return;
-    }
-    void * base = ggml_backend_buffer_get_base(buf);
-    const size_t size = ggml_backend_buffer_get_size(buf);
-    if (!base || size < (32u << 20)) return;
-    if (ggml_numa_interleave(base, size)) {
-        LLAMA_LOG_INFO("%s: NUMA shard: interleave policy set on a %.2f GiB weight buffer before loading\n",
-                __func__, size/1073741824.0);
-    } else {
-        LLAMA_LOG_WARN("%s: NUMA shard: could not set an interleave policy on a %.2f GiB weight buffer (%s); "
-                "it is filled by first touch\n", __func__, size/1073741824.0, strerror(errno));
-    }
-}
-
 // --numa shard: placement of the per-step delta-net checkpoints. The fused delta-net op writes each step's state
 // from the threads that own each head range; the restore copies node k's 1/n_nodes byte share with node k's
 // threads, and the active state is placed by equal head ranges. When the writer partition of node k's threads is
@@ -482,7 +464,7 @@ static size_t llama_numa_huge_dn(const char * base, size_t o, size_t huge) {
     return end > b ? (size_t) (end - b) : 0;   // no whole huge page before o: 0, never below base
 }
 
-static bool llama_numa_shard_model_weights(const llama_model & model) {
+static bool llama_numa_shard_model_weights(const llama_model & model, bool before_load = false) {
     if (ggml_numa_node_count() != 2) {
         LLAMA_LOG_ERROR("%s: --numa shard supports exactly 2 NUMA nodes\n", __func__);
         return false;
@@ -512,12 +494,15 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         std::vector<shard_tensor> st;
         std::vector<llama_byte_range> ext;     // extents of the sharded tensors (offsets)
         std::vector<llama_byte_range> single;  // extents of the single-copy lookup tables (offsets)
+        std::vector<llama_byte_range> load1;   // whole source pages bound to node 1 before loading
         std::vector<llama_byte_range> keep[2]; // populated pages of each node copy (offsets)
         size_t populated[2] = { 0, 0 };
         void * copy[2] = { nullptr, nullptr };
         llama_model::numa_copy_buffer registration; // pointer storage prepared before any original pages are released
     };
     std::vector<shard_plan> plans;
+    size_t load_sharded[2] = { 0, 0 };  // balance source tensors across all plain CPU buffers
+    size_t skipped_host = 0;
     std::map<const ggml_tensor *, int64_t> unit_of;
     size_t total_host = 0, sharded_bytes = 0, est_maps = 0, single_bytes = 0;
     int n_dense = 0, n_experts = 0, n_single = 0;
@@ -538,10 +523,27 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
 
     for (auto buf : model.bufs) {
         if (!buf || !ggml_backend_buffer_is_host(buf)) continue;
+        if (before_load && ggml_backend_buffer_get_type(buf) != ggml_backend_cpu_buffer_type()) {
+            skipped_host += ggml_backend_buffer_get_size(buf);
+            LLAMA_LOG_WARN("%s: NUMA shard: skipping pre-load binding for %s (%.2f GiB); "
+                    "only plain CPU buffers are bound here. Existing backend placement is retained; "
+                    "all host buffers are checked after repacking\n", __func__, ggml_backend_buffer_name(buf),
+                    ggml_backend_buffer_get_size(buf)/1073741824.0);
+            continue;
+        }
+        if (ggml_backend_buffer_is_multi_buffer(buf)) {
+            LLAMA_LOG_ERROR("%s: NUMA shard: multi-buffer host weights are unsupported\n", __func__);
+            return false;
+        }
         shard_plan p;
         p.buf   = buf;
         p.base  = (char *) ggml_backend_buffer_get_base(buf);
         p.size  = ggml_backend_buffer_get_size(buf);
+        if (p.size == 0) continue;
+        if (!p.base || p.size > SIZE_MAX - huge || total_host > SIZE_MAX - p.size) {
+            LLAMA_LOG_ERROR("%s: NUMA shard: invalid host weight buffer\n", __func__);
+            return false;
+        }
         p.alloc = (p.size + huge - 1) & ~(huge - 1);
         total_host += p.size;
         for (struct ggml_context * ctx : model.ctxs) {
@@ -586,7 +588,32 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
             est_maps += 2*p.keep[n].size() + 2*p.ext.size() + 4;   // populated/hole alternation, huge-page advice
         }
         est_maps += 2*p.ext.size() + 2;                            // released ranges of the original
+        if (before_load) {
+            // Sharded originals are copied then released: bind whole tensors, balanced by size.
+            // The post-repack check uses actual page locations.
+            for (const auto & st : p.st) {
+                const uintptr_t lo = ((uintptr_t) (p.base + st.off) + page - 1) & ~(uintptr_t) (page - 1);
+                const uintptr_t hi = (uintptr_t) (p.base + st.off + ggml_nbytes(st.t)) & ~(uintptr_t) (page - 1);
+                if (lo >= hi) continue;
+                const int node = load_sharded[0] <= load_sharded[1] ? 0 : 1;
+                load_sharded[node] += hi - lo;
+                if (node == 1) p.load1.push_back({lo - (uintptr_t) p.base, hi - (uintptr_t) p.base});
+            }
+            // Match the final lookup-table split, including its huge-page boundaries and tied-head exclusion.
+            for (const auto & r : p.single) {
+                const size_t mid = std::min(llama_numa_huge_up(p.base, r.first + (r.second - r.first) / 2, huge), r.second);
+                const size_t hi = llama_numa_huge_dn(p.base, r.second, huge);
+                if (mid < hi) p.load1.push_back({mid, hi});
+            }
+            llama_byte_ranges_merge(p.load1);
+            est_maps += 2*p.load1.size() + 2;
+        }
         plans.push_back(std::move(p));
+    }
+    if (before_load && skipped_host) {
+        LLAMA_LOG_WARN("%s: NUMA shard: pre-load peak estimates cover plain CPU weights only; "
+                "%.2f GiB of other host buffers retain backend-managed placement. "
+                "The full post-repack placement check remains enabled\n", __func__, skipped_host/1073741824.0);
     }
     if (plans.empty()) return true;
 
@@ -607,10 +634,16 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         return false;
     }
     const size_t peak_growth = retained_growth + window_cap;
+    if (before_load && total_host > SIZE_MAX - peak_growth) {
+        LLAMA_LOG_ERROR("%s: NUMA shard: weight-load memory estimate overflows\n", __func__);
+        return false;
+    }
+    const size_t required = peak_growth + (before_load ? total_host : 0);
     const size_t avail = llama_get_available_ram_bytes();
-    LLAMA_LOG_INFO("%s: NUMA shard: host weights %.2f GiB, sharded %.2f GiB (%d dense, %d expert tensors); "
+    LLAMA_LOG_INFO("%s: NUMA shard: %s: host weights %.2f GiB, sharded %.2f GiB (%d dense, %d expert tensors); "
             "copies %.2f GiB (node 0 %.2f, node 1 %.2f), original to release %.2f GiB; estimated setup growth %.2f GiB "
             "(windows of %zu MiB; %.2f GiB available)\n", __func__,
+            before_load ? "pre-load estimate" : "post-repack placement",
             total_host/1073741824.0, sharded_bytes/1073741824.0, n_dense, n_experts, populated_total/1073741824.0,
             populated_node[0]/1073741824.0, populated_node[1]/1073741824.0, release_est/1073741824.0,
             peak_growth/1073741824.0, window_cap >> 20, avail/1073741824.0);
@@ -624,9 +657,9 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
                 __func__, est_maps, cur_maps, max_maps);
         return false;
     }
-    if (avail > 0 && (peak_growth > avail || (2ull << 30) > avail - peak_growth)) {
-        LLAMA_LOG_ERROR("%s: NUMA shard: insufficient free RAM for the node copies (need %.2f GiB, %.2f GiB available)\n",
-                __func__, peak_growth/1073741824.0, avail/1073741824.0);
+    if (avail > 0 && (required > avail || (2ull << 30) > avail - required)) {
+        LLAMA_LOG_ERROR("%s: NUMA shard: insufficient RAM for %s (need %.2f GiB + 2 GiB margin, %.2f GiB available)\n",
+                __func__, before_load ? "weight loading and node copies" : "node copies", required/1073741824.0, avail/1073741824.0);
         return false;
     }
 
@@ -634,9 +667,10 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
     // kills the process). The placement is replayed in its real order: buffer by buffer, window by window, each
     // window adds both nodes' copy pages, then releases the original's sharded pages it has finished; after each
     // buffer, its remaining original moves (to node 0, the second halves of the single-copy tables to node 1).
-    // Where the original's pages are is sampled per 2 MiB chunk (16 pages with alternating page parity, since the
-    // original was interleaved), giving each chunk's share on node 0, node 1 and unknown. The peak growth per node
-    // plus 2 GiB must fit the node's free memory plus its file pages less shmem: an optimistic estimate, not a bound.
+    // Before loading, use the planned source ranges and include all plain CPU originals in the peak. After repacking,
+    // sample actual locations per 2 MiB chunk (16 pages with alternating parity, also covering older interleaved
+    // buffers). The additional peak plus 2 GiB must fit each node's free memory plus file pages less shmem.
+    // These are optimistic estimates, not reservations or cgroup bounds.
     {
         const size_t chunk = 2u << 20;
         double cur[2] = { 0.0, 0.0 }, peak[2] = { 0.0, 0.0 };
@@ -648,14 +682,25 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
             for (; it != v.end() && it->first < hi; ++it) sum += std::min(it->second, hi) - std::max(it->first, lo);
             return sum;
         };
-        bool sampled_any = false;
+        if (before_load) {
+            for (const auto & p : plans) {
+                size_t on1 = 0;
+                for (const auto & r : p.load1) on1 += r.second - r.first;
+                bump(0, (double) (p.size - on1));
+                bump(1, (double) on1);
+                // The allocator may share the first/last page with its metadata. We only bind
+                // whole buffer pages and budget those boundary pages on either node.
+                for (int n = 0; n < 2; ++n) bump(n, (double) (2*page));
+            }
+        }
+        bool sampled_any = before_load;
         double unknown = 0.0;   // bytes in chunks whose node could not be read
         const int k_samples = 16;
         for (const auto & p : plans) {
             const size_t n_chunks = (p.size + chunk - 1) / chunk;
             // frac[c][0 / 1 / 2] = share of chunk c on node 0 / node 1 / unknown
             std::vector<std::array<double, 3>> frac(n_chunks, std::array<double, 3>{ 0.0, 0.0, 1.0 });
-            {
+            if (!before_load) {
                 std::vector<void *> addrs;
                 std::vector<int> status;
                 addrs.reserve(n_chunks * k_samples);
@@ -695,8 +740,24 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
             // released bytes per chunk: whole pages inside the sharded extents
             std::vector<llama_byte_range> rel;
             for (const auto & r : p.ext) {
-                const size_t lo = pg_up(r.first), hi = pg_dn(r.second);
-                if (lo < hi) rel.push_back({lo, hi});
+                // Originals need absolute-address alignment; copy offsets are relative to a page-aligned mmap.
+                const uintptr_t lo = ((uintptr_t) (p.base + r.first) + page - 1) & ~(uintptr_t) (page - 1);
+                const uintptr_t hi = (uintptr_t) (p.base + r.second) & ~(uintptr_t) (page - 1);
+                if (lo < hi) rel.push_back({lo - (uintptr_t) p.base, hi - (uintptr_t) p.base});
+            }
+            std::vector<llama_byte_range> rel1;
+            if (before_load) {
+                // Intersect releasable source pages with the exact node-1 load ranges. A chunk
+                // average is insufficient here: a row boundary can correlate with a release boundary.
+                size_t j = 0;
+                for (const auto & r : rel) {
+                    while (j < p.load1.size() && p.load1[j].second <= r.first) ++j;
+                    for (size_t k = j; k < p.load1.size() && p.load1[k].first < r.second; ++k) {
+                        const size_t lo = std::max(r.first, p.load1[k].first);
+                        const size_t hi = std::min(r.second, p.load1[k].second);
+                        if (lo < hi) rel1.push_back({lo, hi});
+                    }
+                }
             }
             size_t next_chunk = 0;   // first chunk whose release is not yet counted
             for (size_t lo = 0; lo < p.size; ) {
@@ -706,10 +767,19 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
                     // released pages free memory on the node they are on; the unknown share frees nothing
                     const size_t c0 = next_chunk * chunk, c1 = std::min(c0 + chunk, p.size);
                     const double r = (double) overlap(rel, c0, c1);
-                    for (int n = 0; n < 2; ++n) if (frac[next_chunk][n] > 0) bump(n, -r * frac[next_chunk][n]);
+                    if (before_load) {
+                        const double r1 = (double) overlap(rel1, c0, c1);
+                        bump(0, -(r - r1));
+                        bump(1, -r1);
+                    } else {
+                        for (int n = 0; n < 2; ++n) if (frac[next_chunk][n] > 0) bump(n, -r * frac[next_chunk][n]);
+                    }
                 }
                 lo = hi;
             }
+            // The early plan already puts retained originals on their final node. The actual
+            // post-repack replay below still accounts for any necessary migrations.
+            if (before_load) continue;
             // remaining original: retained bytes per chunk, then the moves (node 0 ranges first, then to node 1)
             std::vector<llama_byte_range> to1;
             for (const auto & r : p.single) {
@@ -746,19 +816,51 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         }
         for (int n = 0; n < 2 && sampled_any; ++n) {
             const size_t node_avail = llama_numa_node_available(n);
+            if (node_avail == 0 && before_load) {
+                LLAMA_LOG_ERROR("%s: NUMA shard: cannot check node %d memory before binding weight pages\n", __func__, n);
+                return false;
+            }
             if (node_avail == 0) {
                 LLAMA_LOG_WARN("%s: NUMA shard: node %d memory not readable, per-node check skipped\n", __func__, n);
                 continue;
             }
-            LLAMA_LOG_INFO("%s: NUMA shard: node %d: estimated peak growth %.2f GiB during placement; %.2f GiB free + "
-                    "reclaimable file pages (optimistic)\n", __func__, n, peak[n]/1073741824.0, node_avail/1073741824.0);
+            LLAMA_LOG_INFO("%s: NUMA shard: node %d: estimated %s %.2f GiB; %.2f GiB free + "
+                    "reclaimable file pages (optimistic)\n", __func__, n,
+                    before_load ? "load/copy peak" : "placement peak growth", peak[n]/1073741824.0, node_avail/1073741824.0);
             if (peak[n] + (double) (2ull << 30) > (double) node_avail) {
-                LLAMA_LOG_ERROR("%s: NUMA shard: insufficient free RAM on node %d for its copy (estimated peak growth "
-                        "%.2f GiB + 2 GiB margin, %.2f GiB free + reclaimable)\n", __func__, n, peak[n]/1073741824.0,
+                LLAMA_LOG_ERROR("%s: NUMA shard: insufficient RAM on node %d (%s "
+                        "%.2f GiB + 2 GiB margin, %.2f GiB free + reclaimable)\n", __func__, n,
+                        before_load ? "load/copy peak" : "placement peak growth", peak[n]/1073741824.0,
                         node_avail/1073741824.0);
                 return false;
             }
         }
+    }
+
+    if (before_load) {
+        for (const auto & p : plans) {
+            size_t on1 = 0;
+            auto bind_range = [&](size_t lo, size_t hi, int node) {
+                const uintptr_t a = ((uintptr_t) p.base + lo + page - 1) & ~(uintptr_t) (page - 1);
+                const uintptr_t b = ((uintptr_t) p.base + hi) & ~(uintptr_t) (page - 1);
+                if (a >= b) return true;
+                if (ggml_numa_bind_load((void *) a, b - a, node)) return true;
+                LLAMA_LOG_ERROR("%s: NUMA shard: binding weight-load pages to node %d failed: %s; "
+                        "loading stopped before reading weights\n", __func__, node, strerror(errno));
+                return false;
+            };
+            for (const auto & r : llama_byte_ranges_complement(p.load1, 0, p.size)) {
+                if (!bind_range(r.first, r.second, 0)) return false;
+            }
+            for (const auto & r : p.load1) {
+                if (!bind_range(r.first, r.second, 1)) return false;
+                on1 += r.second - r.first;
+            }
+            LLAMA_LOG_INFO("%s: NUMA shard: weight-load pages bound before first touch: "
+                    "node 0 %.2f GiB, node 1 %.2f GiB\n", __func__,
+                    (p.size - on1)/1073741824.0, on1/1073741824.0);
+        }
+        return true;
     }
 
     // reserve the bookkeeping while the original is intact: no allocation failure between release and registration
@@ -980,12 +1082,18 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
     return true;
 }
 #else
-static bool llama_numa_shard_model_weights(const llama_model & model) {
+static bool llama_numa_shard_model_weights(const llama_model & model, bool before_load = false) {
     GGML_UNUSED(model);
+    GGML_UNUSED(before_load);
     LLAMA_LOG_ERROR("%s: --numa shard is only supported on Linux\n", __func__);
     return false;
 }
 #endif
+
+bool llama_numa_prepare_weight_load(const llama_model & model) {
+    if (!ggml_numa_shard_active()) return true;
+    return llama_numa_shard_model_weights(model, true);
+}
 
 // --numa shard: place the weights (see llama_numa_shard_model_weights). Runs after all weight repacking (load time
 // and the context-time up/gate merge), once per model.

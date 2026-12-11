@@ -5635,8 +5635,7 @@ static bool llm_load_tensors(
                     throw std::runtime_error("unable to allocate backend buffer");
                 }
                 model.bufs.push_back(buf);
-                llama_numa_shard_interleave_buffer(buf);   // before any tensor data is loaded into it
-                if (use_mlock && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
+                if (use_mlock && !ggml_numa_shard_active() && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
                     model.mlock_bufs.emplace_back(new llama_mlock);
                     auto & mlock_buf = model.mlock_bufs.back();
                     mlock_buf->init   (ggml_backend_buffer_get_base(buf));
@@ -5756,6 +5755,23 @@ static bool llm_load_tensors(
     for (ggml_context * ctx : model.ctxs) {
         for (auto * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
             model.tensors_by_name.emplace_back(ggml_get_name(cur), cur);
+        }
+    }
+
+    // Plan plain CPU buffers together; other host backends retain their own placement.
+    // mlock faults pages in, so shard must establish the policy before locking as well as reading.
+    if (!dry_run && ggml_numa_shard_active()) {
+        if (!llama_numa_prepare_weight_load(model)) {
+            throw std::runtime_error("NUMA shard: weight placement before loading failed");
+        }
+        if (use_mlock) {
+            for (auto buf : model.bufs) {
+                if (!ggml_backend_buffer_is_host(buf) || ggml_backend_buffer_is_multi_buffer(buf)) continue;
+                model.mlock_bufs.emplace_back(new llama_mlock);
+                auto & lock = model.mlock_bufs.back();
+                lock->init(ggml_backend_buffer_get_base(buf));
+                lock->grow_to(ggml_backend_buffer_get_size(buf));
+            }
         }
     }
 

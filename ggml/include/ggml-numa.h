@@ -33,8 +33,9 @@ GGML_API void *   ggml_numa_reserve(size_t size, int node);
 GGML_API void     ggml_numa_free(void * ptr, size_t size);
 // best-effort migration of a populated range to a node (mbind + MPOL_MF_MOVE); false (errno set) on failure
 GGML_API bool     ggml_numa_bind(void * ptr, size_t size, int node);
-// interleave policy over all nodes on a range before its first touch; false (errno set) on failure
-GGML_API bool     ggml_numa_interleave(void * ptr, size_t size);
+// Bind whole pages to one node before loading. Also migrate and verify pages already present;
+// false (errno set) if the policy or migration cannot be established. Does not fault absent pages in.
+GGML_API bool     ggml_numa_bind_load(void * ptr, size_t size, int node);
 GGML_API size_t   ggml_numa_page_size(void);                   // base page size (4096 if unknown)
 // node of each page: status[i] = node, or -errno (-ENOENT: not present, -EFAULT: not mapped or not accessible).
 // Returns 0 when answered by move_pages, which never faults pages in. Where move_pages is refused (EPERM, e.g.

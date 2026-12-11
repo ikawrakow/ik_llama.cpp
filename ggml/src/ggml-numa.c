@@ -135,8 +135,8 @@ void ggml_numa_no_fallback(const struct ggml_tensor * dst, const char * reason) 
 #ifndef MPOL_MF_MOVE
 #define MPOL_MF_MOVE (1 << 1)
 #endif
-#ifndef MPOL_INTERLEAVE
-#define MPOL_INTERLEAVE 3
+#ifndef MPOL_MF_STRICT
+#define MPOL_MF_STRICT (1 << 0)
 #endif
 
 static long ggml_sys_mbind(void * addr, unsigned long len, int mode,
@@ -259,27 +259,24 @@ bool ggml_numa_bind(void * ptr, size_t size, int node) {
 #endif
 }
 
-bool ggml_numa_interleave(void * ptr, size_t size) {
+bool ggml_numa_bind_load(void * ptr, size_t size, int node) {
 #if defined(__gnu_linux__)
-    const int n_nodes = (int) ggml_numa_detected_node_count();
-    if (!ptr || size == 0 || n_nodes < 2) {
+    const size_t pg = ggml_numa_page_size();
+    if (!ptr || !size || (uintptr_t) ptr % pg || size % pg ||
+        node < 0 || node >= GGML_NUMA_MAX_NODES || node >= (int) ggml_numa_detected_node_count()) {
         errno = EINVAL;
         return false;
     }
-    const uintptr_t pg = (uintptr_t) ggml_numa_page_size();
-    const uintptr_t start = (uintptr_t) ptr;
-    const uintptr_t aligned_start = start & ~(pg - 1);
-    const size_t len = size + (size_t) (start - aligned_start);
     const size_t bits = 8 * sizeof(unsigned long);
     unsigned long nodemask[(GGML_NUMA_MAX_NODES + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long))];
     memset(nodemask, 0, sizeof(nodemask));
-    for (int n = 0; n < n_nodes && n < GGML_NUMA_MAX_NODES; ++n) {
-        nodemask[n / bits] |= 1UL << (n % bits);
-    }
-    // no MPOL_MF_MOVE: a policy for pages not yet faulted in
-    return ggml_sys_mbind((void *) aligned_start, len, MPOL_INTERLEAVE, nodemask, GGML_NUMA_MAX_NODES + 1, 0) == 0;
+    nodemask[node / bits] |= 1UL << (node % bits);
+    // Absent pages must fault on this node, even under page-cache pressure. Present pages must
+    // migrate too: silently accepting an unmovable (e.g. pinned) page would defeat the load plan.
+    return ggml_sys_mbind(ptr, size, MPOL_BIND, nodemask, GGML_NUMA_MAX_NODES + 1,
+                         MPOL_MF_MOVE | MPOL_MF_STRICT) == 0;
 #else
-    UNUSED(ptr); UNUSED(size);
+    UNUSED(ptr); UNUSED(size); UNUSED(node);
     errno = ENOSYS;
     return false;
 #endif

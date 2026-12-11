@@ -25,7 +25,9 @@ void llama_numa_resync_kv(llama_kv_cache & cache, bool with_v);
 // Call before freeing the model's original contexts and buffers.
 void llama_numa_free_model_copies(llama_model & model);
 
-void llama_numa_shard_interleave_buffer(ggml_backend_buffer_t buf);
+// Check the load/copy peak and bind plain CPU weight pages before loading or mlocking them.
+// Other host backends retain their placement; the post-repack check still covers all host buffers.
+bool llama_numa_prepare_weight_load(const llama_model & model);
 llama_ckpt_numa_plan llama_per_step_numa_bind(llama_kv_cache::gpu_checkpoint & ckpt, const llama_model & model,
         int max_tokens, int n_threads, const char * when);
 void llama_per_step_numa_report(const llama_ckpt_numa_plan & plan);
