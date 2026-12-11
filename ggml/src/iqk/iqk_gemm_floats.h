@@ -16,4 +16,8 @@ void iqk_convert_f8_q80(int typeA, int n, const void * vx, size_t bx, void * vy,
 
 void iqk_gemm_default_floats(int D, int nq, const char * vx, size_t bx, DataInfo& info, int k_step);
 
+#if defined(__ARM_FEATURE_BF16)
+void iqk_gemm_bf16_fa(int D, int nq, const char * vx, size_t bx, DataInfo& info, int k_step);
+#endif
+
 #endif
