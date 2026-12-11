@@ -345,9 +345,8 @@ void server_context::init() {
         SRV_WRN("%s\n", "LFM2 model detected: enabling Jinja chat templates automatically");
     }
 
-    if (!system_prompt.empty() &&
-        (llama_model_is_deepseek4(model) || llama_model_is_openpangu(model))) {
-        throw std::runtime_error("server system prompts are unsupported for openPangu and DeepSeek4 because seq_cp does not copy private cache state");
+    if (!system_prompt.empty() && llama_model_has_recurrent(model)) {
+        throw std::runtime_error("server system prompts are unsupported for recurrent and hybrid models because their state cannot be rewound to the end of the system prompt");
     }
 
     LOG_INFO("initializing slots", { {"n_slots", params_base.n_parallel} });
@@ -2243,9 +2242,8 @@ void server_context::system_prompt_update() {
 }
 
 bool server_context::system_prompt_set(const std::string& sys_prompt) {
-    if (!sys_prompt.empty() &&
-        (llama_model_is_deepseek4(model) || llama_model_is_openpangu(model))) {
-        LOG_ERROR("server system prompts are unsupported for openPangu and DeepSeek4 because seq_cp does not copy private cache state", {});
+    if (!sys_prompt.empty() && model != nullptr && llama_model_has_recurrent(model)) {
+        LOG_ERROR("server system prompts are unsupported for recurrent and hybrid models because their state cannot be rewound to the end of the system prompt", {});
         return false;
     }
 
@@ -3119,7 +3117,7 @@ void server_context::process_single_task(server_task&& task) {
         if (task.data.contains("system_prompt")) {
             std::string sys_prompt = json_value(task.data, "system_prompt", std::string());
             if (!system_prompt_set(sys_prompt)) {
-                send_error(task, "server system prompts are unsupported for openPangu and DeepSeek4", ERROR_TYPE_INVALID_REQUEST);
+                send_error(task, "server system prompts are unsupported for recurrent and hybrid models", ERROR_TYPE_INVALID_REQUEST);
                 break;
             }
 
