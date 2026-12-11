@@ -80,7 +80,7 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
             }
         }
 
-        ggml_quantize_chunk(tensor->type, data.data(), dataq.data(), 0, size/tensor->ne[0], tensor->ne[0], im);
+        ggml_quantize_chunk(tensor->type, data.data(), dataq.data(), 0, size/tensor->ne[0], tensor->ne[0], im, nullptr);
         GGML_ASSERT(ggml_validate_row_data(tensor->type, dataq.data(), dataq.size()));
         // TODO: other cases
         //#pragma omp parallel for
@@ -1492,7 +1492,7 @@ struct test_upscale : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
         if (transpose) a = ggml_transpose(ctx, a);
-        ggml_tensor * out = ggml_upscale(ctx, a, scale_factor);
+        ggml_tensor * out = ggml_upscale(ctx, a, scale_factor, GGML_SCALE_MODE_NEAREST);
         return out;
     }
 };
@@ -1514,7 +1514,7 @@ struct test_upscale_ext : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_tensor * out = ggml_upscale_ext(ctx, a, ne_tgt[0], ne_tgt[1],ne_tgt[2], ne_tgt[3]);
+        ggml_tensor * out = ggml_upscale_ext(ctx, a, ne_tgt[0], ne_tgt[1],ne_tgt[2], ne_tgt[3], GGML_SCALE_MODE_NEAREST);
         return out;
     }
 };
@@ -1657,38 +1657,169 @@ struct test_leaky_relu : public test_case {
 
 // GGML_OP_FLASH_ATTN_EXT
 struct test_flash_attn_ext : public test_case {
-    const int64_t hs; // head size
-    const int64_t nh; // num heads
-    const int64_t kv; // kv size
-    const int64_t nb; // batch size
+    const int64_t hsk; // K head size
+    const int64_t hsv; // V head size
+    const int64_t nh;  // num KV heads
+    const int64_t nr2; // repeat in Q, tests for grouped-query attention
+    const int64_t kv;  // kv size
+    const int64_t nb;  // batch size
 
-    const bool mask; // use mask
+    const bool mask;  // use mask
+    const bool sinks; // use attention sinks
 
     const float max_bias; // ALiBi
     const float softcap;  // Gemma-2
 
+    const ggml_prec prec;
     const ggml_type type_KV;
 
     std::string vars() override {
-        return VARS_TO_STR8(hs, nh, kv, nb, mask, max_bias, softcap, type_KV);
+        return VARS_TO_STR12(hsk, hsv, nh, nr2, kv, nb, mask, sinks, max_bias, softcap, prec, type_KV);
     }
 
     double max_nmse_err() override {
         return 5e-4;
     }
 
-    test_flash_attn_ext(int64_t hs = 128, int64_t nh = 32, int64_t kv = 96, int64_t nb = 8, bool mask = true, float max_bias = 0.0f, float softcap = 0.0f, ggml_type type_KV = GGML_TYPE_F16)
-        : hs(hs), nh(nh), kv(kv), nb(nb), mask(mask), max_bias(max_bias), softcap(softcap), type_KV(type_KV) {}
+    test_flash_attn_ext(int64_t hsk = 128, int64_t hsv = 128, int64_t nh = 32, int64_t nr2 = 1, int64_t kv = 96, int64_t nb = 8,
+                        bool mask = true, bool sinks = false, float max_bias = 0.0f, float softcap = 0.0f,
+                        ggml_prec prec = GGML_PREC_F32, ggml_type type_KV = GGML_TYPE_F16)
+        : hsk(hsk), hsv(hsv), nh(nh), nr2(nr2), kv(kv), nb(nb), mask(mask), sinks(sinks),
+          max_bias(max_bias), softcap(softcap), prec(prec), type_KV(type_KV) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        const int64_t hs_padded = GGML_PAD(hs, ggml_blck_size(type_KV));
+        const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_KV));
+        const int64_t hsv_padded = GGML_PAD(hsv, ggml_blck_size(type_KV));
 
-        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs_padded, nb, nh, 1);
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV,       hs_padded, kv, nh, 1);
-        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV,       hs_padded, kv, nh, 1);
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk_padded, nb, nh*nr2, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV,       hsk_padded, kv, nh,     1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV,       hsv_padded, kv, nh,     1);
         ggml_tensor * m = mask ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, GGML_PAD(nb, GGML_KQ_MASK_PAD), 1, 1) : nullptr;
-        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), max_bias, softcap);
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, softcap);
+        if (sinks) {
+            ggml_flash_attn_ext_add_sinks(out, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*nr2));
+        }
+        ggml_flash_attn_ext_set_prec(out, prec);
         return out;
+    }
+};
+
+// DeepSeek-V4 decode shape: D512, nh_q query heads on 1 KV head (MQA), F16 mask with n_valid visible rows
+// (compressed rows at the front plus a sliding window of up to 128 rows at the end), attention sinks.
+// kv_same: K and V are the same tensor (MLA-style shared latent), which CUDA can serve from one load.
+// cpu_iqk == false makes the CPU reference use the generic ggml FA instead of the IQK one.
+struct test_flash_attn_ext_dsv4 : public test_case {
+    const int64_t hs, nh_q, kv, nb, n_valid;
+    const ggml_type type_KV;
+    const bool kv_same;
+    const bool cpu_iqk;
+    ggml_tensor * m_t = nullptr;
+
+    std::string vars() override {
+        return VARS_TO_STR8(hs, nh_q, kv, nb, n_valid, type_KV, kv_same, cpu_iqk);
+    }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_flash_attn_ext_dsv4(int64_t hs = 512, int64_t nh_q = 64, int64_t kv = 1024, int64_t nb = 1, int64_t n_valid = 129,
+                             ggml_type type_KV = GGML_TYPE_F16, bool kv_same = false, bool cpu_iqk = false)
+        : hs(hs), nh_q(nh_q), kv(kv), nb(nb), n_valid(n_valid), type_KV(type_KV), kv_same(kv_same), cpu_iqk(cpu_iqk) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh_q, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV,       hs, kv, 1, 1);
+        ggml_tensor * v = kv_same ? k : ggml_new_tensor_4d(ctx, type_KV, hs, kv, 1, 1);
+        m_t = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, GGML_PAD(nb, GGML_KQ_MASK_PAD), 1, 1);
+        ggml_tensor * sinks = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh_q);
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m_t, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(out, sinks);
+        ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+        if (!cpu_iqk) {
+            out->op_params[4] = GGML_FLASH_ATTN_EXT_IQK_DISABLED;
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t == m_t) {
+                const int64_t n_win = std::min<int64_t>(n_valid, 128);
+                std::vector<ggml_fp16_t> m(ggml_nelements(t));
+                for (int64_t r = 0; r < t->ne[1]; ++r) {
+                    for (int64_t c = 0; c < t->ne[0]; ++c) {
+                        const bool vis = c < n_valid - n_win || (c >= kv - 128 && c - (kv - 128) < n_win);
+                        m[r*t->ne[0] + c] = ggml_fp32_to_fp16(vis ? 0.0f : -INFINITY);
+                    }
+                }
+                ggml_backend_tensor_set(t, m.data(), 0, m.size()*sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// DSA (sparse attention) decode shape: D512, nh_q query heads on 1 KV head, K == V, F16 mask, sinks and an index
+// list (src[5]) of n_idx K rows per query token. n_vis random rows per token are visible; the index list holds
+// exactly those (shuffled), padded with -1, and the mask marks the same rows, so a backend may use either.
+struct test_flash_attn_ext_dsa : public test_case {
+    const int64_t nh_q, kv, nb, n_idx, n_vis;
+    const ggml_type type_KV;
+    ggml_tensor * m_t   = nullptr;
+    ggml_tensor * idx_t = nullptr;
+
+    std::string vars() override {
+        return VARS_TO_STR6(nh_q, kv, nb, n_idx, n_vis, type_KV);
+    }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_flash_attn_ext_dsa(int64_t nh_q = 64, int64_t kv = 4096, int64_t nb = 1, int64_t n_idx = 512, int64_t n_vis = 300,
+                            ggml_type type_KV = GGML_TYPE_F16)
+        : nh_q(nh_q), kv(kv), nb(nb), n_idx(n_idx), n_vis(n_vis), type_KV(type_KV) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hs = 512;
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh_q, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hs, kv, 1, 1);
+        m_t   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, GGML_PAD(nb, GGML_KQ_MASK_PAD), 1, 1);
+        idx_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_idx, nb);
+        ggml_tensor * sinks = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh_q);
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, k, m_t, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(out, sinks);
+        ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+        out->src[5] = idx_t;
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1234 + kv + 7*nb + 13*n_vis);
+        std::vector<std::vector<int32_t>> vis(nb);
+        for (int64_t r = 0; r < nb; ++r) {
+            std::vector<int32_t> all(kv);
+            for (int64_t c = 0; c < kv; ++c) all[c] = c;
+            std::shuffle(all.begin(), all.end(), rng);
+            vis[r].assign(all.begin(), all.begin() + n_vis);
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t == m_t) {
+                std::vector<ggml_fp16_t> m(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
+                for (int64_t r = 0; r < t->ne[1]; ++r) {
+                    if (r < nb) {
+                        for (int32_t c : vis[r]) m[r*t->ne[0] + c] = ggml_fp32_to_fp16(0.0f);
+                    } else {
+                        for (int64_t c = 0; c < t->ne[0]; ++c) m[r*t->ne[0] + c] = ggml_fp32_to_fp16(0.0f);
+                    }
+                }
+                ggml_backend_tensor_set(t, m.data(), 0, m.size()*sizeof(ggml_fp16_t));
+            } else if (t == idx_t) {
+                std::vector<int32_t> idx(ggml_nelements(t), -1);
+                for (int64_t r = 0; r < nb; ++r) {
+                    for (int64_t j = 0; j < n_vis; ++j) idx[r*n_idx + j] = vis[r][j];
+                }
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -2449,11 +2580,6 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_leaky_relu());
 
-    for (bool v : {false, true}) {
-        test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {512, 512, 1, 1}, 0, 1, 0, 1, 0, 0, 0, 0, v));
-        test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {11, 22, 33, 44}, 1, 2, 3, 4, 5, 6, 7, 8, v));
-    }
-
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
             if (hsk != 192 && hsk != 576 && hsk != hsv) continue;
@@ -2467,25 +2593,17 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
                         for (float logit_softcap : {0.0f, 10.0f}) {
                             if (hsk != 128 && logit_softcap != 0.0f) continue;
                             for (int nh : { 4, }) {
-                                for (int nr3 : { 1, 3, }) {
-                                    if (hsk > 64 && nr3 > 1) continue; // skip broadcast for large head sizes
-                                    for (int nr2 : { 1, 4, 16 }) {
-                                        if (nr2 == 16 && hsk != 128) continue;
-                                        //for (int kv : { 1, 17, 31, 33, 61, 113, 65, 127, 129, 130, 255, 260, 371, 380, 407, 512, 1024, }) {
-                                        for (int kv : { 113, 512, 1024, }) {
-                                            if (nr2 != 1 && kv != 512) continue;
-                                            for (int nb : { 1, 3, 32, 35, }) {
-                                                for (ggml_prec prec : {GGML_PREC_F32, GGML_PREC_DEFAULT}) {
-                                                    if (hsk != 128 && prec == GGML_PREC_DEFAULT) continue;
-                                                    for (ggml_type type_KV : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
-                                                        test_cases.emplace_back(new test_flash_attn_ext(
-                                                                    hsk, hsv, nh, {nr2, nr3}, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_KV));
-                                                        // run fewer test cases permuted
-                                                        if (mask == true && max_bias == 0.0f && logit_softcap == 0 && kv == 512) {
-                                                            test_cases.emplace_back(new test_flash_attn_ext(
-                                                                        hsk, hsv, nh, {nr2, nr3}, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_KV, {0, 2, 1, 3}));
-                                                        }
-                                                    }
+                                // mainline also varies a Q broadcast over dim 3 (nr3) and permuted Q/K/V; not covered here
+                                for (int nr2 : { 1, 4, 16 }) {
+                                    if (nr2 == 16 && hsk != 128) continue;
+                                    for (int kv : { 113, 512, 1024, }) {
+                                        if (nr2 != 1 && kv != 512) continue;
+                                        for (int nb : { 1, 3, 32, 35, }) {
+                                            for (ggml_prec prec : {GGML_PREC_F32, GGML_PREC_DEFAULT}) {
+                                                if (hsk != 128 && prec == GGML_PREC_DEFAULT) continue;
+                                                for (ggml_type type_KV : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+                                                    test_cases.emplace_back(new test_flash_attn_ext(
+                                                                hsk, hsv, nh, nr2, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_KV));
                                                 }
                                             }
                                         }
@@ -2497,6 +2615,37 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
                 }
             }
         }
+    }
+
+    // DeepSeek-V4 decode: D512, 64:1 MQA, sinks, sparse visibility, optionally K == V.
+    // The CPU reference uses the generic FA here: the IQK CPU FA is off for some of these shapes (kv = 256 with
+    // few visible rows), see test_flash_attn_ext_dsv4::cpu_iqk.
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (bool kv_same : {false, true}) {
+            for (int kv : {256, 512, 1024, 4096}) {
+                for (int nb : {1, 4}) {
+                    for (int n_valid : {1, 129, kv/2, kv}) {
+                        test_cases.emplace_back(new test_flash_attn_ext_dsv4(512, 64, kv, nb, n_valid, type_KV, kv_same));
+                    }
+                }
+            }
+        }
+    }
+
+    // DSA decode: index list of n_idx rows per token, K == V, 64:1, D512, sinks
+    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int nb : {1, 2, 4}) {
+            for (int n_idx : {512, 768}) {
+                for (int n_vis : {1, 31, 300, n_idx - 1, n_idx}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_dsa(64, 4096, nb, n_idx, n_vis, type_KV));
+                }
+            }
+        }
+        // long context, up to 16 query rows
+        for (int nb : {1, 8, 16}) {
+            test_cases.emplace_back(new test_flash_attn_ext_dsa(64, 33024, nb, 512, 512, type_KV));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_dsa(128, 2048, 1, 512, 400, type_KV));
     }
 
     // these tests are disabled to save execution time, but they can be handy for debugging
