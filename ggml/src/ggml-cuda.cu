@@ -3756,6 +3756,35 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     return false;
 }
 
+static bool ggml_cuda_moe_up_gate_nt_dual(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, float * up, float * gate, int64_t rows) {
+    const ggml_tensor * src0_u = dst->src[0];
+    const ggml_tensor * src0_g = dst->src[1];
+    const ggml_tensor * src1   = dst->src[2];
+    const ggml_tensor * ids    = dst->src[3];
+    if (!src0_g || src0_u->type != src0_g->type || (src0_u->type != GGML_TYPE_IQ4_NT && src0_u->type != GGML_TYPE_IQ3_NT) ||
+        !ggml_are_same_shape(src0_u, src0_g) || src0_u->nb[2] != src0_g->nb[2]) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || src1->ne[1] > MMVQ_MAX_BATCH_SIZE || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->ne[0] % QK8_1 != 0) {
+        return false;
+    }
+    auto on_device = [&](const ggml_tensor * t) {
+        return ggml_backend_buffer_is_cuda(t->buffer) && ((ggml_backend_cuda_buffer_context *)t->buffer->context)->device == ctx.device;
+    };
+    if (!on_device(src0_u) || !on_device(src0_g) || !on_device(src1) || !on_device(dst)) {
+        return false;
+    }
+    auto stream = ctx.stream();
+    const int64_t src1_padded_col_size = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    const int64_t src1_ddq_size = src1_padded_col_size*sizeof(block_q8_1)/QK8_1;
+    ggml_cuda_pool_alloc<char> src1_quantized(ctx.pool(), src1_ddq_size*src1->ne[1]);
+    quantize_row_q8_1_cuda((const float *)src1->data, (void *)src1_quantized.get(), src1->ne[0], 1, src1->ne[1],
+            src1_padded_col_size, src0_u->type, stream);
+    CUDA_CHECK(cudaGetLastError());
+    return ggml_cuda_op_mul_mat_vec_nt_dual_id(src0_u, src0_g, ids, src1_quantized.get(), src1->ne[1] > 1 ? src1_ddq_size : 0,
+            up, gate, rows*sizeof(float), src1_padded_col_size, stream);
+}
+
 static void ggml_cuda_moe_up_gate_nt(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0_1 = dst->src[0];
     const ggml_tensor * src0_2 = dst->src[1];
@@ -3776,8 +3805,10 @@ static void ggml_cuda_moe_up_gate_nt(ggml_backend_cuda_context & ctx, ggml_tenso
     };
     if (src0_2) {
         float * up = raw.get(), * gate = raw.get() + rows*n_ids*n_tok;
-        multiply(src0_1, up);
-        multiply(src0_2, gate);
+        if (!ggml_cuda_moe_up_gate_nt_dual(ctx, dst, up, gate, rows)) {
+            multiply(src0_1, up);
+            multiply(src0_2, gate);
+        }
         ggml_cuda_moe_aec_act(ctx, dst, gate, up, rows, rows*n_ids);
     } else {
         multiply(src0_1, raw.get());
