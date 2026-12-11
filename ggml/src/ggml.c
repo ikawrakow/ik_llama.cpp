@@ -5333,6 +5333,12 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     }
 #endif
 
+#if !defined(GGML_EXPERT_CHUNKING)
+    if (numa_flag == GGML_NUMA_STRATEGY_SHARD) {
+        GGML_ABORT("--numa shard requires expert chunking; rebuild with -DGGML_EXPERT_CHUNKING=ON");
+    }
+#endif
+
 #if defined(__gnu_linux__)
     struct stat st;
     char path[256];
