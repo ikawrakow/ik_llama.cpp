@@ -350,13 +350,16 @@ static std::vector<llama_byte_range> llama_byte_ranges_complement(const std::vec
     return out;
 }
 
+static bool llama_name_ends_with(const char * name, const char * suffix) {
+    const size_t n = strlen(name), k = strlen(suffix);
+    return n >= k && strcmp(name + n - k, suffix) == 0;
+}
+
 // Token-indexed embeddings and expert-routing tables stay complete in one original buffer,
 // with their two halves placed on the two nodes. A tied output head is copied to both nodes instead.
 static bool llama_numa_is_lookup_table(const ggml_tensor * t) {
-    const size_t n = strlen(t->name);
     for (const char * suffix : { "token_embd.weight", "ffn_gate_tid2eid.weight" }) {
-        const size_t k = strlen(suffix);
-        if (n >= k && strcmp(t->name + n - k, suffix) == 0) return true;
+        if (llama_name_ends_with(t->name, suffix)) return true;
     }
     return false;
 }
@@ -369,6 +372,8 @@ static int64_t llama_numa_shard_unit(const ggml_tensor * t, const std::vector<co
     if (!ggml_is_contiguous(t) || t->ne[3] != 1) return 0;
     if (llama_numa_is_lookup_table(t) || strstr(t->name, "token_embd") || strncmp(t->name, "output.", 7) == 0) return 0;
     if (strstr(t->name, ".nt_")) return 0;   // NT exact-column companions: read whole by the matmul correction
+    // DeepSeek-V4 reshapes this weight to one matrix per output group; a 2D row split does not match the groups.
+    if (llama_name_ends_with(t->name, ".attn_output_a.weight")) return 0;
     const bool experts = strstr(t->name, "_exps") != nullptr && t->ne[2] > 1;
     if (!experts) {
         // dense: the rule is per addressed tensor, so a parent with views (merged QKV) is not sharded
