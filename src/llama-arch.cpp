@@ -96,6 +96,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_LAGUNA,          "laguna"       },
     { LLM_ARCH_GLM_DSA,         "glm-dsa"      },
     { LLM_ARCH_GLM5NEXT,        "glm5next"     },
+    { LLM_ARCH_KIMI_K3,         "kimi-k3"      },
     { LLM_ARCH_GLM5NEXT_DASHED, "glm5-next"    },
     { LLM_ARCH_MISTRAL4,        "mistral4"     },
     { LLM_ARCH_GEMMA4,          "gemma4"       },
@@ -178,6 +179,9 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_MOE_LATENT_SIZE,                   "%s.moe_latent_size"                   },
     { LLM_KV_EXPERT_WEIGHTS_NORM,               "%s.expert_weights_norm"               },
     { LLM_KV_EXPERT_GATING_FUNC,                "%s.expert_gating_func"                },
+    { LLM_KV_EXPERT_LATENT_LENGTH,              "%s.expert_latent_length"              },
+    { LLM_KV_ACTIVATION_SITU_BETA,              "%s.activation.situ_beta"              },
+    { LLM_KV_ACTIVATION_SITU_LINEAR_BETA,       "%s.activation.situ_linear_beta"       },
     // K2 Horizon MoVA
     { LLM_KV_ATTENTION_GROUPNORM_GROUPS,       "%s.attention.group_norm_groups"        },
     { LLM_KV_ATTENTION_VALUE_EXPERT_COUNT,     "%s.attention.value_expert_count"       },
@@ -430,7 +434,7 @@ bool llm_arch_is_recurrent(const llm_arch & arch) {
 bool llm_arch_uses_qnext_state_layout(const llm_arch & arch) {
     // Used to be inferred from ssm_n_group > 0, but Nemotron-H also sets ssm_n_group
     // (grouped B/C) while using the standard Mamba-2 layout, so the set is explicit.
-    // RAON1 (KDA) and BAILINGMOE3 qualified through ssm_n_group before and keep that layout.
+    // RAON1 (KDA), BAILINGMOE3 and KIMI_K3 (KDA) qualified through ssm_n_group before and keep that layout.
     switch (arch) {
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN4EXP:
@@ -441,6 +445,7 @@ bool llm_arch_uses_qnext_state_layout(const llm_arch & arch) {
         case LLM_ARCH_RAON1:
         case LLM_ARCH_RAON1_NANO:
         case LLM_ARCH_BAILINGMOE3:
+        case LLM_ARCH_KIMI_K3:
             return true;
         default:
             return false;
@@ -449,6 +454,7 @@ bool llm_arch_uses_qnext_state_layout(const llm_arch & arch) {
 
 bool llm_arch_is_hybrid(const llm_arch & arch) {
     switch (arch) {
+    case LLM_ARCH_KIMI_K3:
     case LLM_ARCH_QWEN3NEXT:
     case LLM_ARCH_QWEN35MOE:
     case LLM_ARCH_QWEN35:
