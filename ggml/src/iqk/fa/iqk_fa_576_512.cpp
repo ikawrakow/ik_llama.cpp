@@ -120,6 +120,13 @@ inline bool iqk_deepseek_helper(ggml_type type_k,
         }
         return true;
     }
+#elif defined(__ARM_FEATURE_BF16)
+    if (type_k == GGML_TYPE_BF16) {
+        HelperBF16<576, step_k> kh((const char *)k, stride_k);
+        HelperBF16<512, step_k> vh((const char *)v, stride_v);
+        iqk_deepseek_helper<step_k>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+        return true;
+    }
 #endif
     return false;
 }
@@ -128,12 +135,6 @@ inline bool iqk_deepseek_helper(ggml_type type_k,
 
 IQK_FA_CASE(iqk_fa_576_512) {
 
-#ifdef __ARM_FEATURE_BF16
-    if (int_type_k == GGML_TYPE_BF16) {
-        return iqk_fa_576_512_bf16(int_type_k, int_type_v, nq, nk, stride_q, stride_k, stride_v, stride_m, stride_qkv,
-                q, k, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
-    }
-#endif
     auto type_k = ggml_type(int_type_k);
     auto type_v = ggml_type(int_type_v);
 

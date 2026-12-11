@@ -2423,10 +2423,6 @@ inline bool iqk_flash_helper_T(ggml_type type_k, ggml_type type_v,
 bool iqk_fa_128_128_bias(IQK_FA_ARGS, const IQKRelBias & bias);
 
 IQK_FA_CASE(iqk_fa_576_512);
-#ifdef __ARM_FEATURE_BF16
-IQK_FA_CASE(iqk_fa_576_512_bf16);
-IQK_FA_CASE(iqk_fa_320_256_bf16);
-#endif
 IQK_FA_CASE(iqk_fa_512_512);
 IQK_FA_CASE(iqk_fa_320_256);
 IQK_FA_CASE(iqk_fa_192_128);
