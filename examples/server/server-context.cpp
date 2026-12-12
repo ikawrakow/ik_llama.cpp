@@ -601,6 +601,7 @@ void server_slot::reset() {
     rewind_status = false;
 
     generated_token_probs.clear();
+    generated_tokens.clear();
     checkpoint_pos = -1;
     image_just_processed = false;
     do_checkpoint = false;
@@ -1268,6 +1269,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     slot.oai_resp_message_id = "msg_" + random_string();
     slot.oai_resp_fc_id.clear();
     slot.params.timings_per_token = json_value(data, "timings_per_token", false);
+    slot.params.return_tokens = json_value(data, "return_tokens", false);
     slot.params.stream = json_value(data, "stream", false);
     auto stream_opt = json_value(data, "stream_options", json::object());
     slot.params.include_usage = json_value(stream_opt, "include_usage", false);
@@ -2309,6 +2311,9 @@ bool server_context::process_token(completion_token_output& result, server_slot&
     // EOG is a control token, not content; keep it out even with --special.
     const std::string token_str = is_eog ? "" : result.text_to_send;
     slot.sampled = result.tok;
+    if (slot.params.return_tokens) {
+        slot.generated_tokens.push_back(result.tok);
+    }
 
     // search stop word and delete it
     slot.last_gentxt_len = slot.generated_text.size();
@@ -2763,6 +2768,10 @@ void server_context::send_final_response(server_slot& slot) {
             slot.generated_token_probs.begin(),
             slot.generated_token_probs.end());
         res->data["completion_probabilities"] = probs_vector_to_json(ctx, res->probs_output);
+    }
+
+    if (slot.params.return_tokens) {
+        res->data["tokens"] = slot.generated_tokens;
     }
 
     if (slot.oaicompat) {
