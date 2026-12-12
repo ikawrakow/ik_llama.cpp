@@ -2919,10 +2919,11 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                             }
                             int nextra = 0;
                             auto extra_sorted = sorted + group_size*nneed;
-                            for (int j = (first_visible + nhave)*group_size + 1; j < n_kv && nextra < group_size - 1; ++j) {
+                            for (int j = (first_visible + nhave)*group_size; j < n_kv && nextra < group_size - 1; ++j) {
                                 if (frow[j] == h_boost) extra_sorted[nextra++] = j;
                             }
-                            for (; nextra < group_size - 1; ++nextra) extra_sorted[nextra++] = n_kv - 1;
+                            int last_kv = n_kv - 1;
+                            for (; nextra < group_size - 1; ++nextra) extra_sorted[nextra] = last_kv--;
                         }
                     }
                 } else {
@@ -3068,13 +3069,14 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                             //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                             std::nth_element(aux, aux + nneed, aux + nhave, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                             for (int j = 0; j < nneed; ++j) {
-                                for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = first_visible + group_size*aux[j] + k;
+                                for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = group_size*aux[j] + k;
                             }
                             int nin = nneed*group_size;
-                            for (int j = first_visible + nhave*group_size + 1; j < n_kv && nin < n_top_k; ++j) {
+                            for (int j = (first_visible + nhave)*group_size; j < n_kv && nin < n_top_k; ++j) {
                                 if (frow[j] == h_boost) sorted[nin++] = j;
                             }
-                            for (; nin < n_top_k; ++nin) sorted[nin++] = n_kv - 1;
+                            int last_kv = n_kv - 1;
+                            for (; nin < n_top_k; ++nin) sorted[nin] = last_kv--;
                         }
                     }
                     done = true;
