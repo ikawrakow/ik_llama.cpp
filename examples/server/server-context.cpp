@@ -52,6 +52,9 @@ static bool server_speculative_multimodal_supported(const common_params_speculat
 // variance-eviction rule create_checkpoint uses for cap eviction.
 #include <cstdio>
 #include <filesystem>
+#include <set>
+#include <chrono>
+#include <sys/stat.h>
 
 static std::list<server_prompt_checkpoint>::iterator drop_checkpoint_entry(
         std::list<server_prompt_checkpoint> & ckpts,
@@ -3082,6 +3085,181 @@ static size_t load_server_tokens_from_file(const std::string & filename,  server
     tokens.from_json(token_json);
 
     return pos;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prompt-cache persistence (LLAMA_PROMPT_PERSIST_DIR). On shutdown every idle slot is first moved
+// into the prompt cache the same way a normal cache update does it, then every cache entry is
+// written to <dir>/<key>/ (state blob, tokens, checkpoints, meta). Entries are named by a hash of
+// their tokens, so an entry that is already on disk is not written again. On startup the entries
+// are read back into the prompt cache (oldest first) and a matching request restores them through
+// the regular prompt_load() path. <key> covers model path/size, context, KV types, slots and build,
+// so a state is never offered to a different configuration. Files older than
+// LLAMA_PROMPT_PERSIST_MAX_AGE_H (default 48) hours are deleted. Files are created 0600.
+// ---------------------------------------------------------------------------------------------
+static std::string persist_hex(uint64_t v) {
+    char b[17]; snprintf(b, sizeof(b), "%016llx", (unsigned long long) v); return b;
+}
+
+static double persist_max_age_s() {
+    const char * e = getenv("LLAMA_PROMPT_PERSIST_MAX_AGE_H");
+    return 3600.0 * (e ? atof(e) : 48.0);
+}
+
+std::string server_context::persist_dir() const {
+    const char * base = getenv("LLAMA_PROMPT_PERSIST_DIR");
+    if (base == nullptr || *base == 0 || !prompt_cache) {
+        return "";
+    }
+    std::error_code ec;
+    const auto msize = std::filesystem::file_size(params_base.model, ec);
+    const std::string id = params_base.model + "|" + std::to_string(ec ? 0 : msize) + "|" + std::to_string(params_base.n_ctx) + "|" +
+        params_base.cache_type_k + "|" + params_base.cache_type_v + "|" + std::to_string(params_base.n_parallel) + "|" +
+        params_base.mmproj.path + "|" + LLAMA_COMMIT;
+    std::string name = std::filesystem::path(params_base.model).stem().string();
+    if (name.size() > 48) name = name.substr(0, 48);
+    return std::string(base) + "/" + name + "-" + persist_hex(std::hash<std::string>{}(id));
+}
+
+void server_context::persist_save() {
+    const std::string dir = persist_dir();
+    if (dir.empty()) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, ec);
+    const mode_t old_mask = umask(077);
+
+    // 1. idle slots -> prompt cache (same steps as the regular cache update in get_available_slot)
+    for (server_slot & slot : slots) {
+        if (slot.state != SLOT_STATE_IDLE || slot.cache_tokens.size() < (size_t) std::max(1, cache_ram_n_min)) {
+            continue;
+        }
+        if (slot.server_cached_prompt.data.size() != 0) {
+            continue;
+        }
+        copy_data_to_cached_prompt(slot.cache_tokens, slot);
+        slot.prompt_save(*prompt_cache);
+    }
+    prompt_cache->update();
+
+    // 2. cache entries -> files (skip the ones already on disk)
+    std::set<std::string> keep;
+    size_t n_new = 0, n_old = 0, bytes = 0;
+    for (auto & st : prompt_cache->states) {
+        if (st.data.empty()) {
+            continue;
+        }
+        const std::string tj = st.tokens.to_json().dump();
+        const std::string h = persist_hex(std::hash<std::string>{}(tj + "|" + std::to_string(st.n_kept_prompt) + "|" +
+                                                                    std::to_string(st.n_discarded_prompt) + "|" + std::to_string(st.data.size())));
+        keep.insert(h);
+        const std::string p = dir + "/" + h;
+        if (std::filesystem::exists(p + ".meta.json")) {
+            std::filesystem::last_write_time(p + ".meta.json", std::filesystem::file_time_type::clock::now(), ec);
+            n_old++;
+            continue;
+        }
+        for (auto & ck : st.checkpoints) {
+            load_spilled_checkpoint(ck);
+        }
+        const std::string tmp = p + ".tmp";
+        {
+            std::ofstream f(tmp + ".state", std::ios::binary);
+            f.write((const char *) st.data.data(), st.data.size());
+            if (!f) { LLAMA_LOG_ERROR("%s: write failed: %s\n", __func__, (tmp + ".state").c_str()); continue; }
+        }
+        save_server_tokens_to_file(tmp + ".tokens.json", st.tokens);
+        save_checkpoints_to_file(tmp + ".ckpt", st.checkpoints);
+        json meta = {
+            {"n_kept_prompt", st.n_kept_prompt}, {"n_discarded_prompt", st.n_discarded_prompt},
+            {"think_exclude", st.think_tokens.exclude}, {"think_begin", st.think_tokens.begin}, {"think_end", st.think_tokens.end},
+            {"state_size", st.data.size()}, {"n_tokens", st.tokens.size()},
+        };
+        { std::ofstream f(tmp + ".meta.json"); f << meta.dump(); }
+        // publish: the meta file goes last, so a half-written entry is never loaded
+        std::filesystem::rename(tmp + ".state", p + ".state", ec);
+        std::filesystem::rename(tmp + ".tokens.json", p + ".tokens.json", ec);
+        if (std::filesystem::exists(tmp + ".ckpt")) std::filesystem::rename(tmp + ".ckpt", p + ".ckpt", ec);
+        std::filesystem::rename(tmp + ".meta.json", p + ".meta.json", ec);
+        n_new++;
+        bytes += st.data.size();
+    }
+    umask(old_mask);
+
+    // 3. remove entries that left the cache (evicted/consumed) and leftovers of interrupted saves
+    size_t n_del = 0;
+    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string fn = e.path().filename().string();
+        const std::string h = fn.substr(0, fn.find('.'));
+        if (keep.count(h) == 0) {
+            std::filesystem::remove(e.path(), ec);
+            n_del++;
+        }
+    }
+    LLAMA_LOG_INFO("%s: %zu new entries (%.1f MiB), %zu already on disk, %zu stale files removed, %.2f s -> %s\n", __func__,
+                   n_new, bytes / 1048576.0, n_old, n_del, (ggml_time_us() - t0) / 1e6, dir.c_str());
+}
+
+void server_context::persist_load() {
+    const std::string dir = persist_dir();
+    if (dir.empty()) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        LLAMA_LOG_INFO("%s: nothing saved yet for this configuration (%s)\n", __func__, dir.c_str());
+        return;
+    }
+    const auto now = std::filesystem::file_time_type::clock::now();
+    std::vector<std::pair<std::filesystem::file_time_type, std::string>> metas;
+    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string fn = e.path().filename().string();
+        if (fn.size() < 10 || fn.compare(fn.size() - 10, 10, ".meta.json") != 0 || fn.find(".tmp.") != std::string::npos) {
+            continue;
+        }
+        const auto mt = std::filesystem::last_write_time(e.path(), ec);
+        const double age = std::chrono::duration<double>(now - mt).count();
+        const std::string h = e.path().string().substr(0, e.path().string().size() - 10);
+        if (age > persist_max_age_s()) {
+            for (const char * ext : {".meta.json", ".state", ".tokens.json", ".ckpt"}) std::filesystem::remove(h + ext, ec);
+            continue;
+        }
+        metas.emplace_back(mt, h);
+    }
+    std::sort(metas.begin(), metas.end());  // oldest first: the cache evicts from the front
+    size_t n = 0, bytes = 0;
+    for (const auto & [mt, h] : metas) {
+        try {
+            json meta;
+            { std::ifstream f(h + ".meta.json"); f >> meta; }
+            server_prompt p;
+            if (load_server_tokens_from_file(h + ".tokens.json", p.tokens) == 0 || p.tokens.size() != meta.at("n_tokens").get<size_t>()) {
+                LLAMA_LOG_WARN("%s: skipping %s (tokens)\n", __func__, h.c_str());
+                continue;
+            }
+            p.n_kept_prompt      = meta.at("n_kept_prompt");
+            p.n_discarded_prompt = meta.at("n_discarded_prompt");
+            p.think_tokens.exclude = meta.at("think_exclude");
+            p.think_tokens.begin   = meta.at("think_begin");
+            p.think_tokens.end     = meta.at("think_end");
+            const size_t sz = meta.at("state_size");
+            p.data.resize(sz);
+            { std::ifstream f(h + ".state", std::ios::binary); f.read((char *) p.data.data(), sz); if ((size_t) f.gcount() != sz) { LLAMA_LOG_WARN("%s: skipping %s (state)\n", __func__, h.c_str()); continue; } }
+            load_checkpoints_from_file(h + ".ckpt", p.checkpoints);
+            bytes += sz;
+            prompt_cache->states.push_back(std::move(p));
+            n++;
+        } catch (const std::exception & e) {
+            LLAMA_LOG_WARN("%s: skipping %s: %s\n", __func__, h.c_str(), e.what());
+        }
+    }
+    prompt_cache->update();
+    LLAMA_LOG_INFO("%s: %zu prompt-cache entries restored (%.1f MiB) in %.2f s from %s\n", __func__, n, bytes / 1048576.0,
+                   (ggml_time_us() - t0) / 1e6, dir.c_str());
 }
 
 void server_context::process_single_task(server_task&& task) {
