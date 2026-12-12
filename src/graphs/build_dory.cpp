@@ -129,9 +129,12 @@ ggml_cgraph * llm_build_context::build_dory() {
             cb(Qcur, "Qcur_scaled", il);
 
             // merged attention output (wo applied after gating below)
+            const bool compacted = kv_self.is_compacted(il);
+            const int32_t store_head = compacted ? swa_head : kv_head;
+
             ggml_tensor * mask = n_swa > 0 ? swa_mask : KQ_mask;
             cur = llm_build_kv(ctx0, lctx, kv_self, gf, nullptr, nullptr, Kcur, Vcur, Qcur,
-                    mask, n_tokens, kv_head, n_kv, kq_scale, cb, il, nullptr, n_swa);
+                    mask, n_tokens, kv_head, n_kv, kq_scale, cb, il, nullptr, n_swa, -1, nullptr, nullptr, store_head);
             cb(cur, "attn_out", il);
 
             // gate = sigmoid(g_proj(x) * s_gate'); s_gate' = (s_gate * s_gate_scale)^2
