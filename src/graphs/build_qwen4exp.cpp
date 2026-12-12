@@ -330,11 +330,13 @@ static ggml_tensor * qwen4exp_qsa_mask(
         ggml_build_forward_expand(gf, kr_cpy);
     }
 
-    const int32_t n_blocks = (n_kv + r - 1)/r;
+    const bool multi_seq = lctx.cparams.n_seq_max > 1;
+    const int32_t n_blocks = multi_seq ? (n_kv/r + 1)*lctx.cparams.n_seq_max : (n_kv + r - 1)/r;
+    GGML_ASSERT(n_blocks <= kp_cache->ne[1]);
 
     // a raw key never changes once written, so only the blocks this ubatch wrote need pooling
     // again: n_tokens consecutive cells span n_tokens/r, plus one when the run straddles
-    const int32_t n_win = lctx.qsa_pooled_stale ? n_blocks : std::min(n_blocks, (n_tokens + r - 1)/r + 1);
+    const int32_t n_win = multi_seq || lctx.qsa_pooled_stale ? n_blocks : std::min(n_blocks, (n_tokens + r - 1)/r + 1);
 
     llama_context::qsa_input * inp = nullptr;
     for (auto & q : lctx.inp_qsa) {
@@ -364,6 +366,14 @@ static ggml_tensor * qwen4exp_qsa_mask(
             ggml_build_forward_expand(gf, t);
         }
         inp->cut_mask = inp->bias;
+        if (multi_seq) {
+            inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_blocks, n_tokens);
+            inp->tail_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, r-1, n_tokens);
+            ggml_set_input(inp->pool_mask);
+            ggml_set_input(inp->tail_cells);
+            ggml_build_forward_expand(gf, inp->pool_mask);
+            ggml_build_forward_expand(gf, inp->tail_cells);
+        }
     }
 
     ggml_tensor * k_all = ggml_view_2d(ctx0, kr_cache, idx_dim, n_kv,
@@ -419,6 +429,28 @@ static ggml_tensor * qwen4exp_qsa_mask(
             bctx.n_rot, sections, bctx.rope_type, bctx.n_ctx_orig, bctx.freq_base, bctx.freq_scale,
             bctx.ext_factor, bctx.attn_factor, bctx.beta_fast, bctx.beta_slow);
     cb(q, "qsa_q", il);
+
+
+    if (multi_seq) {
+        // Select whole sequence-local blocks. Mapping a shared cell to one pooled
+        // key would lose another sequence's block when they fork inside a block.
+        auto score = ggml_mul_mat(ctx0, pooled, ggml_reshape_2d(ctx0, ggml_cont(ctx0, q), idx_dim, n_idx_h*n_tokens));
+        score = ggml_reshape_3d(ctx0, score, n_blocks, n_idx_h, n_tokens);
+        score = ggml_relu(ctx0, score);
+        score = ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3));
+        score = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, score), n_blocks, n_tokens);
+        score = ggml_add(ctx0, score, inp->pool_mask);
+        const int32_t n_top = std::min(n_blocks, top_k_cells/r);
+        auto top = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top));
+        auto member_ids = ggml_reshape_4d_ext(ctx0, inp->win_cells, GGML_TYPE_F32, r, n_blocks, 1, 1);
+        auto selected = ggml_get_rows(ctx0, member_ids, ggml_reshape_1d(ctx0, top, n_top*n_tokens));
+        selected = ggml_reshape_2d(ctx0, selected, r*n_top, n_tokens);
+        selected = ggml_concat(ctx0, selected, inp->tail_cells, 0);
+        selected = ggml_reshape_4d_ext(ctx0, selected, GGML_TYPE_I32, r*n_top + r-1, n_tokens, 1, 1);
+        ggml_build_forward_expand(gf, selected);
+        *top_k_out = selected;
+        return ggml_indexer_mask(ctx0, KQ_mask, selected);
+    }
 
     auto cut_mask = inp->cut_mask;
     GGML_ASSERT(cut_mask);
