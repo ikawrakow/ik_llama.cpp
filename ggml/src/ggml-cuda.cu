@@ -3070,7 +3070,7 @@ static void ggml_cuda_mul_mat_q_nt_aec(ggml_backend_cuda_context & ctx, const gg
 }
 
 static int ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-        const ggml_cgraph * cgraph, int node_n, bool is_gemv) {
+        const ggml_cgraph * cgraph, int node_n, bool is_gemv, float * hc_scales = nullptr) {
 
     auto stream = ctx.stream();
 
@@ -3151,7 +3151,11 @@ static int ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tenso
             }
         }
     } else {
-        quantize_mmq_q8_1_cuda((const float *)src1->data, src1_quantized.get(), src1->ne[0], src1->ne[1], 1, ne10_padded, src0->type, stream);
+        if (hc_scales) {
+            ggml_cuda_hc_fma_rms_q8_1(src1, src0->type, hc_scales, src1_quantized.get(), stream);
+        } else {
+            quantize_mmq_q8_1_cuda((const float *)src1->data, src1_quantized.get(), src1->ne[0], src1->ne[1], 1, ne10_padded, src0->type, stream);
+        }
         CUDA_CHECK(cudaGetLastError());
 
         if (const ggml_tensor * aecn = ggml_cuda_nt_aec_next(cgraph, node_n, dst, src1)) {
@@ -4629,6 +4633,61 @@ static bool ggml_cuda_op_fused_softmax_small_gemm_f32(ggml_backend_cuda_context 
     return true;
 }
 
+static int ggml_cuda_hc_prompt(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int i) {
+    auto n = graph->nodes + i;
+    auto fma = n[0];
+    const int nt = fma->ne[2], hc = fma->ne[1];
+    // hc_fma_rms_q8_1 has the launch shape of the grouped rms_norm for 2048 columns: 1024 threads, 2 columns each.
+    if (fma->ne[0] != 2048 || fma->ne[3] != 1 || i + 8 >= graph->n_nodes) return -1;
+    auto flat = n[1], norm = n[2], down = n[3];
+    if (flat->op != GGML_OP_RESHAPE || flat->src[0] != fma || flat->ne[0] != hc*fma->ne[0] || flat->ne[1] != nt ||
+            norm->op != GGML_OP_FUSED_RMS_NORM || norm->src[0] != flat || norm->op_params[1] != hc ||
+            down->op != GGML_OP_MUL_MAT || down->src[1] != norm) return -1;
+
+    // A packed weight contributes a view before its product. One can sit before inject and one after it.
+    const int j = n[4]->op == GGML_OP_VIEW ? 5 : 4;
+    const int s = n[j+1]->op == GGML_OP_VIEW ? j + 2 : j + 1;
+    if (i + s + 3 >= graph->n_nodes) return -1;
+    auto inject = n[j], scale = n[s], silu = n[s+1], up = n[s+2], mix = n[s+3];
+    if (inject->op != GGML_OP_MUL_MAT || inject->src[1] != norm ||
+            scale->op != GGML_OP_SCALE || scale->src[0] != down ||
+            silu->op != GGML_OP_UNARY || silu->src[0] != scale || silu->op_params[0] != GGML_UNARY_OP_SILU ||
+            up->op != GGML_OP_MUL_MAT || up->src[1] != silu ||
+            mix->op != GGML_OP_MULTI_ADD_UNARY || mix->src[0] != up || mix->src[1] != norm ||
+            mix->ne[0] != fma->ne[0]) return -1;
+
+    auto a = fma->src[1], b = fma->src[2];
+    if (a->ne[1] != 1 || a->ne[2] != nt || b->ne[0] != 1 || b->ne[1] != hc || b->ne[2] != nt) return -1;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || nt <= ggml_cuda_mmvq_max_batch_size(cc)) return -1;
+    if (!ggml_backend_buffer_is_cuda(fma->buffer) || ((ggml_backend_cuda_buffer_context *)fma->buffer->context)->device != ctx.device) return -1;
+    auto buft = fma->buffer->buft;
+    for (auto t : {fma->src[0], a, b, fma, flat, norm->src[1], norm, down, inject, scale, silu, up, mix}) {
+        if (t->type != GGML_TYPE_F32 || t->buffer->buft != buft) return -1;
+    }
+    // down and inject read the fused activations. Both must take mul_mat_q with one Q8_1 layout.
+    for (auto w : {down->src[0], inject->src[0]}) {
+        if (!ggml_cuda_should_use_mmq(w->type, cc, nt) || ggml_cuda_can_mul_mat_nvfp4(w, norm, cc) ||
+                mmq_get_q8_1_ds_layout(w->type) != mmq_get_q8_1_ds_layout(down->src[0]->type) || w->buffer->buft != buft ||
+                ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return -1;
+    }
+    if (ggml_backend_buffer_get_usage(norm->src[1]->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            f8_readers(ctx, graph, norm) != 3) return -1;
+
+    // The mix rereads the residual. Its storage must still be live.
+    const int last = i + s + 3;
+    int k = last + 1;
+    while (k < graph->n_nodes && graph->nodes[k]->src[0] != fma) ++k;
+    if (k == graph->n_nodes) return -1;
+
+    ggml_cuda_pool_alloc<float> scales(ctx.pool(), nt*hc);
+    ggml_cuda_mul_mat_q(ctx, down->src[0], norm, down, graph, i + 3, false, scales.get());
+    ggml_cuda_op_scale_unary(ctx, silu);
+    ggml_cuda_mul_mat(ctx, up->src[0], silu, up, nullptr, 0);
+    ggml_cuda_op_multi_add_unary(ctx, mix, scales.get());
+    return last;
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst, const ggml_cgraph * cgraph, int & i) {
 #if IK_PRINT_TIMING
     int64_t tim1 = ggml_time_us();
@@ -4776,6 +4835,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             }
             break;
         case GGML_OP_FMA:
+            if (fusion) {
+                if (const int last = ggml_cuda_hc_prompt(ctx, cgraph, i); last >= 0) {
+                    i = last;
+                    break;
+                }
+            }
             ggml_cuda_op_fma(ctx, dst);
             break;
         case GGML_OP_INKLING2_CLIP:
