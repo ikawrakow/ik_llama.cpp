@@ -390,23 +390,7 @@ static __global__ void fused_grouped_rms_norm_f32(const src_t * x, const float *
         }
     }
 
-    // sum up partial sums
-    tmp = warp_reduce_sum(tmp);
-    if (block_size > WARP_SIZE) {
-        __shared__ float s_sum[32];
-        int warp_id = threadIdx.x / WARP_SIZE;
-        int lane_id = threadIdx.x % WARP_SIZE;
-        if (lane_id == 0) {
-            s_sum[warp_id] = tmp;
-        }
-        __syncthreads();
-        tmp = lane_id < block_size/WARP_SIZE ? s_sum[lane_id] : 0.0f;
-        tmp = warp_reduce_sum(tmp);
-    }
-
-    const float mean = tmp / ncols;
-    const float scale = rsqrtf(mean + eps);
-
+    const float scale = grouped_rms_scale<block_size>(tmp, ncols, eps);
     y += ncols * (row % ngroups);
 
     if constexpr (std::is_same_v<src_t, block_q8_0>) {
