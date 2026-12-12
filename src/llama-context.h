@@ -787,8 +787,27 @@ struct llama_context {
         struct ggml_tensor * cut_mask   = nullptr;
         struct ggml_tensor * pool_mask  = nullptr; // F16 [n_blocks, n_tokens], complete blocks visible to each query
         struct ggml_tensor * tail_cells = nullptr; // I32 bits in F32 [ratio-1, n_tokens], tail or empty sentinel; concat preserves the bits
+        struct ggml_tensor * cell_bias  = nullptr; // F16 [ratio*n_blocks, n_tokens], plain scoring of repeated positions
     };
     std::vector<qsa_input> inp_qsa;
+    // the multi-sequence block plan of one ubatch, made before the graph is built.
+    // Identical blocks of different sequences (a shared prefix) are one row.
+    struct qsa_multi_plan {
+        int32_t ratio    = 0;
+        int32_t n_blocks = 0; // rows the graph pools and scores: unique blocks, then filler
+        int32_t n_unique = 0;
+        int32_t empty    = -1;
+        bool cellwise   = false;
+        std::vector<int32_t>   members;   // r cells per unique block
+        std::vector<llama_pos> first_pos;
+        std::vector<llama_pos> last_pos;
+        std::map<llama_seq_id, std::vector<int32_t>> cells;  // a sequence's cells by (pos, cell)
+        std::map<llama_seq_id, std::vector<int32_t>> blocks; // a sequence's blocks, in order
+    };
+    std::vector<qsa_multi_plan> qsa_multi;
+    // false when one sequence holds contiguous, aligned cells: its blocks are then the cell blocks of
+    // the single-sequence path, which pools only the blocks a ubatch touches
+    bool qsa_multi_active = true;
 
     // the pooled block keys no longer match the raw indexer keys and the next built graph must
     // pool every block; set on state restore and defrag, cleared by that graph's host fill

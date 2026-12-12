@@ -330,8 +330,19 @@ static ggml_tensor * qwen4exp_qsa_mask(
         ggml_build_forward_expand(gf, kr_cpy);
     }
 
-    const bool multi_seq = lctx.cparams.n_seq_max > 1;
-    const int32_t n_blocks = multi_seq ? (n_kv/r + 1)*lctx.cparams.n_seq_max : (n_kv + r - 1)/r;
+    const bool multi_seq = lctx.cparams.n_seq_max > 1 && lctx.qsa_multi_active;
+    bool cellwise = false;
+    int32_t n_blocks = multi_seq ? GGML_PAD((n_kv/r + 1)*lctx.cparams.n_seq_max, 32) : (n_kv + r - 1)/r;
+    if (multi_seq) {
+        // the plan of this ubatch, when there is one (the reserve graph keeps the bound above)
+        for (const auto & p : lctx.qsa_multi) {
+            if (p.ratio == r && p.n_blocks <= n_blocks) {
+                n_blocks = p.n_blocks;
+                cellwise = p.cellwise;
+                break;
+            }
+        }
+    }
     GGML_ASSERT(n_blocks <= kp_cache->ne[1]);
 
     // a raw key never changes once written, so only the blocks this ubatch wrote need pooling
@@ -349,29 +360,36 @@ static ggml_tensor * qwen4exp_qsa_mask(
         lctx.inp_qsa.emplace_back();
         inp = &lctx.inp_qsa.back();
         inp->ratio      = (int32_t) r;
-        inp->cell_blk   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
-        inp->bias       = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tokens);
+        if (!multi_seq) {
+            inp->cell_blk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
+            inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tokens);
+            inp->cut_mask = inp->bias;
+        }
         inp->win_blocks = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_win);
         inp->win_cells  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, r*n_win);
         inp->win_pos    = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, GGML_MROPE_SECTIONS*n_win);
-        inp->head_w     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens);
-        cb(inp->cell_blk,   "qsa_cell_blk",   -1);
-        cb(inp->bias,       "qsa_bias",       -1);
+        if (lctx.cparams.fused_idx_topk) {
+            inp->head_w = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens);
+        }
+        if (inp->cell_blk) cb(inp->cell_blk, "qsa_cell_blk", -1);
+        if (inp->bias) cb(inp->bias, "qsa_bias", -1);
         cb(inp->win_blocks, "qsa_win_blocks", -1);
         cb(inp->win_cells,  "qsa_win_cells",  -1);
         cb(inp->win_pos,    "qsa_win_pos",    -1);
-        cb(inp->head_w,     "qsa_head_w",     -1);
+        if (inp->head_w) cb(inp->head_w, "qsa_head_w", -1);
         for (ggml_tensor * t : {inp->cell_blk, inp->bias, inp->win_blocks, inp->win_cells, inp->win_pos, inp->head_w}) {
+            if (!t) continue;
             ggml_set_input(t);
             ggml_build_forward_expand(gf, t);
         }
-        inp->cut_mask = inp->bias;
         if (multi_seq) {
-            inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_blocks, n_tokens);
+            if (cellwise) inp->cell_bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, r*n_blocks, n_tokens);
+            else inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_blocks, n_tokens);
             inp->tail_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, r-1, n_tokens);
-            ggml_set_input(inp->pool_mask);
+            auto bias = cellwise ? inp->cell_bias : inp->pool_mask;
+            ggml_set_input(bias);
             ggml_set_input(inp->tail_cells);
-            ggml_build_forward_expand(gf, inp->pool_mask);
+            ggml_build_forward_expand(gf, bias);
             ggml_build_forward_expand(gf, inp->tail_cells);
         }
     }
@@ -434,19 +452,30 @@ static ggml_tensor * qwen4exp_qsa_mask(
     if (multi_seq) {
         // Select whole sequence-local blocks. Mapping a shared cell to one pooled
         // key would lose another sequence's block when they fork inside a block.
-        auto score = ggml_mul_mat(ctx0, pooled, ggml_reshape_2d(ctx0, ggml_cont(ctx0, q), idx_dim, n_idx_h*n_tokens));
-        score = ggml_reshape_3d(ctx0, score, n_blocks, n_idx_h, n_tokens);
-        score = ggml_relu(ctx0, score);
-        score = ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3));
-        score = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, score), n_blocks, n_tokens);
-        score = ggml_add(ctx0, score, inp->pool_mask);
-        const int32_t n_top = std::min(n_blocks, top_k_cells/r);
-        auto top = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top));
-        auto member_ids = ggml_reshape_4d_ext(ctx0, inp->win_cells, GGML_TYPE_F32, r, n_blocks, 1, 1);
+        const int32_t n_top = cellwise ? std::min(r*n_blocks, top_k_cells) : std::min(n_blocks, top_k_cells/r);
+        ggml_tensor * top = nullptr;
+        if (lctx.cparams.fused_idx_topk && n_top < n_blocks) {
+            // the fused scorer over blocks, with the block mask as its cut and group size 1
+            top = ggml_indexer_topk(ctx0, pooled, q, inp->head_w, inp->pool_mask, nullptr,
+                    GGML_UNARY_OP_RELU, n_top, 1, false, nullptr);
+        } else {
+            auto score = ggml_mul_mat(ctx0, pooled, ggml_reshape_2d(ctx0, ggml_cont(ctx0, q), idx_dim, n_idx_h*n_tokens));
+            score = ggml_reshape_3d(ctx0, score, n_blocks, n_idx_h, n_tokens);
+            score = ggml_relu(ctx0, score);
+            score = ggml_reshape_2d(ctx0, ggml_sum_rows_ext(ctx0, score, 1), n_blocks, n_tokens);
+            if (cellwise) {
+                score = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, score, 1, n_blocks, n_tokens), r, n_blocks, n_tokens, 1);
+                score = ggml_reshape_2d(ctx0, score, r*n_blocks, n_tokens);
+            }
+            score = ggml_add(ctx0, score, cellwise ? inp->cell_bias : inp->pool_mask);
+            top = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top));
+        }
+        const int32_t stride = cellwise ? 1 : r;
+        auto member_ids = ggml_reshape_4d_ext(ctx0, inp->win_cells, GGML_TYPE_F32, stride, r*n_blocks/stride, 1, 1);
         auto selected = ggml_get_rows(ctx0, member_ids, ggml_reshape_1d(ctx0, top, n_top*n_tokens));
-        selected = ggml_reshape_2d(ctx0, selected, r*n_top, n_tokens);
+        selected = ggml_reshape_2d(ctx0, selected, stride*n_top, n_tokens);
         selected = ggml_concat(ctx0, selected, inp->tail_cells, 0);
-        selected = ggml_reshape_4d_ext(ctx0, selected, GGML_TYPE_I32, r*n_top + r-1, n_tokens, 1, 1);
+        selected = ggml_reshape_4d_ext(ctx0, selected, GGML_TYPE_I32, stride*n_top + r-1, n_tokens, 1, 1);
         ggml_build_forward_expand(gf, selected);
         *top_k_out = selected;
         return ggml_indexer_mask(ctx0, KQ_mask, selected);
