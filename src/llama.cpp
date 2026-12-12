@@ -1531,6 +1531,11 @@ static bool llama_kv_cache_init(
     int n_kv_active_layers = 0;
     const int n_mtp_first_layer = hparams.n_layer - hparams.nextn_predict_layers;
     for (int i = 0; i < (int) n_layer; i++) {
+        if (model.arch == LLM_ARCH_DORY && i%2 != 0) {
+            cache.k_l.push_back(nullptr);
+            cache.v_l.push_back(nullptr);
+            continue;
+        }
         // For MTP-only context, skip KV allocation for non-MTP layers
         if (cparams.mtp_op_type != MTP_OP_NONE && i < n_mtp_first_layer) {
             cache.k_l.push_back(nullptr);
