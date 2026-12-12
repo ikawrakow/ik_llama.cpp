@@ -2490,6 +2490,15 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.moe_cache_cpu_share = share;
         return true;
     }
+    if (arg == "--moe-cache-lazy") {
+        CHECK_ARG
+        params.moe_cache_lazy = std::stoi(argv[i]);
+        if (params.moe_cache_lazy < 0) {
+            fprintf(stderr, "error: Invalid value for --moe-cache-lazy: %s (expected N >= 0)\n", argv[i]);
+            invalid_param = true;
+        }
+        return true;
+    }
     if (arg == "--fit") {
         params.fit = true;
         return true;
@@ -3700,6 +3709,9 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --moe-cache-mib N",       "Total GPU cache budget in MiB for CPU-resident MoE experts, split across GPUs (default: 0, disabled)"});
     options.push_back({ "*",           "       --moe-cache-policy NAME", "MoE cache replacement policy: lru (default) or classlru"});
     options.push_back({ "*",           "       --moe-cache-cpu-share N", "fixed fraction of unique MoE cache misses assigned to CPU (default: 0, range: 0..1)"});
+    options.push_back({ "*",           "       --moe-cache-lazy N",      "single-token decode: a cache fill runs on the CPU first and its upload is published at the next token,\n"
+                                                                         "soft budget of N fills per step (default: 0 = off; one CUDA device with a MoE cache and\n"
+                                                                         "0 < --moe-cache-cpu-share < 1; off with cpu-share 1, which uses the periodic maintenance instead)"});
     options.push_back({ "*",           "-thp,   --transparent-huge-pages", "use transparent huge pages on Linux"});
     options.push_back({ "*",           "-dexp,  --defer-experts",        "defer expert mmap residency on Linux to reduce model load time"});
     options.push_back({ "*",           "-dple,  --defer-ple",            "keep sparse tables (PLE, engram) on the file instead of resident in memory (Linux, Windows)"});
@@ -4842,6 +4854,7 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
     cparams.moe_cache_size    = params.moe_cache_size;
     cparams.moe_cache_policy  = params.moe_cache_policy;
     cparams.moe_cache_cpu_share = (float) params.moe_cache_cpu_share;
+    cparams.moe_cache_lazy    = params.moe_cache_lazy;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_batch           = n_batch;
     cparams.n_ubatch          = n_ubatch;

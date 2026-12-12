@@ -22,6 +22,18 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+// ggml-backend.cpp, experimental and therefore not in ggml-backend.h (--moe-cache-lazy)
+GGML_API void ggml_backend_sched_track_cpu_phase(void);
+GGML_API int ggml_backend_sched_cpu_busy(void);
+GGML_API int64_t ggml_backend_sched_cpu_busy_us(void);
 
 namespace {
 
@@ -292,9 +304,9 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, const std::vector<ggml_backend *> & backends,
             const std::vector<ggml_backend_buffer_type *> & bufts, size_t size,
-            enum llama_moe_cache_policy policy, float share)
+            enum llama_moe_cache_policy policy, float share, int lazy_fills)
             : n_expert_used(model.hparams.n_expert_used), n_expert(model.hparams.n_expert),
-              layers(model.layers.size()), requested_size(size), cpu_share(share) {
+              layers(model.layers.size()), requested_size(size), cpu_share(share), lazy_max_fills(std::max(0, lazy_fills)) {
         if (!llama_moe_cache_policy_detail::cpu_share_q16(share, cpu_share_q16)) {
             throw std::invalid_argument("MoE cache CPU share must be finite and in [0,1]");
         }
@@ -577,7 +589,7 @@ struct llama_moe_cache::impl {
                 policy == LLAMA_MOE_CACHE_POLICY_CLASSLRU ? "classlru" : "lru");
     }
 
-    ~impl() { log_stats(); }
+    ~impl() { lazy_shutdown(); log_stats(); }
 
     ggml_backend * backend(int32_t il) const {
         if (il < 0 || (size_t) il >= layers.size() || layers[il].group < 0) return nullptr;
@@ -748,7 +760,340 @@ struct llama_moe_cache::impl {
         if (++periodic_tg_tokens % 2 == 0) periodic_refresh();
     }
 
+    // ---- lazy promotion (--moe-cache-lazy N): fills of a single-token decode step run on the CPU in that step; the upload goes
+    // to a separate copy stream outside the graph and the slot becomes usable at the next token boundary. ----
+    struct lazy_part { ggml_tensor * bank; const uint8_t * src; size_t dst_off; size_t size; };
+    struct lazy_job {
+        std::vector<lazy_part> parts;
+        ggml_backend_event_t ev_compute = nullptr; // compute stream position at planning: last possible reader of the old slot
+        ggml_backend_event_t ev_done = nullptr;    // recorded after the last chunk of all parts (never published partially)
+        int32_t group = -1, slot = -1;
+        size_t bytes = 0;
+        size_t parts_done = 0;                     // worker: parts whose chunks are all queued
+        bool issued = false;                       // worker has queued all chunks and recorded ev_done
+    };
+    struct lazy_counters {
+        uint64_t fills = 0, bytes = 0, pending_hits = 0, extra_cpu = 0, fallbacks = 0;
+        uint64_t drains = 0, deadline_waits = 0; double wait_us = 0, wait_max_us = 0;
+        double up_bytes = 0, up_time_us = 0; uint64_t chunks = 0;
+    };
+    ggml_backend_sched_t cur_sched = nullptr; // set for the duration of one copy() call
+#ifdef NDEBUG
+    static constexpr bool lazy_debug = false;
+#else
+    static constexpr bool lazy_debug = true;  // debug builds: invariant checks (abort on violation)
+#endif
+    int lazy_budget_overshoot_max = 0;        // the fill budget is soft: largest step total above it
+    bool lazy_on = false;
+    int lazy_dev = -1;
+    ggml_backend_t lazy_backend = nullptr;
+    static constexpr size_t lazy_chunk = 2u << 20; // upload piece; the worker pauses between pieces during CPU phases
+    int64_t lazy_cpu_busy_us0 = 0;       // scheduler CPU-phase wall time when lazy started
+    int lazy_max_fills = 0;              // --moe-cache-lazy N: lazy fills per decode step (soft budget), 0 = off
+    int lazy_step_fills = 0;             // lazy fills planned in the current step
+    uint64_t lazy_steps = 0, lazy_steps_budget_hit = 0; int lazy_step_fills_max = 0;
+    uint64_t lazy_wait_hist[4] = {};      // drains > 5 us: < 100 us, < 1 ms, < 5 ms, >= 5 ms
+    uint64_t lazy_wait_after_multi = 0; double lazy_wait_after_multi_us = 0;
+    bool lazy_step_multi = false, lazy_step_cold = false; bool lazy_budget_hit_this_step = false;
+    std::thread lazy_thread;
+    std::mutex lazy_mu;
+    std::condition_variable lazy_cv, lazy_cv_done;
+    std::deque<std::shared_ptr<lazy_job>> lazy_queue;
+    bool lazy_stop = false;
+    std::vector<std::shared_ptr<lazy_job>> lazy_pending;                // not yet published (this token)
+    std::unordered_map<int64_t, std::shared_ptr<lazy_job>> lazy_pending_slot; // (group << 32 | slot) -> latest job
+    std::vector<ggml_backend_event_t> lazy_free_ev_compute, lazy_free_ev_done;
+    lazy_counters lazy_cnt;          // main thread
+    lazy_counters lazy_cnt_worker;   // worker thread (bytes/time per phase, chunks), read after join / under lock
+
+    static int64_t lazy_key(int32_t group, int32_t slot) { return ((int64_t) group << 32) | (uint32_t) slot; }
+
+    // Decides once (first share plan) whether lazy promotion is possible: --moe-cache-lazy N > 0, exactly one CUDA
+    // device with a cache, no periodic maintenance. Creates the copy backend (own stream) and the worker.
+    void lazy_init() {
+        if (lazy_backend || lazy_dev == -2) return;
+        lazy_dev = -2;
+#ifdef GGML_USE_CUDA
+        if (lazy_max_fills <= 0 || periodic_enabled) return;
+        int dev = -1, n_dev = 0;
+        for (const device & dv : devices) {
+            if (!dv.buffer) continue;
+            ++n_dev;
+            for (int i = 0; i < ggml_backend_cuda_get_device_count(); ++i) {
+                if (ggml_backend_cuda_buffer_type(i) == dv.buft) dev = i;
+            }
+        }
+        if (n_dev != 1 || dev < 0) {
+            LLAMA_LOG_WARN("%s: --moe-cache-lazy needs exactly one CUDA device with a MoE cache (found %d), off\n", __func__, n_dev);
+            return;
+        }
+        // own key in the CUDA context registry (per cache instance, i.e. per llama_context), not the model's
+        lazy_backend = ggml_backend_cuda_init(dev, nullptr, this);
+        if (!lazy_backend) { LLAMA_LOG_WARN("%s: --moe-cache-lazy: no copy backend, off\n", __func__); return; }
+        lazy_dev = dev;
+        ggml_backend_sched_track_cpu_phase();
+        lazy_cpu_busy_us0 = ggml_backend_sched_cpu_busy_us();
+        lazy_on = true;
+        lazy_thread = std::thread([this] { lazy_worker(); });
+        LLAMA_LOG_INFO("%s: MoE cache lazy promotion on (device %d, %zu KiB upload pieces outside CPU phases, max %d fills/step)\n",
+                __func__, dev, lazy_chunk >> 10, lazy_max_fills);
+#endif
+    }
+
+    void lazy_worker() {
+        using clk = std::chrono::steady_clock;
+        lazy_counters c;
+        for (;;) {
+            std::shared_ptr<lazy_job> job;
+            {
+                std::unique_lock<std::mutex> lk(lazy_mu);
+                lazy_cv.wait(lk, [&] { return lazy_stop || !lazy_queue.empty(); });
+                if (lazy_queue.empty()) break;
+                job = lazy_queue.front();
+                lazy_queue.pop_front();
+            }
+            // write-after-read: everything queued on the compute stream before the plan may still read the old slot
+            ggml_backend_event_wait(lazy_backend, job->ev_compute);
+            for (const lazy_part & p : job->parts) {
+                for (size_t off = 0; off < p.size;) {
+                    // pause while a CPU split computes (not during a drain: then the CPU is idle), so the upload
+                    // does not compete with the CPU experts for memory bandwidth
+                    while (ggml_backend_sched_cpu_busy()) std::this_thread::sleep_for(std::chrono::microseconds(5));
+                    const size_t n = std::min(lazy_chunk, p.size - off);
+                    const auto t0 = clk::now();
+                    ggml_backend_tensor_set_async(lazy_backend, p.bank, p.src + off, p.dst_off + off, n);
+                    ggml_backend_synchronize(lazy_backend);
+                    c.up_time_us += std::chrono::duration<double, std::micro>(clk::now() - t0).count();
+                    c.up_bytes += (double) n;
+                    ++c.chunks;
+                    off += n;
+                }
+                ++job->parts_done;
+            }
+            if (job->parts_done != job->parts.size())
+                GGML_ABORT("lazy: job for slot %d finished %zu of %zu parts", job->slot, job->parts_done, job->parts.size());
+            ggml_backend_event_record(job->ev_done);
+            {
+                std::lock_guard<std::mutex> lk(lazy_mu);
+                job->issued = true;
+                lazy_cnt_worker = c;
+            }
+            lazy_cv_done.notify_all();
+        }
+        std::lock_guard<std::mutex> lk(lazy_mu);
+        lazy_cnt_worker = c;
+    }
+
+    // Token boundary (strict, deterministic): every upload of the previous step is complete before any plan of the
+    // next graph can use its slot. Also called before teardown.
+    void lazy_drain() {
+        if (lazy_pending.empty()) return;
+        using clk = std::chrono::steady_clock;
+        const auto t0 = clk::now();
+        {
+            std::unique_lock<std::mutex> lk(lazy_mu);
+            lazy_cv_done.wait(lk, [&] {
+                for (const auto & j : lazy_pending) if (!j->issued) return false;
+                return true;
+            });
+        }
+        for (const auto & j : lazy_pending) {
+            if (!j->issued || j->parts_done != j->parts.size())
+                GGML_ABORT("lazy: publishing slot %d before all parts were queued", j->slot);
+            ggml_backend_event_synchronize(j->ev_done);
+        }
+        const double us = std::chrono::duration<double, std::micro>(clk::now() - t0).count();
+        ++lazy_cnt.drains;
+        if (us > 5.0) {
+            ++lazy_cnt.deadline_waits; lazy_cnt.wait_us += us; lazy_cnt.wait_max_us = std::max(lazy_cnt.wait_max_us, us);
+            ++lazy_wait_hist[us < 100.0 ? 0 : us < 1000.0 ? 1 : us < 5000.0 ? 2 : 3];
+            // uploads of the first single-token step after a prefill/verify step (cold cache for the new context)
+            if (lazy_step_cold) { ++lazy_wait_after_multi; lazy_wait_after_multi_us += us; }
+        }
+        for (const auto & j : lazy_pending) {
+            lazy_free_ev_compute.push_back(j->ev_compute);
+            lazy_free_ev_done.push_back(j->ev_done);
+        }
+        lazy_pending.clear();
+        lazy_pending_slot.clear();
+    }
+
+    void lazy_shutdown() {
+        // keyed on the backend/worker, not lazy_on: the topology guard may have switched lazy off at runtime
+        if (!lazy_backend) return;
+        lazy_drain();
+        {
+            std::lock_guard<std::mutex> lk(lazy_mu);
+            lazy_stop = true;
+        }
+        lazy_cv.notify_all();
+        if (lazy_thread.joinable()) lazy_thread.join();
+        for (auto ev : lazy_free_ev_compute) ggml_backend_event_free(ev);
+        for (auto ev : lazy_free_ev_done) ggml_backend_event_free(ev);
+        lazy_free_ev_compute.clear(); lazy_free_ev_done.clear();
+        ggml_backend_free(lazy_backend);
+        lazy_backend = nullptr;
+        lazy_on = false;
+    }
+
+    // Capability guard against the actual scheduler topology (more than one GPU backend in use, or the parallel
+    // -sm graph split loops): lazy turns itself off for good, after publishing what is pending.
+    bool lazy_topology_ok() {
+        if (!lazy_on) return false;
+        if (!cur_sched || ggml_backend_sched_single_gpu_sequential(cur_sched)) return true;
+        lazy_drain();
+        lazy_on = false;
+        LLAMA_LOG_WARN("%s: MoE cache lazy promotion inactive from now on: scheduler uses more than one GPU backend or parallel split loops\n", __func__);
+        return false;
+    }
+
+    // debug builds: after the plan of a step, every selected expert contributes exactly once (CPU with a zero
+    // GPU slot, or GPU with a valid slot that is not pending), and a lazily filled slot is referenced by no other key.
+    void lazy_check_plan(const layer & l, const group & g, const int32_t * sel, size_t n_sel) const {
+        const auto & plan = l.share_plan;
+        for (size_t i = 0; i < n_sel; ++i) {
+            const int32_t e = sel[i];
+            const bool on_cpu = plan.cpu_map[e] >= 0;
+            const int32_t s = plan.gpu_map[e];
+            if (on_cpu) {
+                if (s < g.n_slots || s >= g.n_slots + g.zero_slots)
+                    GGML_ABORT("lazy debug: expert %d runs on the CPU but its GPU slot %d is not a zero slot (double contribution)", e, s);
+            } else {
+                if (s < 0 || s >= g.n_slots)
+                    GGML_ABORT("lazy debug: expert %d has neither a CPU assignment nor a real GPU slot (%d)", e, s);
+                if (lazy_pending_slot.count(lazy_key(l.group, s)))
+                    GGML_ABORT("lazy debug: expert %d reads slot %d whose upload is still pending", e, s);
+            }
+        }
+    }
+
+    void lazy_check_slot_owner(const group & g, int32_t gi, int32_t slot, int32_t owner, int32_t expert) const {
+        if (g.cache.key_of[slot] != g.cache.make_key(owner, expert))
+            GGML_ABORT("lazy debug: slot %d of group %d not owned by the filled expert", slot, gi);
+        for (int32_t il : g.layers) {
+            const int32_t * sm = g.cache.slot_map[layers[il].owner];
+            if (!sm) continue;
+            for (int32_t e = 0; e < g.cache.n_expert; ++e) {
+                if (sm[e] == slot && !(layers[il].owner == owner && e == expert))
+                    GGML_ABORT("lazy debug: slot %d still mapped by layer %d expert %d before the overwrite", slot, layers[il].owner, e);
+            }
+        }
+    }
+
+    // Moves expert e of this step from its GPU slot to the CPU path (zero slot on the GPU side), like a CPU-share miss.
+    static bool lazy_to_cpu(llama_moe_cache_policy_detail::state::cpu_share_plan & plan, int32_t e,
+            int32_t n_slots, int32_t zero_slots) {
+        uint64_t used = 0;
+        for (const auto & c : plan.cpu) {
+            const int32_t z = c.slot - n_slots;
+            if (z >= 0 && z < 64) used |= UINT64_C(1) << z;
+        }
+        int32_t z = 0;
+        while (z < zero_slots && z < 64 && (used & (UINT64_C(1) << z))) ++z;
+        if (z >= zero_slots || z >= 64) return false;
+        plan.cpu.push_back({e, n_slots + z});
+        plan.cpu_map[e] = e;
+        plan.gpu_map[e] = n_slots + z;
+        plan.cpu_bias_map[e] = e;
+        plan.gpu_bias_map[e] = (int32_t) plan.gpu_bias_map.size();
+        return true;
+    }
+
+    // After the share plan of a single-token step: fills -> CPU + queued upload; hits on slots still pending -> CPU.
+    void lazy_apply(layer & l, group & g, const device & d) {
+        auto & plan = l.share_plan;
+        // hits on a slot whose upload of this step has not been published yet
+        for (size_t e = 0; e < plan.gpu_map.size(); ++e) {
+            const int32_t s = plan.gpu_map[e];
+            if (s < 0 || s >= g.n_slots || plan.cpu_map[e] >= 0) continue;
+            if (!lazy_pending_slot.count(lazy_key(l.group, s))) continue;
+            bool is_fill = false;
+            for (const auto & f : plan.fills) is_fill |= f.expert == (int32_t) e;
+            if (is_fill) continue;
+            if (lazy_to_cpu(plan, (int32_t) e, g.n_slots, g.zero_slots)) {
+                ++lazy_cnt.pending_hits; ++lazy_cnt.extra_cpu;
+                if (plan.n_hit) --plan.n_hit;
+            } else {
+                // no zero slot left: wait for the pending upload instead (strict, keeps the GPU slot valid)
+                ++lazy_cnt.fallbacks;
+                lazy_drain();
+            }
+        }
+        std::vector<llama_moe_cache_policy_detail::state::fill> keep;
+        for (const auto & f : plan.fills) {
+            if (lazy_free_ev_compute.empty()) {
+                if (ggml_backend_event_t ev = ggml_backend_event_new(d.backend)) lazy_free_ev_compute.push_back(ev);
+            }
+            if (lazy_free_ev_done.empty()) {
+                if (ggml_backend_event_t ev = ggml_backend_event_new(lazy_backend)) lazy_free_ev_done.push_back(ev);
+            }
+            if (lazy_free_ev_compute.empty() || lazy_free_ev_done.empty()) {
+                // no events: synchronous old path for this fill (never publish without a completion event)
+                if (lazy_pending_slot.count(lazy_key(l.group, f.slot))) lazy_drain();
+                keep.push_back(f); ++lazy_cnt.fallbacks; continue;
+            }
+            if (!lazy_to_cpu(plan, f.expert, g.n_slots, g.zero_slots)) {
+                // old path for this fill (compute stream); a pending upload into the same slot must land first
+                if (lazy_pending_slot.count(lazy_key(l.group, f.slot))) lazy_drain();
+                keep.push_back(f); ++lazy_cnt.fallbacks; continue;
+            }
+            auto job = std::make_shared<lazy_job>();
+            job->group = l.group; job->slot = f.slot;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const size_t es = w->nb[2];
+                job->parts.push_back({ g.banks[ip], (const uint8_t *) w->data + (size_t) f.expert*es, (size_t) f.slot*es, es });
+                job->bytes += es;
+            }
+            if (lazy_debug) lazy_check_slot_owner(g, l.group, f.slot, l.owner, f.expert);
+            job->ev_compute = lazy_free_ev_compute.back(); lazy_free_ev_compute.pop_back();
+            job->ev_done = lazy_free_ev_done.back(); lazy_free_ev_done.pop_back();
+            ggml_backend_event_record(job->ev_compute);
+            lazy_pending.push_back(job);
+            lazy_pending_slot[lazy_key(l.group, f.slot)] = job;
+            {
+                std::lock_guard<std::mutex> lk(lazy_mu);
+                lazy_queue.push_back(job);
+            }
+            lazy_cv.notify_one();
+            ++lazy_cnt.fills; ++lazy_cnt.extra_cpu; lazy_cnt.bytes += job->bytes;
+            ++lazy_step_fills;
+        }
+        plan.fills = std::move(keep);
+    }
+
+    void lazy_log() const {
+        if (!lazy_backend && !lazy_cnt.fills) return;
+        const lazy_counters & w = lazy_cnt_worker;
+        LLAMA_LOG_INFO("llama_moe_cache: lazy fills=%llu (%.1f MiB) extra CPU experts=%llu (pending hits %llu) fallbacks=%llu\n",
+                (unsigned long long) lazy_cnt.fills, lazy_cnt.bytes / 1048576.0, (unsigned long long) lazy_cnt.extra_cpu,
+                (unsigned long long) lazy_cnt.pending_hits, (unsigned long long) lazy_cnt.fallbacks);
+        LLAMA_LOG_INFO("llama_moe_cache: lazy token-boundary drains=%llu deadline waits=%llu (%.2f ms total, max %.0f us)\n",
+                (unsigned long long) lazy_cnt.drains, (unsigned long long) lazy_cnt.deadline_waits,
+                lazy_cnt.wait_us / 1e3, lazy_cnt.wait_max_us);
+        const double cpu_wall_us = (double) (ggml_backend_sched_cpu_busy_us() - lazy_cpu_busy_us0);
+        LLAMA_LOG_INFO("llama_moe_cache: lazy upload chunks=%llu, %.1f MiB (chunk speed %.1f GB/s), CPU-phase wall time %.0f ms\n",
+                (unsigned long long) w.chunks, w.up_bytes / 1048576.0, w.up_time_us > 0 ? w.up_bytes / w.up_time_us / 1e3 : 0.0, cpu_wall_us / 1e3);
+        LLAMA_LOG_INFO("llama_moe_cache: lazy fill budget %d/step is soft: largest overshoot %d fills (one layer's fills complete the step)\n",
+                lazy_max_fills, lazy_budget_overshoot_max);
+        LLAMA_LOG_INFO("llama_moe_cache: lazy steps with fills=%llu, max fills/step=%d, steps at fill budget=%llu; waits <100us/<1ms/<5ms/>=5ms = %llu/%llu/%llu/%llu, after prefill/verify %llu (%.2f ms)\n",
+                (unsigned long long) lazy_steps, lazy_step_fills_max, (unsigned long long) lazy_steps_budget_hit,
+                (unsigned long long) lazy_wait_hist[0], (unsigned long long) lazy_wait_hist[1],
+                (unsigned long long) lazy_wait_hist[2], (unsigned long long) lazy_wait_hist[3],
+                (unsigned long long) lazy_wait_after_multi, lazy_wait_after_multi_us / 1e3);
+    }
+
     void begin_compute(bool track_single_token_decode) {
+        lazy_drain(); // lazy promotion: previous step's uploads become visible only here, complete
+        if (lazy_on) {
+            if (lazy_step_fills) { ++lazy_steps; lazy_step_fills_max = std::max(lazy_step_fills_max, lazy_step_fills); }
+            if (lazy_max_fills > 0 && lazy_step_fills > lazy_max_fills)
+                lazy_budget_overshoot_max = std::max(lazy_budget_overshoot_max, lazy_step_fills - lazy_max_fills);
+            if (lazy_budget_hit_this_step) ++lazy_steps_budget_hit;
+            lazy_step_cold = lazy_step_multi;
+            lazy_step_multi = false; lazy_budget_hit_this_step = false;
+            lazy_step_fills = 0;
+        }
         if (periodic_enabled && ++periodic_graph_generation == 0) ++periodic_graph_generation;
         periodic_track_cpu = periodic_enabled && track_single_token_decode;
         for (layer & l : layers) l.share_planned = false;
@@ -905,8 +1250,17 @@ struct llama_moe_cache::impl {
                 } else {
                     GGML_ABORT("CPU-share selected IDs use unsupported buffer type for layer %d", il);
                 }
+                lazy_init();
+                // --moe-cache-lazy N: once this step's upload budget is used, plan the remaining layers of
+                // the step with share 1.0 (all misses on the CPU, no new fills). Depends only on the IDs.
+                double plan_share = cpu_share;
+                if (lazy_on && n_tokens == 1 && lazy_max_fills > 0 && lazy_step_fills >= lazy_max_fills) {
+                    plan_share = 1.0;
+                    lazy_budget_hit_this_step = true;
+                }
+                if (lazy_on && n_tokens > 1) lazy_step_multi = true;
                 if (!g.cache.plan_with_cpu_share(l.owner, ids.data(), ids.size(), n_tokens, selected_per_token,
-                        cpu_share, g.zero_slots, l.share_plan, l.owner == il)) {
+                        plan_share, g.zero_slots, l.share_plan, l.owner == il)) {
                     GGML_ABORT("Unable to plan MoE CPU-share assignments for layer %d", il);
                 }
                 if (periodic_track_cpu && n_tokens == 1) {
@@ -915,6 +1269,13 @@ struct llama_moe_cache::impl {
                     for (const auto & miss : l.share_plan.cpu) {
                         periodic_observed_cpu[(size_t) l.owner*g.cache.n_expert + miss.expert] = 1;
                     }
+                }
+                const size_t n_fills_planned = l.share_plan.fills.size();
+                if (lazy_on && n_tokens == 1 && lazy_topology_ok()) {
+                    lazy_apply(l, g, d);
+                    if (lazy_debug) lazy_check_plan(l, g, ids.data(), ids.size());
+                } else if (lazy_on && !lazy_pending.empty()) {
+                    lazy_drain(); // multi-token step (verify/PP): old path, nothing may stay pending
                 }
                 auto store_map = [&](ggml_tensor * tensor, const std::vector<int32_t> & values) {
                     GGML_ASSERT(tensor && values.size() == (size_t) tensor->ne[1]);
@@ -945,7 +1306,7 @@ struct llama_moe_cache::impl {
                 }
                 stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
                 st.hits += l.share_plan.n_hit;
-                st.gpu_fills += l.share_plan.fills.size();
+                st.gpu_fills += n_fills_planned;
                 st.cpu_serviced_unique_misses += l.share_plan.cpu.size();
                 st.evictions += l.share_plan.n_eviction;
                 st.logical_uploaded_bytes += bytes;
@@ -992,6 +1353,8 @@ struct llama_moe_cache::impl {
         ggml_backend_synchronize(backend);
         size_t n_hit = 0;
         size_t n_eviction = 0;
+        // lazy promotion: this plan may hit or evict a slot whose upload is still pending; publish first
+        if (lazy_on && !lazy_pending.empty()) lazy_drain();
         if (!g.cache.plan(l.owner, ids.data(), ids.size(), n_tokens, fills, n_hit, n_eviction, l.owner == il)) {
             GGML_ABORT("MoE cache slot count is smaller than the routed expert set");
         }
@@ -1034,6 +1397,7 @@ struct llama_moe_cache::impl {
     }
 
     void log_stats() const {
+        lazy_log();
         auto log = [](const char * name, const stats & s) {
             const size_t unique_keys = s.hits + s.gpu_fills + s.cpu_serviced_unique_misses;
             if (unique_keys) LLAMA_LOG_INFO("llama_moe_cache: %s hits=%zu gpu_fills=%zu cpu_serviced_unique_misses=%zu unique_keys=%zu unique_key_hit_rate=%.2f%% logical_uploaded_bytes=%zu\n",
@@ -1056,8 +1420,8 @@ struct llama_moe_cache::impl {
 llama_moe_cache::llama_moe_cache(const llama_model & model,
         const std::vector<ggml_backend *> & backends,
         const std::vector<ggml_backend_buffer_type *> & bufts, size_t size,
-        enum llama_moe_cache_policy policy, float cpu_share)
-        : pimpl(new impl(model, backends, bufts, size, policy, cpu_share)) {}
+        enum llama_moe_cache_policy policy, float cpu_share, int lazy_max_fills)
+        : pimpl(new impl(model, backends, bufts, size, policy, cpu_share, lazy_max_fills)) {}
 
 llama_moe_cache::~llama_moe_cache() = default;
 ggml_backend * llama_moe_cache::backend(int32_t il) const { return pimpl->backend(il); }
@@ -1068,7 +1432,12 @@ void llama_moe_cache::begin_compute(bool track_single_token_decode) { pimpl->beg
 void llama_moe_cache::periodic_tg_token_complete() { pimpl->periodic_tg_token_complete(); }
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * t) const { return pimpl->get_experts(t); }
 bool llama_moe_cache::copy(ggml_backend * backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph,
-        ggml_backend_sched_copy_phase phase) { return pimpl->copy(backend, src, dst, graph, phase); }
+        ggml_backend_sched_copy_phase phase, ggml_backend_sched_t sched) {
+    pimpl->cur_sched = sched;
+    const bool res = pimpl->copy(backend, src, dst, graph, phase);
+    pimpl->cur_sched = nullptr;
+    return res;
+}
 size_t llama_moe_cache::copy_expert_range(ggml_backend * backend, const ggml_tensor * src, ggml_tensor * dst,
         int32_t first_expert, size_t max_experts, int64_t n_tokens) {
     return pimpl->copy_expert_range(backend, src, dst, first_expert, max_experts, n_tokens);

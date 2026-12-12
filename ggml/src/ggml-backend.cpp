@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 #include <set>
+#include <atomic>
+#include <mutex>
 #include <map>
 #include <array>
 #include <chrono>
@@ -1218,6 +1220,9 @@ struct ggml_backend_sched {
     // MoE overlap: one event per backend for the CPU-input pre-copy, owned by this scheduler
     // (created on first use, freed in ggml_backend_sched_free before the backends go away)
     ggml_backend_event_t ovl_events[GGML_SCHED_MAX_BACKENDS];
+    // capability guard (MoE lazy upload): topology of the graph being computed
+    int  topo_gpu_backends;  // distinct non-CPU backends that own at least one split
+    bool topo_parallel;      // the parallel split loops (-sm graph with reduce) run this graph
     struct ggml_tensor * graph_inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_graph_inputs;
 
@@ -2350,7 +2355,53 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
     return false;
 }
 
+// MoE cache lazy upload (--moe-cache-lazy): > 0 while a CPU split computes. Read by the MoE cache upload worker to
+// keep expert uploads out of the CPU phases. Not in ggml-backend.h on purpose (experimental); the reader declares it.
+// Only tracked after the reader asked for it (ggml_backend_sched_track_cpu_phase).
+// Activity counter (> 0 while any CPU split of any scheduler computes) plus the wall time of the union of these
+// phases: overlapping CPU splits (several schedulers/contexts) count once. Transitions 0->1 / 1->0 and the time
+// snapshot are taken under one mutex, so a reader sees a consistent value including a still open phase.
+static std::atomic<int> g_sched_cpu_busy{0};
+static std::mutex       g_sched_cpu_phase_mu;
+static int              g_sched_cpu_phase_active = 0;   // guarded by g_sched_cpu_phase_mu
+static int64_t          g_sched_cpu_phase_open_us = 0;  // start of the open union interval
+static int64_t          g_sched_cpu_phase_total_us = 0; // closed union intervals
+static std::atomic<bool> g_sched_track_cpu_phase{false};
+GGML_API void ggml_backend_sched_track_cpu_phase(void);
+GGML_API int ggml_backend_sched_cpu_busy(void);
+GGML_API int64_t ggml_backend_sched_cpu_busy_us(void);
+void ggml_backend_sched_track_cpu_phase(void) { g_sched_track_cpu_phase.store(true, std::memory_order_release); }
+int ggml_backend_sched_cpu_busy(void) { return g_sched_cpu_busy.load(std::memory_order_acquire) > 0; }
+int64_t ggml_backend_sched_cpu_busy_us(void) {
+    std::lock_guard<std::mutex> lk(g_sched_cpu_phase_mu);
+    return g_sched_cpu_phase_total_us + (g_sched_cpu_phase_active > 0 ? ggml_time_us() - g_sched_cpu_phase_open_us : 0);
+}
+
+namespace {
+// The CPU backend computes synchronously (ggml_backend_cpu_graph_compute -> ggml_graph_compute blocks), so the
+// guard around ggml_backend_sched_eval covers the whole CPU work of the split.
+struct sched_cpu_phase_guard {
+    bool on;
+    explicit sched_cpu_phase_guard(bool on) : on(on) {
+        if (!on) return;
+        std::lock_guard<std::mutex> lk(g_sched_cpu_phase_mu);
+        if (g_sched_cpu_phase_active++ == 0) g_sched_cpu_phase_open_us = ggml_time_us();
+        g_sched_cpu_busy.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~sched_cpu_phase_guard() {
+        if (!on) return;
+        std::lock_guard<std::mutex> lk(g_sched_cpu_phase_mu);
+        g_sched_cpu_busy.fetch_sub(1, std::memory_order_acq_rel);
+        if (--g_sched_cpu_phase_active == 0) g_sched_cpu_phase_total_us += ggml_time_us() - g_sched_cpu_phase_open_us;
+    }
+    sched_cpu_phase_guard(const sched_cpu_phase_guard &) = delete;
+    sched_cpu_phase_guard & operator=(const sched_cpu_phase_guard &) = delete;
+};
+}
+
 static ggml_status ggml_backend_sched_eval(ggml_backend_sched_t sched, ggml_backend_t split_backend, ggml_backend_sched_split * split) {
+    // only tracked while the MoE cache lazy upload (its only reader) is enabled
+    sched_cpu_phase_guard cpu_phase(ggml_backend_is_cpu(split_backend) && g_sched_track_cpu_phase.load(std::memory_order_acquire));
     if (!sched->callback_eval) {
 //#if IK_PRINT_TIMING
 //        int64_t tim2 = ggml_time_us();
@@ -2406,7 +2457,23 @@ static ggml_status ggml_backend_sched_eval(ggml_backend_sched_t sched, ggml_back
     return GGML_STATUS_SUCCESS;
 }
 
+// Decided from the splits of the graph being computed, not from the visible devices.
+bool ggml_backend_sched_single_gpu_sequential(ggml_backend_sched_t sched) {
+    return sched && !sched->topo_parallel && sched->topo_gpu_backends <= 1;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+    {
+        bool used[GGML_SCHED_MAX_BACKENDS] = {};
+        int n_gpu = 0;
+        for (int i = 0; i < sched->n_splits; ++i) {
+            const int b = sched->splits[i].backend_id;
+            if (b >= 0 && b < GGML_SCHED_MAX_BACKENDS && !used[b] && !ggml_backend_is_cpu(sched->backends[b])) { used[b] = true; ++n_gpu; }
+        }
+        sched->topo_gpu_backends = n_gpu;
+        sched->topo_parallel = sched->is_async && sched->n_backends > 2 && sched->split_mode_graph && sched->has_reduce;
+    }
+
 
     for (auto & item : sched->needs_sync) item = true;
 

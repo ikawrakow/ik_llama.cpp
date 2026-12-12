@@ -59,6 +59,7 @@ struct llama_cparams {
     size_t moe_cache_size = 0;
     enum llama_moe_cache_policy moe_cache_policy = LLAMA_MOE_CACHE_POLICY_LRU;
     float moe_cache_cpu_share = 0.0f;
+    int   moe_cache_lazy = 0;
     bool mtp;
     int  worst_graph_tokens;
     int  dflash_query_capacity = 0; // internal DFlash query capacity override
