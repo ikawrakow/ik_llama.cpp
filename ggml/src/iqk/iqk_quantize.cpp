@@ -17,6 +17,7 @@
 #include "iqk_gemm_ktquants.h"
 
 #include <vector>
+#include <deque>
 #include <utility>
 #include <cstdint>
 #include <cmath>
@@ -12811,38 +12812,69 @@ template <typename C> size_t nt_quantize(const float * src, void * dst, int64_t 
 }
 
 template <typename C> size_t nt_quantize_batched(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
-        iqk_nt_search_t search, void * ctx, int max_rows, int nthread) {
+        iqk_nt_search_t search, iqk_nt_wait_t wait, void * ctx, int max_rows, int nthread) {
     GGML_ASSERT(n_per_row%C::kBlock == 0 && n_per_row <= 65536);
     if (max_rows < 1 || nrows < 1) return 0;
     const int n = (int)n_per_row;
     const size_t row_size = ggml_row_size(C::type, n_per_row);
     const auto & L = C::labels();
     NTTensor<C> T(n, imatrix);
-    const int64_t R = std::min<int64_t>(max_rows, nrows);
+    const int64_t R = std::min<int64_t>(max_rows, nrows), H = nrows <= R ? (R + 1)/2 : R/2;
+    if (H < 1) return 0;
     std::vector<typename C::EncState> st(R);
     std::vector<float> xs(R*n), ws(R*n), xn(R*n), ww(R*n);
     std::vector<uint8_t> sym(R*n);
     nthread = std::max(1, nthread);
-    for (int64_t r0 = 0; r0 < nrows; r0 += R) {
-        const int64_t nr = std::min(R, nrows - r0);
-        nt_parallel(nr, nthread, [&] (int64_t i) {
+    const int64_t ngroup = (nrows + H - 1)/H;
+    struct Job { int64_t group; int pass; };
+    std::deque<Job> inflight;
+    auto rows_of = [&] (int64_t j) { return std::min(H, nrows - j*H); };
+    auto prepare = [&] (int64_t j) {
+        const int64_t b0 = (j%2)*H;
+        nt_parallel(rows_of(j), nthread, [&] (int64_t k) {
             thread_local std::vector<float> h, w;
             h.resize(n); w.resize(n);
-            T.prepare(src + (r0 + i)*n, h.data(), w.data(), xs.data() + i*n, ws.data() + i*n);
+            const int64_t i = b0 + k;
+            T.prepare(src + (j*H + k)*n, h.data(), w.data(), xs.data() + i*n, ws.data() + i*n);
             C::enc_init(L, xs.data() + i*n, ws.data() + i*n, n, st[i]);
         });
-        for (int pass = 0; pass < 2; ++pass) {
-            nt_parallel(nr, nthread, [&] (int64_t i) {
-                C::enc_targets(st[i], xs.data() + i*n, ws.data() + i*n, n, xn.data() + i*n, ww.data() + i*n);
-            });
-            if (search(ctx, xn.data(), ww.data(), (int)nr, n, sym.data()) != 0) return 0;
-            nt_parallel(nr, nthread, [&] (int64_t i) {
-                C::enc_finish(L, xs.data() + i*n, ws.data() + i*n, n, sym.data() + i*n, st[i]);
-            });
-        }
-        nt_parallel(nr, nthread, [&] (int64_t i) {
-            C::pack(n, st[i].d_best, st[i].q_best.data(), C::best(st[i]), (uint8_t *)dst + (r0 + i)*row_size);
+    };
+    auto launch = [&] (int64_t j, int pass) {
+        const int64_t b0 = (j%2)*H, nr = rows_of(j);
+        nt_parallel(nr, nthread, [&] (int64_t k) {
+            const int64_t i = b0 + k;
+            C::enc_targets(st[i], xs.data() + i*n, ws.data() + i*n, n, xn.data() + i*n, ww.data() + i*n);
         });
+        inflight.push_back({j, pass});
+        return search(ctx, (int)(j%2), (int)b0, xn.data() + b0*n, ww.data() + b0*n, (int)nr, n, sym.data() + b0*n);
+    };
+    for (int64_t j = 0; j < std::min<int64_t>(2, ngroup); ++j) {
+        prepare(j);
+        if (launch(j, 0) != 0) return 0;
+    }
+    int64_t next = std::min<int64_t>(2, ngroup);
+    while (!inflight.empty()) {
+        const Job job = inflight.front();
+        inflight.pop_front();
+        const int64_t j = job.group, b0 = (j%2)*H, nr = rows_of(j);
+        if (wait(ctx, (int)(j%2)) != 0) return 0;
+        nt_parallel(nr, nthread, [&] (int64_t k) {
+            const int64_t i = b0 + k;
+            C::enc_finish(L, xs.data() + i*n, ws.data() + i*n, n, sym.data() + i*n, st[i]);
+        });
+        if (job.pass == 0) {
+            if (launch(j, 1) != 0) return 0;
+            continue;
+        }
+        nt_parallel(nr, nthread, [&] (int64_t k) {
+            const int64_t i = b0 + k;
+            C::pack(n, st[i].d_best, st[i].q_best.data(), C::best(st[i]), (uint8_t *)dst + (j*H + k)*row_size);
+        });
+        if (next < ngroup) {
+            prepare(next);
+            if (launch(next, 0) != 0) return 0;
+            ++next;
+        }
     }
     return nrows*row_size;
 }
@@ -12855,8 +12887,8 @@ size_t quantize_iq4_nt(const float * src, void * dst, int64_t nrows, int64_t n_p
 }
 
 size_t iqk_quantize_iq4_nt_batched(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
-        iqk_nt_search_t search, void * ctx, int max_rows, int nthread) {
-    return nt_quantize_batched<Nt4Codec>(src, dst, nrows, n_per_row, imatrix, search, ctx, max_rows, nthread);
+        iqk_nt_search_t search, iqk_nt_wait_t wait, void * ctx, int max_rows, int nthread) {
+    return nt_quantize_batched<Nt4Codec>(src, dst, nrows, n_per_row, imatrix, search, wait, ctx, max_rows, nthread);
 }
 
 const int8_t * iqk_nt4_label_table(void) {
@@ -12946,8 +12978,8 @@ void vec_dot_iq4_nt_q8_k128(int n, float * s, size_t bs, const void * vx, size_t
 }
 
 size_t iqk_quantize_iq3_nt_batched(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
-        iqk_nt_search_t search, void * ctx, int max_rows, int nthread) {
-    return nt_quantize_batched<Nt3Codec>(src, dst, nrows, n_per_row, imatrix, search, ctx, max_rows, nthread);
+        iqk_nt_search_t search, iqk_nt_wait_t wait, void * ctx, int max_rows, int nthread) {
+    return nt_quantize_batched<Nt3Codec>(src, dst, nrows, n_per_row, imatrix, search, wait, ctx, max_rows, nthread);
 }
 
 const int8_t * iqk_nt3_label_table(void) {
