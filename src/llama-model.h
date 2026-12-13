@@ -750,6 +750,8 @@ struct llama_model {
     // Set by llm_apply_khad_pretransform once H is folded into wv_b/kv_b_pp.
     bool khad_pretransformed = false;
 
+    bool up_gate_repacked = false;
+
     ~llama_model();
 
     size_t max_nodes(int n_tokens) const {

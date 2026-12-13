@@ -10080,10 +10080,11 @@ void llama_free_model(struct llama_model * model) {
 }
 
 static void llama_repack_up_gate_exps(llama_context & lctx) {
-    if (lctx.cparams.mtp_op_type != MTP_OP_NONE) {
+    auto & model = const_cast<llama_model &>(lctx.model);
+    if (model.up_gate_repacked) {
         return;
     }
-    auto & model = lctx.model;
+    model.up_gate_repacked = true;
     bool needs_repack = false;
     for (auto & l : model.layers) {
         if (l.ffn_up_gate_exps && l.ffn_up_exps && l.ffn_gate_exps &&
