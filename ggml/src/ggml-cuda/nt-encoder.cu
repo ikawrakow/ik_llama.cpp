@@ -117,11 +117,9 @@ static __global__ void __launch_bounds__(512, 1) nt3_forward(const float * __res
     const int row = blockIdx.x, r = threadIdx.x;
     const float * x = xn + (size_t)row*n, * w = ww + (size_t)row*n;
     uint32_t * bpr = bp + (size_t)row*n*kNt3Threads;
-    float L[8][8];
+    float L[8];
 #pragma unroll
-    for (int s0 = 0; s0 < 8; ++s0)
-#pragma unroll
-        for (int z = 0; z < 8; ++z) L[s0][z] = lab[(s0*512 + r)*8 + z];
+    for (int u = 0; u < 8; ++u) L[u] = lab[r*8 + u];
 #pragma unroll
     for (int s0 = 0; s0 < 8; ++s0) cost[0][s0*512 + r] = 1e30f;
     if (r == 0) cost[0][0] = 0.f;
@@ -129,10 +127,15 @@ static __global__ void __launch_bounds__(512, 1) nt3_forward(const float * __res
     int cur = 0;
     for (int t = 0; t < n; ++t) {
         const float xv = x[t], wv = w[t];
-        float old[8];
+        float old[8], dd[8];
         {
             const float4 a = *reinterpret_cast<const float4 *>(&cost[cur][r*8]), b = *reinterpret_cast<const float4 *>(&cost[cur][r*8 + 4]);
             old[0] = a.x; old[1] = a.y; old[2] = a.z; old[3] = a.w; old[4] = b.x; old[5] = b.y; old[6] = b.z; old[7] = b.w;
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const float d = __fsub_rn(xv, L[u]);
+            dd[u] = __fmul_rn(d, d);
         }
         uint32_t word = 0;
         float mine = 3.4e38f;
@@ -141,8 +144,7 @@ static __global__ void __launch_bounds__(512, 1) nt3_forward(const float * __res
             float best = 3e38f; uint32_t arg = 0;
 #pragma unroll
             for (int z = 0; z < 8; ++z) {
-                const float d = __fsub_rn(xv, L[s0][z]);
-                const float e = __fmaf_rn(__fmul_rn(d, d), wv, old[z]);
+                const float e = __fmaf_rn(dd[(s0 + z) & 7], wv, old[z]);
                 if (e < best) { best = e; arg = z; }
             }
             cost[cur ^ 1][s0*512 + r] = best;
@@ -184,8 +186,8 @@ static __global__ void nt3_backtrack(const uint32_t * __restrict__ bp, const int
 
 static bool nt3_lab(std::vector<float> & t) {
     const int8_t * l8 = iqk_nt3_label_table();
-    t.resize(32768);
-    for (int i = 0; i < 32768; ++i) t[i] = (float)l8[i];
+    t.resize(4096);
+    for (int i = 0; i < 4096; ++i) t[i] = (float)l8[i];
     return true;
 }
 
