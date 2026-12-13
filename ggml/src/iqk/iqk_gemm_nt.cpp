@@ -423,8 +423,17 @@ void mul_mat_iq4_nt_q8_k128(int n, const void * vx, size_t bx, const DataInfo& i
     float * dy = buffer.data(), * fy = dy + nrc_y*nb;
     for (int iy = 0; iy < nrc_y; ++iy) for (int ib = 0; ib < nb; ++ib) dy[iy*nb + ib] = y[iy][ib].d;
 
-    const iqk_nt4::LabelsAvx2 L;
+#ifdef HAVE_VNNI256
+    constexpr int kOff = iqk_nt4::kTableMax;
+    const iqk_nt4::LabelsAvx2 L(kOff);
+    thread_local std::vector<int32_t> bbuf;
+    if ((int)bbuf.size() < nrc_y*nb) bbuf.resize(nrc_y*nb);
+    int32_t * bias = bbuf.data();
+    for (int iy = 0; iy < nrc_y; ++iy) for (int ib = 0; ib < nb; ++ib) bias[iy*nb + ib] = -(4*kOff)*y[iy][ib].s;
+#else
+    const iqk_nt4::LabelsAvx2 L(0);
     const __m256i ones = _mm256_set1_epi16(1);
+#endif
 
     for (int ix = 0; ix < nrc_x; ++ix) {
         const auto r = iqk_nt4::row_view((const char *)vx + ix*bx, n);
@@ -446,16 +455,26 @@ void mul_mat_iq4_nt_q8_k128(int n, const void * vx, size_t bx, const DataInfo& i
         for (int iy = 0; iy < nrc_y; ++iy) accf[iy] = _mm256_setzero_ps();
         const uint8_t * qs = r.qs;
         for (int ib = 0; ib < nb; ++ib) {
-            __m256i v[4], a[4];
+            __m256i v[4];
             L.labels(qs, v); qs += 64;
+#ifndef HAVE_VNNI256
+            __m256i a[4];
             for (int k = 0; k < 4; ++k) a[k] = _mm256_abs_epi8(v[k]);
+#endif
             for (int iy = 0; iy < nrc_y; ++iy) {
                 const int8_t * yq = y[iy][ib].qs;
+#ifdef HAVE_VNNI256
+                __m256i sum = _mm256_zextsi128_si256(_mm_cvtsi32_si128(bias[iy*nb + ib]));
+                for (int k = 0; k < 4; ++k) {
+                    sum = ggml_mm256_dpbusd_epi32(sum, v[k], _mm256_loadu_si256((const __m256i *)(yq + 32*k)));
+                }
+#else
                 __m256i sum = _mm256_setzero_si256();
                 for (int k = 0; k < 4; ++k) {
                     const __m256i yk = _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(yq + 32*k)), v[k]);
                     sum = _mm256_add_epi32(sum, _mm256_madd_epi16(ones, _mm256_maddubs_epi16(a[k], yk)));
                 }
+#endif
                 accf[iy] = _mm256_fmadd_ps(_mm256_set1_ps(fy[iy*nb + ib]), _mm256_cvtepi32_ps(sum), accf[iy]);
             }
         }
@@ -476,8 +495,17 @@ void mul_mat_iq3_nt_q8_k128(int n, const void * vx, size_t bx, const DataInfo& i
     float * dy = buffer.data(), * fy = dy + nrc_y*nb;
     for (int iy = 0; iy < nrc_y; ++iy) for (int ib = 0; ib < nb; ++ib) dy[iy*nb + ib] = y[iy][ib].d;
 
-    const iqk_nt3::LabelsAvx2 L;
+#ifdef HAVE_VNNI256
+    constexpr int kOff = iqk_nt3::kTableMax;
+    const iqk_nt3::LabelsAvx2 L(kOff);
+    thread_local std::vector<int32_t> bbuf;
+    if ((int)bbuf.size() < nrc_y*nb) bbuf.resize(nrc_y*nb);
+    int32_t * bias = bbuf.data();
+    for (int iy = 0; iy < nrc_y; ++iy) for (int ib = 0; ib < nb; ++ib) bias[iy*nb + ib] = -(iqk_nt3::kLookups*kOff)*y[iy][ib].s;
+#else
+    const iqk_nt3::LabelsAvx2 L(0);
     const __m256i ones = _mm256_set1_epi16(1);
+#endif
 
     constexpr int kPf = 16;
     for (int ix = 0; ix < nrc_x; ++ix) {
@@ -510,20 +538,70 @@ void mul_mat_iq3_nt_q8_k128(int n, const void * vx, size_t bx, const DataInfo& i
                 _mm_prefetch((const char *)(r.lo + 32*(ib + kPf)), _MM_HINT_T0);
                 _mm_prefetch((const char *)(r.hi + 16*(ib + kPf)), _MM_HINT_T0);
             }
-            __m256i v[4], a[4];
+            __m256i v[4];
             L.labels(r.lo, r.hi, ib, S, v);
+#ifndef HAVE_VNNI256
+            __m256i a[4];
             for (int k = 0; k < 4; ++k) a[k] = _mm256_abs_epi8(v[k]);
+#endif
             for (int iy = 0; iy < nrc_y; ++iy) {
                 const int8_t * yq = y[iy][ib].qs;
+#ifdef HAVE_VNNI256
+                __m256i sum = _mm256_zextsi128_si256(_mm_cvtsi32_si128(bias[iy*nb + ib]));
+                for (int k = 0; k < 4; ++k) {
+                    sum = ggml_mm256_dpbusd_epi32(sum, v[k], _mm256_loadu_si256((const __m256i *)(yq + 32*k)));
+                }
+#else
                 __m256i sum = _mm256_setzero_si256();
                 for (int k = 0; k < 4; ++k) {
                     const __m256i yk = _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(yq + 32*k)), v[k]);
                     sum = _mm256_add_epi32(sum, _mm256_madd_epi16(ones, _mm256_maddubs_epi16(a[k], yk)));
                 }
+#endif
                 accf[iy] = _mm256_fmadd_ps(_mm256_set1_ps(fy[iy*nb + ib]), _mm256_cvtepi32_ps(sum), accf[iy]);
             }
         }
         for (int iy = 0; iy < nrc_y; ++iy) nt_store(info, ix, iy, hsum_float_8(accf[iy]));
+    }
+}
+
+template <int nrc_y, int h>
+inline void nt_r16_accumulate(const block_q8_k128_r16 * iq, const block_q8_K128 * const * y,
+                              int ibl0, int ibl1, __m256 (&acc)[nrc_y]) {
+    constexpr int kStride = 32*h;
+#ifndef HAVE_VNNI256
+    const __m256i flip = _mm256_set1_epi8(-128);
+    const __m256i ones = _mm256_set1_epi16(1);
+#endif
+    for (int ibl = ibl0; ibl < ibl1; ++ibl) {
+        const int8_t * qs = iq[ibl].qs + kStride;
+        __m256i sum[nrc_y];
+#ifdef HAVE_VNNI256
+        for (int iy = 0; iy < nrc_y; ++iy) sum[iy] = _mm256_set1_epi32(-128*y[iy][ibl].s);
+#else
+        for (int iy = 0; iy < nrc_y; ++iy) sum[iy] = _mm256_setzero_si256();
+#endif
+        for (int j = 0; j < 32; ++j) {
+#ifdef HAVE_VNNI256
+            // r16 stores q ^ 0x80, i.e. unsigned q + 128: feed VNNI directly.
+            const __m256i q = _mm256_loadu_si256((const __m256i *)(qs + 64*j));
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                const __m256i yj = _mm256_set1_epi32(*(const int32_t *)(y[iy][ibl].qs + 4*j));
+                sum[iy] = ggml_mm256_dpbusd_epi32(sum[iy], q, yj);
+            }
+#else
+            const __m256i q = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs + 64*j)), flip);
+            const __m256i a = _mm256_abs_epi8(q);
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                const __m256i yj = _mm256_set1_epi32(*(const int32_t *)(y[iy][ibl].qs + 4*j));
+                sum[iy] = _mm256_add_epi32(sum[iy], _mm256_madd_epi16(ones, _mm256_maddubs_epi16(a, _mm256_sign_epi8(yj, q))));
+            }
+#endif
+        }
+        const __m256 d = _mm256_loadu_ps(iq[ibl].d + 8*h);
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            acc[iy] = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(y[iy][ibl].d)), _mm256_cvtepi32_ps(sum[iy]), acc[iy]);
+        }
     }
 }
 
@@ -534,31 +612,20 @@ void mul_mat_q8_k128_r16_q8_k128(int n, const void * vx, size_t bx, const DataIn
     const block_q8_K128 * y[nrc_y];
     for (int iy = 0; iy < nrc_y; ++iy) y[iy] = (const block_q8_K128 *)info.src1_row(iy);
     const int nbl = n/128;
-    const __m256i flip = _mm256_set1_epi8(-128);
-    const __m256i ones = _mm256_set1_epi16(1);
+    // Consume h = 0 and h = 1 on the same blocks while they are in L1D.
+    constexpr int kTile = 8;
     for (int ix = 0; ix < nrc_x; ix += 16) {
         const block_q8_k128_r16 * iq = (const block_q8_k128_r16 *)((const char *)vx + ix*bx);
-        for (int h = 0; h < 2; ++h) {
-            __m256 acc[nrc_y];
-            for (int iy = 0; iy < nrc_y; ++iy) acc[iy] = _mm256_setzero_ps();
-            for (int ibl = 0; ibl < nbl; ++ibl) {
-                const int8_t * qs = iq[ibl].qs + 32*h;
-                __m256i sum[nrc_y];
-                for (int iy = 0; iy < nrc_y; ++iy) sum[iy] = _mm256_setzero_si256();
-                for (int j = 0; j < 32; ++j) {
-                    const __m256i q = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs + 64*j)), flip);
-                    const __m256i a = _mm256_abs_epi8(q);
-                    for (int iy = 0; iy < nrc_y; ++iy) {
-                        const __m256i yj = _mm256_set1_epi32(*(const int32_t *)(y[iy][ibl].qs + 4*j));
-                        sum[iy] = _mm256_add_epi32(sum[iy], _mm256_madd_epi16(ones, _mm256_maddubs_epi16(a, _mm256_sign_epi8(yj, q))));
-                    }
-                }
-                const __m256 d = _mm256_loadu_ps(iq[ibl].d + 8*h);
-                for (int iy = 0; iy < nrc_y; ++iy) {
-                    acc[iy] = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(y[iy][ibl].d)), _mm256_cvtepi32_ps(sum[iy]), acc[iy]);
-                }
-            }
-            for (int iy = 0; iy < nrc_y; ++iy) nt_store(info, ix + 8*h, iy, acc[iy]);
+        __m256 acc0[nrc_y], acc1[nrc_y];
+        for (int iy = 0; iy < nrc_y; ++iy) acc0[iy] = acc1[iy] = _mm256_setzero_ps();
+        for (int ibl0 = 0; ibl0 < nbl; ibl0 += kTile) {
+            const int ibl1 = ibl0 + kTile < nbl ? ibl0 + kTile : nbl;
+            nt_r16_accumulate<nrc_y, 0>(iq, y, ibl0, ibl1, acc0);
+            nt_r16_accumulate<nrc_y, 1>(iq, y, ibl0, ibl1, acc1);
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            nt_store(info, ix + 0, iy, acc0[iy]);
+            nt_store(info, ix + 8, iy, acc1[iy]);
         }
     }
 }
@@ -607,7 +674,7 @@ bool iqk_convert_nt4_q8_k128_r16(int n, const void * vx, size_t bx, void * vy, i
     GGML_ASSERT(nrc_x%16 == 0);
     const int nb = n/iqk_nt4::kBlock;
     block_q8_k128_r16 * y = (block_q8_k128_r16 *)vy;
-    const iqk_nt4::LabelsAvx2 L;
+    const iqk_nt4::LabelsAvx2 L(0);
     __m256i v[16][4], r[8];
     iqk_nt4::RowView rv[16];
     for (int ix = 0; ix < nrc_x; ix += 16) {
@@ -634,7 +701,7 @@ bool iqk_convert_nt3_q8_k128_r16(int n, const void * vx, size_t bx, void * vy, i
     GGML_ASSERT(nrc_x%16 == 0);
     const int nb = n/iqk_nt3::kBlock;
     block_q8_k128_r16 * y = (block_q8_k128_r16 *)vy;
-    const iqk_nt3::LabelsAvx2 L;
+    const iqk_nt3::LabelsAvx2 L(0);
     __m256i v[16][4], S[16][4], r[8];
     iqk_nt3::RowView rv[16];
     for (int ix = 0; ix < nrc_x; ix += 16) {

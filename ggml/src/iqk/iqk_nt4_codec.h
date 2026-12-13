@@ -100,10 +100,10 @@ struct LabelsAvx512 {
 #ifdef __AVX2__
 struct LabelsAvx2 {
     __m256i t[4], m4;
-    LabelsAvx2() {
+    explicit LabelsAvx2(int off) {
         for (int k = 0; k < 4; ++k) {
             int8_t tb[16];
-            for (int i = 0; i < 16; ++i) tb[i] = table16(k, i);
+            for (int i = 0; i < 16; ++i) tb[i] = (int8_t)(table16(k, i) + off);
             t[k] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)tb));
         }
         m4 = _mm256_set1_epi8(0x0f);
