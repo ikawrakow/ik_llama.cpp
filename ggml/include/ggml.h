@@ -869,10 +869,14 @@ extern "C" {
 
         void * extra; // extra things e.g. for ggml-cuda.cu
 
+#ifdef GGML_NUMA_SHARD
         // --numa shard: per-node copies of this tensor's data, NULL for most tensors
         void * data_numa;
 
         char padding[8];
+#else
+        // char padding[4];
+#endif
     };
 
     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
@@ -957,7 +961,9 @@ extern "C" {
         GGML_NUMA_STRATEGY_ISOLATE    = 2,
         GGML_NUMA_STRATEGY_NUMACTL    = 3,
         GGML_NUMA_STRATEGY_MIRROR     = 4,
+#ifdef GGML_NUMA_SHARD
         GGML_NUMA_STRATEGY_SHARD      = 5,
+#endif
         GGML_NUMA_STRATEGY_COUNT
     };
 

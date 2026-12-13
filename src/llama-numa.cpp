@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: MIT
 //
 
+
+#ifdef GGML_NUMA_SHARD
 #include "llama-numa.h"
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -1354,3 +1356,5 @@ bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache, const llama_hparams
         throw;
     }
 }
+
+#endif // GGML_NUMA_SHARD

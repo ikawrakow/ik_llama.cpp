@@ -7,6 +7,8 @@
 
 #pragma once
 
+#ifdef GGML_NUMA_SHARD
+
 #include "ggml.h"
 
 // NUMA shard extension API. Include this header directly where needed.
@@ -62,3 +64,5 @@ GGML_API void     ggml_numa_tensor_resync(struct ggml_tensor * tensor);
 #ifdef __cplusplus
 }
 #endif
+
+#endif // GGML_NUMA_SHARD

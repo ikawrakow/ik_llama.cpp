@@ -2303,6 +2303,7 @@ bool iqk_fused_delta_net(int head_dim, int n_heads, int gqa_ratio, int repeat_ty
     return true;
 }
 
+#ifdef GGML_NUMA_SHARD
 bool iqk_fused_delta_net_thread_heads(int head_dim, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1) {
     if (nth <= 0 || ith0 < 0 || ith1 < ith0 || ith1 > nth || n_heads <= 0 || !h0 || !h1) {
         return false;
@@ -2320,6 +2321,7 @@ bool iqk_fused_delta_net_thread_heads(int head_dim, int n_heads, int ith0, int i
     return true;
 }
 
+#endif
 namespace {
 constexpr int k_indexer_chunks = 64;
 constexpr int k_n_bucket = 64;
@@ -3059,6 +3061,7 @@ bool iqk_fused_delta_net(int, int, int, int, int, int,
     return false;
 }
 
+#ifdef GGML_NUMA_SHARD
 bool iqk_fused_delta_net_thread_heads(int, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1) {
     // ggml fallback: whole-head split
     if (nth <= 0 || ith0 < 0 || ith1 < ith0 || ith1 > nth || n_heads <= 0 || !h0 || !h1) {
@@ -3070,6 +3073,7 @@ bool iqk_fused_delta_net_thread_heads(int, int n_heads, int ith0, int ith1, int 
     return true;
 }
 
+#endif
 bool iqk_indexer_topk(struct ggml_tensor *, void *, barrier_t, void *, int, int) {
     return false;
 }

@@ -96,6 +96,7 @@ option(GGML_LSX         "ggml: enable lsx"              ON)
 option(GGML_SVE         "ggml: enable SVE"              OFF)
 option(GGML_NCCL        "ggml: enable NCCL"             ON)
 option(GGML_EXPERT_CHUNKING "ggml: enable expert chunking" ON)
+option(GGML_NUMA_SHARD "ggml: enable NUMA weight sharding" OFF)
 
 option(GGML_USE_I32GATHER    "ggml: prefer ZMM gather instructions" OFF)
 option(GGML_CPU_INTEL_CLIENT "ggml: build for Intel Client CPUs"    OFF)
@@ -220,7 +221,6 @@ include(CMakePackageConfigHelpers)
 # all public headers
 set(GGML_PUBLIC_HEADERS
     include/ggml.h
-    include/ggml-numa.h
     include/ggml-alloc.h
     include/ggml-backend.h
     include/ggml-cann.h
@@ -231,6 +231,10 @@ set(GGML_PUBLIC_HEADERS
     src/ggml-rpc-transport.h
     include/ggml-sycl.h
     include/ggml-vulkan.h)
+
+if (GGML_NUMA_SHARD)
+    list(APPEND GGML_PUBLIC_HEADERS include/ggml-numa.h)
+endif()
 
 set_target_properties(ggml PROPERTIES PUBLIC_HEADER "${GGML_PUBLIC_HEADERS}")
 #if (GGML_METAL)

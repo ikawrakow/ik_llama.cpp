@@ -10,7 +10,9 @@
 #endif
 
 #include "common.h"
+#ifdef GGML_NUMA_SHARD
 #include "ggml-numa.h"
+#endif
 // Change JSON_ASSERT from assert() to GGML_ASSERT:
 #define JSON_ASSERT GGML_ASSERT
 #include "llama-vocab.h"
@@ -2634,7 +2636,9 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         /**/ if (value == "distribute" || value == "") { params.numa = GGML_NUMA_STRATEGY_DISTRIBUTE; }
         else if (value == "isolate") { params.numa = GGML_NUMA_STRATEGY_ISOLATE; }
         else if (value == "numactl") { params.numa = GGML_NUMA_STRATEGY_NUMACTL; }
+#ifdef GGML_NUMA_SHARD
         else if (value == "shard")  { params.numa = GGML_NUMA_STRATEGY_SHARD; }
+#endif
         else { invalid_param = true; }
         return true;
     }
@@ -3720,8 +3724,10 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                                         "  - distribute: spread execution evenly over all nodes\n"
                                                                         "  - isolate: only spawn threads on CPUs on the node that execution started on\n"
                                                                         "  - numactl: use the CPU map provided by numactl\n"
+#ifdef GGML_NUMA_SHARD
                                                                         "  - shard: split the large weights by rows between two NUMA nodes, each node computing its own\n"
                                                                         "           rows from local memory; small weights and the KV cache are copied to both. implies --no-mmap\n"
+#endif
                                                                         "if run without this previously, it is recommended to drop the system page cache before using this\n"
                                                                         "see https://github.com/ggerganov/llama.cpp/issues/1437" });
 
@@ -4519,11 +4525,13 @@ void fp8_auto_warning(const llama_model * model, llama_fp8_precision precision) 
 
 struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
     llama_init_result iparams;
+#ifdef GGML_NUMA_SHARD
 
     if (params.numa == GGML_NUMA_STRATEGY_SHARD && ggml_numa_node_count() != 2) {
         fprintf(stderr, "%s: --numa shard supports exactly 2 NUMA nodes (found %d)\n", __func__, ggml_numa_node_count());
         return iparams;
     }
+#endif
 
     auto mparams = common_model_params_to_llama(params);
 

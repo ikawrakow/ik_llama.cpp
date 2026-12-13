@@ -4,6 +4,8 @@
 // MIT license
 // SPDX-License-Identifier: MIT
 //
+
+#ifdef GGML_NUMA_SHARD
 #include "ggml-numa-impl.h"
 #include "ggml-impl.h"
 
@@ -472,3 +474,4 @@ void ggml_numa_shard_check_graph(const struct ggml_cgraph * cgraph) {
     }
 }
 
+#endif // GGML_NUMA_SHARD

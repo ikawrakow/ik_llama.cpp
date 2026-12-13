@@ -6,6 +6,8 @@
 //
 #pragma once
 
+#ifdef GGML_NUMA_SHARD
+
 #include "ggml-numa.h"
 
 // Implementation details shared by ggml.c and ggml-numa.c. Not part of the installed API.
@@ -48,3 +50,5 @@ void ggml_numa_replicate_kv_write(struct ggml_tensor * dst, int ith, int nth);
 #ifdef __cplusplus
 }
 #endif
+
+#endif // GGML_NUMA_SHARD

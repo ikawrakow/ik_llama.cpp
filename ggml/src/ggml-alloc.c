@@ -1,7 +1,9 @@
 #include "ggml-alloc.h"
 #include "ggml-backend-impl.h"
 #include "ggml.h"
+#ifdef GGML_NUMA_SHARD
 #include "ggml-numa.h"
+#endif
 #include "ggml-impl.h"
 #include <assert.h>
 #include <limits.h>
@@ -777,12 +779,14 @@ bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, c
                 return false;
             }
             ggml_backend_buffer_set_usage(galloc->buffers[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+#ifdef GGML_NUMA_SHARD
             if (ggml_backend_buffer_is_host(galloc->buffers[i])) {
                 // --numa shard: both nodes' threads use compute buffers, so a 2 MiB page placed by its first
                 // toucher would serve both nodes (prefill measured 6-10% slower); 4 KiB pages are placed per part
                 ggml_numa_advise_huge_pages(ggml_backend_buffer_get_base(galloc->buffers[i]),
                         ggml_backend_buffer_get_size(galloc->buffers[i]), false);
             }
+#endif
         }
     }
 

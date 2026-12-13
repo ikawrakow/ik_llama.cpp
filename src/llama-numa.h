@@ -7,6 +7,8 @@
 
 #pragma once
 
+#ifdef GGML_NUMA_SHARD
+
 #include "llama-context.h"
 
 // Internal NUMA placement helpers. Public llama API remains in llama.h.
@@ -34,3 +36,5 @@ void llama_per_step_numa_report(const llama_ckpt_numa_plan & plan);
 bool llama_numa_place_weights(const llama_model & model);
 void llama_numa_preplace_kv(struct llama_kv_cache & cache, const llama_hparams & hparams, ggml_backend_buffer_t buf);
 bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache, const llama_hparams & hparams);
+
+#endif // GGML_NUMA_SHARD

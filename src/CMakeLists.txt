@@ -40,8 +40,6 @@ endif()
 add_library(llama
             ../include/llama.h
             llama.cpp
-            llama-numa.h
-            llama-numa.cpp
             llama-spec-features.cpp
             llama-spec-features-dflash.cpp
             llama-dflash.cpp
@@ -154,6 +152,10 @@ add_library(llama
             graphs/build_smollm3.cpp
             graphs/build_spark2_5.cpp
             )
+
+if (GGML_NUMA_SHARD)
+    target_sources(llama PRIVATE llama-numa.h llama-numa.cpp)
+endif()
 
 target_include_directories(llama PUBLIC . ../include)
 target_include_directories(llama PRIVATE ../ggml/src)
