@@ -88,6 +88,28 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
         },
     },
     {
+        LLM_ARCH_DORY,
+        {
+            { LLM_TENSOR_TOKEN_EMBD,      "token_embd" },
+            { LLM_TENSOR_OUTPUT,          "output" },
+            { LLM_TENSOR_OUTPUT_SCALE,    "output_scale" },
+            // even physical modules are attention, odd ones are MLP
+            { LLM_TENSOR_ATTN_Q,          "blk.%d.attn_q" },
+            { LLM_TENSOR_ATTN_K,          "blk.%d.attn_k" },
+            { LLM_TENSOR_ATTN_V,          "blk.%d.attn_v" },
+            { LLM_TENSOR_ATTN_OUT,        "blk.%d.attn_output" },
+            { LLM_TENSOR_ATTN_GATE,       "blk.%d.attn_gate" },
+            { LLM_TENSOR_ATTN_QK_SCALE,   "blk.%d.attn_qk_scale" },
+            { LLM_TENSOR_ATTN_GATE_SCALE, "blk.%d.attn_gate_scale" },
+            { LLM_TENSOR_FFN_GATE,        "blk.%d.ffn_gate" },
+            { LLM_TENSOR_FFN_UP,          "blk.%d.ffn_up" },
+            { LLM_TENSOR_FFN_DOWN,        "blk.%d.ffn_down" },
+            { LLM_TENSOR_FFN_GATE_SCALE,  "blk.%d.ffn_gate_scale" },
+            { LLM_TENSOR_FFN_UP_SCALE,    "blk.%d.ffn_up_scale" },
+            { LLM_TENSOR_RESIDUAL_ALPHA,  "blk.%d.residual_alpha" },
+        },
+    },
+    {
         LLM_ARCH_INKLING2_LOOP,
         {
             { LLM_TENSOR_TOKEN_EMBD,          "token_embd" },
@@ -3432,7 +3454,9 @@ size_t llama_model::cache_size(int il, ggml_type type_k, ggml_type type_v, ggml_
     // pooled key per block of `ratio` cells
     if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0 && hparams.is_qsa(il)) {
         const uint32_t ratio = hparams.dsv4_compress_ratios[il];
-        k_size += ggml_row_size(idx_type_k, hparams.indexer_head_size) * (rows + (rows + ratio - 1)/ratio);
+        const uint32_t pool_rows = n_seq_max > 1
+                ? GGML_PAD((rows/ratio + 1)*n_seq_max, 32) : (rows + ratio - 1)/ratio;
+        k_size += ggml_row_size(idx_type_k, hparams.indexer_head_size) * (rows + pool_rows);
     }
     // a PLE layer that is not recurrent still gets a state row for its convolution history
     if (hparams.n_embd_ple_conv(il) > 0) {

@@ -200,6 +200,7 @@ llama_build_and_test(test-json-partial.cpp )
 llama_build_and_test(test-cpu-affinity.cpp )
 llama_build_and_test(test-nanbeige-loop.cpp )
 llama_build_and_test(test-sensenova-loop.cpp )
+llama_build_and_test(test-dory-loop.cpp )
 #llama_build_and_test(test-log.cpp)
 llama_build_and_test(
     test-peg-parser.cpp
@@ -238,3 +239,12 @@ target_include_directories(test-moe-cache-shares PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/ggml/include)
 add_test(NAME test-moe-cache-shares COMMAND $<TARGET_FILE:test-moe-cache-shares>)
+
+if (GGML_CUDA)
+    # DeepSeek-V4 router fusion (-cuda dsv4-router=1) vs CPU and vs the unfused CUDA path
+    add_executable(test-cuda-router-fusion test-cuda-router-fusion.cpp)
+    target_link_libraries(test-cuda-router-fusion PRIVATE ggml)
+endif()
+
+# DeepSeek-V4 HC pre-mix chain (-cuda dsv4-hc, on by default): CUDA vs CPU, fused epilogue bitwise vs the two-kernel path (needs a GPU)
+llama_build(test-hc-epilogue.cpp)

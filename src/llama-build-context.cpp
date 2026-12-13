@@ -148,6 +148,8 @@ void llm_build_context::init() {
         lctx.inp_kpool_bias      = nullptr;
         lctx.inp_kpool_tail      = nullptr;
         lctx.inp_kpool_ape_slots = nullptr;
+        lctx.inp_kpool_win_cells = nullptr;
+        lctx.inp_kpool_win_pools = nullptr;
         lctx.inp_msa_cells       = nullptr;
         lctx.inp_msa_bias        = nullptr;
         lctx.inp_mtp_carry     = nullptr;
@@ -1359,8 +1361,13 @@ ggml_tensor * llm_build_context::llm_build_lora_mm_id(
     }
     struct ggml_tensor * res = ggml_mul_mat_id(ctx0, cache_w ? cache_w : w, cur_mm, cache_ids ? cache_ids : ids);
     if (auto ex = llm_nt_exact_cols(ctx0, lctx.model, w); ex.cols) {
-        GGML_ASSERT(!cache_w && !cache_ids && "NT exact columns are not supported with the expert cache");
-        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex.cols, ex.vals, ids);
+        if (cache_w) {
+            GGML_ASSERT(lctx.moe_cache);
+            ex.cols = lctx.moe_cache->get_experts(ex.cols);
+            ex.vals = lctx.moe_cache->get_experts(ex.vals);
+            GGML_ASSERT(ex.cols && ex.vals && "NT exact columns are missing from the expert cache");
+        }
+        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex.cols, ex.vals, cache_ids ? cache_ids : ids);
     }
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
@@ -2002,7 +2009,8 @@ llm_expert_gating_func_type   gating_op,
     }
 
     auto cache_lookup = llama_moe_cache_graph_detail::lookup(ctx, lctx, cb, il, n_tokens,
-            n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps);
+            n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps,
+            /*allow_direct=*/ !(up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b));
     ggml_tensor * cache_ids = cache_lookup.cache_ids;
     ggml_tensor * cached_up_gate = cache_lookup.cached_up_gate;
     ggml_tensor * cached_up = cache_lookup.cached_up;
@@ -2053,13 +2061,22 @@ llm_expert_gating_func_type   gating_op,
         can_use_fmoe = can_use_fmoe && nt_pair && type_op != LLM_FFN_SWIGLU_OAI && !share_ids_ready && lctx.lora_adapters.empty() &&
             !up_gate_exps_b && !up_exps_b && !gate_exps_b;
     }
-    auto nt_attach_exact_cols = [&](ggml_tensor * op) {
+    auto nt_attach_exact_cols = [&](ggml_tensor * op, bool cached) {
         if (!nt_experts) return;
+        auto exact_cols = [&](ggml_tensor * w) {
+            auto ex = llm_nt_exact_cols(ctx, lctx.model, w);
+            if (cached) {
+                ex.cols = lctx.moe_cache->get_experts(ex.cols);
+                ex.vals = lctx.moe_cache->get_experts(ex.vals);
+                GGML_ASSERT(ex.cols && ex.vals && "NT exact columns are missing from the expert cache");
+            }
+            return ex;
+        };
         if (up_gate_exps) {
-            auto ex = llm_nt_exact_cols(ctx, lctx.model, up_gate_exps);
+            auto ex = exact_cols(up_gate_exps);
             ggml_moe_up_gate_set_exact_cols(op, ex.cols, ex.vals, nullptr, nullptr);
         } else {
-            auto exu = llm_nt_exact_cols(ctx, lctx.model, up_exps), exg = llm_nt_exact_cols(ctx, lctx.model, gate_exps);
+            auto exu = exact_cols(up_exps), exg = exact_cols(gate_exps);
             ggml_moe_up_gate_set_exact_cols(op, exu.cols, exu.vals, exg.cols, exg.vals);
         }
     };
@@ -2278,8 +2295,12 @@ llm_expert_gating_func_type   gating_op,
         // (below, once the mixed path is supported), so the scheduler can copy the CPU inputs early
         // and the CPU experts run while the GPU computes the cached ones.
         const bool overlap = cache_lookup.overlap && graph && !gpu_ops.empty();
-        if (overlap) llm_moe_cache_detail::mark_share_split_start(gpu_ops.front());
-        ggml_tensor * experts = overlap ? ggml_add(ctx, gpu_down, cpu_down) : ggml_add(ctx, cpu_down, gpu_down);
+        // Direct ids: the marked GPU lookup already opens the cached-expert split; marking its first op
+        // would split it off again. The GPU side must come first in any case, since the CPU lookup reads a
+        // host map that the GPU lookup's copy writes.
+        const bool direct = cache_lookup.direct;
+        if (overlap && !direct) llm_moe_cache_detail::mark_share_split_start(gpu_ops.front());
+        ggml_tensor * experts = (overlap || direct) ? ggml_add(ctx, gpu_down, cpu_down) : ggml_add(ctx, cpu_down, gpu_down);
         supported &= placement.force_op(gpu_backend, experts, gpu_ops);
 
         if (down_exps_s && !lctx.cparams.fused_mmad) {
@@ -2313,7 +2334,7 @@ llm_expert_gating_func_type   gating_op,
         supported &= placement.force_op(gpu_backend, result, gpu_ops);
         supported &= placement.supports_all(gpu_backend, cpu_backend);
         if (supported) {
-            if (overlap) {
+            if (overlap && !direct) {
                 // CPU map first = split boundary
                 ggml_build_forward_expand(graph, share_cpu_ids);
                 ggml_build_forward_expand(graph, share_gpu_ids);
@@ -2331,6 +2352,14 @@ llm_expert_gating_func_type   gating_op,
             cb(cpu_down, "ffn_moe_down_cpu", il);
             cb(experts, "ffn_moe_down_merged", il);
             cb(result, "ffn_moe_cpu_share_out", il);
+            if (overlap && llm_moe_cache_detail::overlap_extra()) {
+                // Shared expert inside the overlap window: expand the cached GPU experts first (they open the
+                // marked split), then the independent extra work, so both run on the GPU while the CPU
+                // computes its experts. The merge still waits for the CPU result; the caller's add is unchanged.
+                ggml_build_forward_expand(graph, gpu_down);
+                ggml_build_forward_expand(graph, llm_moe_cache_detail::overlap_extra());
+                llm_moe_cache_detail::overlap_extra() = nullptr;
+            }
             return result;
         }
         if (!cache_ids) cached_up_gate = cached_up = cached_gate = cached_down = nullptr;
@@ -2363,7 +2392,7 @@ llm_expert_gating_func_type   gating_op,
         if (lctx.cparams.force_experts_offload_device) {
             par->op_params[11] = lctx.model.default_layer_device[il]+1;
         }
-        nt_attach_exact_cols(par);
+        nt_attach_exact_cols(par, cached_up_gate != nullptr);
     } else {
     if (up_gate_exps) {
         GGML_ASSERT(!cache_ids || cached_up_gate);
@@ -2464,7 +2493,7 @@ llm_expert_gating_func_type   gating_op,
             if (lctx.cparams.force_experts_offload_device) {
                 par->op_params[11] = lctx.model.default_layer_device[il]+1;
             }
-            nt_attach_exact_cols(par);
+            nt_attach_exact_cols(par, cached_up != nullptr);
             up_gate_done = true;
         }
     }
@@ -3691,6 +3720,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         case LLM_ARCH_INKLING2_LOOP:
             {
                 result = llm.build_inkling2_loop();
+            } break;
+        case LLM_ARCH_DORY:
+            {
+                result = llm.build_dory();
             } break;
         case LLM_ARCH_BLOOM:
             {

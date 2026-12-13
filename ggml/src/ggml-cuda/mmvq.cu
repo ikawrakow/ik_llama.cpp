@@ -392,6 +392,38 @@ bool ggml_cuda_op_mul_mat_vec_nt_dual(const ggml_tensor * src0_u, const ggml_ten
     return true;
 }
 
+bool ggml_cuda_op_mul_mat_vec_nt_dual_id(const ggml_tensor * src0_u, const ggml_tensor * src0_g, const ggml_tensor * ids,
+        const char * src1_ddq, int64_t src1_nb2, float * dst_u, float * dst_g, int64_t dst_nb2, int64_t src1_padded_row_size, cudaStream_t stream) {
+    if (src0_u->type != src0_g->type || (src0_u->type != GGML_TYPE_IQ4_NT && src0_u->type != GGML_TYPE_IQ3_NT)) return false;
+    if (!ggml_are_same_shape(src0_u, src0_g) || src0_u->nb[2] != src0_g->nb[2]) return false;
+    mmvq_args args{ src0_u->data,
+                    src0_g->data,
+                    nullptr,
+                    nullptr,
+                    src1_ddq,
+                    dst_u,
+                    (const char *)ids->data,
+                    int(src0_u->ne[0]),
+                    int(src0_u->ne[1]),
+                    int(src1_padded_row_size),
+                    1,
+                    int(src0_u->ne[1]),
+                    int(ids->ne[0]),
+                    uint64_t(src0_u->nb[2]),
+                    uint64_t(src1_nb2),
+                    uint64_t(dst_nb2),
+                    uint64_t(ids->nb[0]),
+                    0,
+                    GGML_UNARY_OP_COUNT,
+                    INFINITY,
+                    0.0f,
+                    0.0f,
+                    dst_g
+    };
+    iqk_mul_mat_vec_q(src0_u->type, args, stream);
+    return true;
+}
+
 bool ggml_cuda_mmvq_type_supported(ggml_type src0_type) {
     switch (src0_type) {
         case GGML_TYPE_Q4_0:

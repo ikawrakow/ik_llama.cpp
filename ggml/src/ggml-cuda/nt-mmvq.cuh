@@ -41,12 +41,74 @@ static __device__ __forceinline__ float nt_dot64(const char * __restrict__ cx, c
     return nt4_block_scale(*(const float *)cx, ((const uint8_t *)cx)[4 + kbx]) * (__low2float(y[ia].ds) * sa + __low2float(y[ib].ds) * sb);
 }
 
-template <ggml_type T, int NW, bool FUSED, bool DUAL = false, bool R2 = false>
+static __device__ __forceinline__ float nt_unary(ggml_unary_op unary_op, float u, float g, const float * bu, const float * bg, int row, float limit) {
+    if (unary_op == GGML_UNARY_OP_SWIGLU_OAI && !bu) {
+        constexpr float alpha = 1.702f, lim = 7.0f;
+        g = fminf(g, lim); u = fmaxf(fminf(u, lim), -lim);
+        return g / (1.0f + expf(-g * alpha)) * (1.0f + u);
+    }
+    switch (unary_op) {
+        case GGML_UNARY_OP_SILU: { g = g/(1 + expf(-g)); g = min(g, limit); return max(-limit, min(limit, u))*g; }
+        case GGML_UNARY_OP_RELU: return fmaxf(g, 0.0f) * u;
+        case GGML_UNARY_OP_GELU: {
+            constexpr float GELU_COEF_A = 0.044715f, SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+            return 0.5f*g*u*(1.0f + tanhf(SQRT_2_OVER_PI*g*(1.0f + GELU_COEF_A*g*g)));
+        }
+        default: {
+            constexpr float alpha = 1.702f, lim = 7.0f;
+            g += bg[row]; u += bu[row];
+            g = fminf(g, lim); u = fmaxf(fminf(u, lim), -lim);
+            return g / (1.0f + expf(-g * alpha)) * (1.0f + u);
+        }
+    }
+}
+
+template <int W>
+static __device__ __forceinline__ float nt_group_sum(float x) {
+#pragma unroll
+    for (int m = W/2; m > 0; m >>= 1) {
+        x += __shfl_xor_sync(0xffffffff, x, m, 32);
+    }
+    return x;
+}
+
+template <ggml_type T, int NW, bool FUSED, bool DUAL = false, bool R2 = false, int W = 32>
 __launch_bounds__(32*NW, 1)
 static __global__ void nt_mul_mat_vec_1(const char * __restrict__ vx_u, const char * __restrict__ vx_g, const void * __restrict__ vy,
         float * __restrict__ dst, float * __restrict__ dst_g, const char * __restrict__ ids_data, const void * __restrict__ bias_u, const void * __restrict__ bias_g,
         uint64_t bias_nb1, int ncols_x, int nrows_x, int nrows_dst, int64_t row_size,
         uint64_t nb02, uint64_t nb12, uint64_t nb2, int64_t ids_nb0, ggml_unary_op unary_op, float limit) {
+    if constexpr (W < 32) {
+        const int row = (blockIdx.x*NW + threadIdx.y)*(32/W) + threadIdx.x/W, lane = threadIdx.x%W;
+        const int i2 = blockIdx.y;
+        const int i02 = ids_data ? *(const int *)(ids_data + i2*ids_nb0) : i2;
+        if (i02 < 0) return;
+        const bool live = row < nrows_x;
+        const block_q8_1 * y = (const block_q8_1 *)((const char *)vy + i2*nb12);
+        const char * cu = vx_u + i02*nb02 + row*row_size;
+        const char * cg = FUSED ? vx_g + i02*nb02 + row*row_size : nullptr;
+        const int nu = live ? ncols_x/64 : 0;
+        float su = 0, sg = 0;
+        for (int u = lane; u < nu; u += W) {
+            su += nt_dot64<T>(cu, y + (u/2)*4, u/2, u%2, ncols_x);
+            if (FUSED) sg += nt_dot64<T>(cg, y + (u/2)*4, u/2, u%2, ncols_x);
+        }
+        su = nt_group_sum<W>(su);
+        if (FUSED) sg = nt_group_sum<W>(sg);
+        if (!live || lane != 0) return;
+        float * d = (float *)((char *)dst + i2*nb2);
+        const float * bu = bias_u ? (const float *)((const char *)bias_u + (ids_data ? i02*bias_nb1 : 0)) : nullptr;
+        if constexpr (DUAL) {
+            d[row] = su;
+            ((float *)((char *)dst_g + i2*nb2))[row] = sg;
+        } else if constexpr (!FUSED) {
+            d[row] = bu ? su + bu[row] : su;
+        } else {
+            const float * bg = bias_g ? (const float *)((const char *)bias_g + (ids_data ? i02*bias_nb1 : 0)) : nullptr;
+            d[row] = nt_unary(unary_op, su, sg, bu, bg, row, limit);
+        }
+        return;
+    }
     if constexpr (R2) {
         const int row = 2*(blockIdx.x*NW + threadIdx.y), lane = threadIdx.x;
         if (row >= nrows_x) return;
@@ -128,8 +190,39 @@ static __global__ void nt_mul_mat_vec_1(const char * __restrict__ vx_u, const ch
 
 static constexpr int kNtR2MinRows = 2048;
 
+template <ggml_type T, int NW, int W>
+static void nt_launch_1_short(const mmvq_args & a, cudaStream_t stream) {
+    const int64_t row_size = ggml_row_size(T, a.ncols_x);
+    constexpr int rows_per_block = NW*(32/W);
+    const dim3 grid((a.nrows_x + rows_per_block - 1)/rows_per_block, a.ne2, 1), block(32, NW, 1);
+    const bool fused = a.vx_u && a.vx_g && a.unary_op != GGML_UNARY_OP_COUNT;
+    if (a.vx_u && a.vx_g && a.unary_op == GGML_UNARY_OP_COUNT && a.dst_g) {
+        nt_mul_mat_vec_1<T, NW, true, true, false, W><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, a.dst_g, a.ids_data,
+                nullptr, nullptr, 0, a.ncols_x, a.nrows_x, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
+    } else if (fused) {
+        nt_mul_mat_vec_1<T, NW, true, false, false, W><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, nullptr, a.ids_data,
+                a.bias_u, a.bias_g, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
+    } else {
+        nt_mul_mat_vec_1<T, NW, false, false, false, W><<<grid, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data,
+                a.bias_u, nullptr, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
+    }
+}
+
 template <ggml_type T, int NW>
 static void nt_launch_1(const mmvq_args & a, cudaStream_t stream) {
+    const int nu = a.ncols_x/64;
+    if (nu <= 4) {
+        nt_launch_1_short<T, NW, 4>(a, stream);
+        return;
+    }
+    if (nu <= 8) {
+        nt_launch_1_short<T, NW, 8>(a, stream);
+        return;
+    }
+    if (nu <= 16) {
+        nt_launch_1_short<T, NW, 16>(a, stream);
+        return;
+    }
     const int64_t row_size = ggml_row_size(T, a.ncols_x);
     const dim3 grid((a.nrows_x + NW - 1)/NW, a.ne2, 1), block(32, NW, 1);
     const bool fused = a.vx_u && a.vx_g && a.unary_op != GGML_UNARY_OP_COUNT;
@@ -172,28 +265,6 @@ static __device__ __forceinline__ void nt_dot64_n(const char * __restrict__ cx, 
 #pragma unroll
         for (int m = 0; m < 8; ++m) { sa = __dp4a((int)lo[m], qa[m], sa); sb = __dp4a((int)hi[m], qb[m], sb); }
         s[j] += d * (__half2float(y.d[ia]) * sa + __half2float(y.d[ib]) * sb);
-    }
-}
-
-static __device__ __forceinline__ float nt_unary(ggml_unary_op unary_op, float u, float g, const float * bu, const float * bg, int row, float limit) {
-    if (unary_op == GGML_UNARY_OP_SWIGLU_OAI && !bu) {
-        constexpr float alpha = 1.702f, lim = 7.0f;
-        g = fminf(g, lim); u = fmaxf(fminf(u, lim), -lim);
-        return g / (1.0f + expf(-g * alpha)) * (1.0f + u);
-    }
-    switch (unary_op) {
-        case GGML_UNARY_OP_SILU: { g = g/(1 + expf(-g)); g = min(g, limit); return max(-limit, min(limit, u))*g; }
-        case GGML_UNARY_OP_RELU: return fmaxf(g, 0.0f) * u;
-        case GGML_UNARY_OP_GELU: {
-            constexpr float GELU_COEF_A = 0.044715f, SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
-            return 0.5f*g*u*(1.0f + tanhf(SQRT_2_OVER_PI*g*(1.0f + GELU_COEF_A*g*g)));
-        }
-        default: {
-            constexpr float alpha = 1.702f, lim = 7.0f;
-            g += bg[row]; u += bu[row];
-            g = fminf(g, lim); u = fmaxf(fminf(u, lim), -lim);
-            return g / (1.0f + expf(-g * alpha)) * (1.0f + u);
-        }
     }
 }
 

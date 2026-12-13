@@ -14,7 +14,7 @@ IQK_FA_CASE(iqk_fa_96_96) {
     auto cv = (const char *)v;
     auto cm = (const char *)mask;
 
-#ifdef __AVX512BF16__
+#if defined(__AVX512BF16__) || defined(__ARM_FEATURE_BF16)
     if (type_k == GGML_TYPE_BF16) {
         if (type_v != GGML_TYPE_BF16) return false; // we do not support mixing bf16 k-cache with other types
         if (nk%64 == 0) {

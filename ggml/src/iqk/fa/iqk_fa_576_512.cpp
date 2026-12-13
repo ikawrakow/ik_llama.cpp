@@ -120,6 +120,13 @@ inline bool iqk_deepseek_helper(ggml_type type_k,
         }
         return true;
     }
+#elif defined(__ARM_FEATURE_BF16)
+    if (type_k == GGML_TYPE_BF16) {
+        HelperBF16<576, step_k> kh((const char *)k, stride_k);
+        HelperBF16<512, step_k> vh((const char *)v, stride_v);
+        iqk_deepseek_helper<step_k>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+        return true;
+    }
 #endif
     return false;
 }

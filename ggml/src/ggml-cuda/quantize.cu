@@ -7,6 +7,7 @@
 
 #include "quantize.cuh"
 #include "mmq.cuh"
+#include "norm.cuh"
 
 #include <cstdint>
 
@@ -81,30 +82,13 @@ static __global__ void quantize_q8_1(const float * __restrict__ x, void * __rest
 }
 
 template <mmq_q8_1_ds_layout ds_layout>
-static __device__ __forceinline__ void quantize_mmq_q8_1_row(
-    const float * __restrict__ x, void * __restrict__ vy, const int64_t kx0, const int64_t kx1, const int64_t kx0_padded, const int64_t i1) {
-
+static __device__ __forceinline__ void quantize_mmq_q8_1_store(
+        float4 xi, block_q8_1_mmq * y, int64_t ix0, int64_t kx1, int64_t i1) {
+    const int64_t ib  = (ix0 / (4*QK8_1))*kx1 + i1;                                 // block index in channel
+    const int64_t iqs = ix0 % (4*QK8_1);                                            // quant index in block
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
 
-    const int64_t ix0 = ((int64_t)blockDim.x*blockIdx.x + threadIdx.x)*4;
-
-    if (ix0 >= kx0_padded) {
-        return;
-    }
-
-    const float4 * x4 = (const float4 *) x;
-
-    const int64_t ix1 = kx1*blockIdx.z + i1;
-
-    block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
-
-    const int64_t ib0 = blockIdx.z*(kx1*gridDim.x*blockDim.x/QK8_1);                // first block of channel
-    const int64_t ib  = ib0 + (ix0 / (4*QK8_1))*kx1 + i1;                           // block index in channel
-    const int64_t iqs = ix0 % (4*QK8_1);                                            // quant index in block
-
-    // Load 4 floats per thread and calculate max. abs. value between them:
-    const float4 xi = ix0 < kx0 ? x4[(ix1*kx0 + ix0)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
     amax = fmaxf(amax, fabsf(xi.z));
@@ -167,6 +151,80 @@ static __device__ __forceinline__ void quantize_mmq_q8_1_row(
         y[ib].ds4[iqs/32] = make_half2(d, sum);
     } else {
         y[ib].d4[iqs/32]  = d;
+    }
+}
+
+template <mmq_q8_1_ds_layout ds_layout>
+static __device__ __forceinline__ void quantize_mmq_q8_1_row(
+    const float * __restrict__ x, void * __restrict__ vy, const int64_t kx0, const int64_t kx1, const int64_t kx0_padded, const int64_t i1) {
+
+    const int64_t ix0 = ((int64_t)blockDim.x*blockIdx.x + threadIdx.x)*4;
+
+    if (ix0 >= kx0_padded) {
+        return;
+    }
+
+    const float4 * x4 = (const float4 *) x;
+
+    const int64_t ix1 = kx1*blockIdx.z + i1;
+
+    block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
+
+    const int64_t ib0 = blockIdx.z*(kx1*gridDim.x*blockDim.x/QK8_1);                // first block of channel
+    // Load 4 floats per thread and calculate max. abs. value between them:
+    const float4 xi = ix0 < kx0 ? x4[(ix1*kx0 + ix0)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    quantize_mmq_q8_1_store<ds_layout>(xi, y + ib0, ix0, kx1, i1);
+}
+
+template <mmq_q8_1_ds_layout ds_layout>
+static __global__ void __launch_bounds__(1024) hc_fma_rms_q8_1(
+        const float * residual, const float * update, const float * gate, float * dst,
+        const float * weight, float * scales, block_q8_1_mmq * q, int ncols, int ngroups, int nt, float eps) {
+    const int row = blockIdx.x;
+    const int token = row / ngroups;
+    const int group = row % ngroups;
+    const int tid = threadIdx.x;
+    const int offset = row*ncols;
+    float x[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int col = tid + j*1024;
+        x[j] = residual[offset + col] + update[token*ncols + col] * gate[row];
+        dst[offset + col] = x[j];
+    }
+    // Match the grouped RMS loop: round the first square before accumulating the second.
+    const float tmp = __fmul_rn(x[0], x[0]) + x[1]*x[1];
+    const float scale = grouped_rms_scale<1024>(tmp, ncols, eps);
+    if (tid == 0) scales[row] = scale;
+
+    __shared__ float4 xn[2048/4];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int col = tid + j*1024;
+        ((float *)xn)[col] = scale * weight[group*ncols + col] * x[j];
+    }
+    __syncthreads();
+    if (tid < ncols/4) {
+        const int ix0 = group*ncols + 4*tid;
+        quantize_mmq_q8_1_store<ds_layout>(xn[tid], q, ix0, nt, token);
+    }
+}
+
+void ggml_cuda_hc_fma_rms_q8_1(const ggml_tensor * norm, ggml_type type_x, float * scales, void * q, cudaStream_t stream) {
+    const ggml_tensor * fma = norm->src[0]->src[0];
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(eps));
+    auto launch = [&](auto kernel) {
+        kernel<<<fma->ne[1]*fma->ne[2], 1024, 0, stream>>>(
+                (const float *)fma->src[0]->data, (const float *)fma->src[1]->data, (const float *)fma->src[2]->data,
+                (float *)fma->data, (const float *)norm->src[1]->data, scales, (block_q8_1_mmq *)q,
+                fma->ne[0], fma->ne[1], fma->ne[2], eps);
+    };
+    switch (mmq_get_q8_1_ds_layout(type_x)) {
+        case MMQ_Q8_1_DS_LAYOUT_D4:   launch(hc_fma_rms_q8_1<MMQ_Q8_1_DS_LAYOUT_D4>);   break;
+        case MMQ_Q8_1_DS_LAYOUT_DS4:  launch(hc_fma_rms_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4>);  break;
+        case MMQ_Q8_1_DS_LAYOUT_D2S6: launch(hc_fma_rms_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6>); break;
+        default: GGML_ABORT("fatal error");
     }
 }
 
