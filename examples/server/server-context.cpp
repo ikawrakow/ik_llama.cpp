@@ -3104,7 +3104,18 @@ void server_context::process_single_task(server_task&& task) {
         server_slot* slot;
 
         if (id_slot != -1) {
-            slot = get_slot_by_id(id_slot);
+            // note: allow id_slot to be out of bounds (wrap around)
+            if (id_slot < 0 || id_slot >= (int) slots.size()) {
+                static bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    LOG_WARNING("id_slot is out of range, wrapping around (logged once)", {
+                        {"id_slot", id_slot},
+                        {"n_slots", slots.size()},
+                    });
+                }
+            }
+            slot = get_slot_by_id(id_slot % slots.size());
         }
         else {
             slot = get_available_slot(task);
