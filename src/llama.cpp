@@ -6019,7 +6019,8 @@ static bool llm_load_tensors(
     if (!dry_run && model.arch == LLM_ARCH_MINIMAX_M3 && model.dsa) {
         llm_minimaxm3_indexer_to_bf16(model, ml.use_mmap);
     }
-    if ((model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || llm_arch_is_dflash_family(model.arch)) && extra_output_type != GGML_TYPE_COUNT) {
+    if ((model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+                llm_arch_is_dflash_family(model.arch)) && extra_output_type != GGML_TYPE_COUNT) {
         llm_requantize_output_tensor(model, extra_output_type);
     }
 

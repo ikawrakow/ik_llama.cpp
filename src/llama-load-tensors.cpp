@@ -2481,6 +2481,16 @@ bool create_tensors_helper::create_qwen4exp_tensors(const LLM_TN & tn) {
         model.output = create_tensor(ctx_output, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_DUPLICATED);
     }
 
+    {
+        int flags = llama_model_loader::TENSOR_NOT_REQUIRED;
+        if (!model.mtp && !mtp_only) flags |= llama_model_loader::TENSOR_SKIP;
+        auto output_mtp = create_tensor(ctx_output, "output_extra.weight", {n_embd, n_vocab}, flags);
+        if (output_mtp) {
+            model.output_mtp = output_mtp;
+            LLAMA_LOG_INFO("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX Using %s as MTP output\n", model.output_mtp->name);
+        }
+    }
+
     bool ple_table_needed = hparams.ple_n_heads > 0;
     if (ple_table_needed && mtp_only) {
         // only the predictor tail loads from this file; the table is needed only if a tail block uses PLE

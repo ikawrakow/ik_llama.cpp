@@ -823,7 +823,8 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 nextn.hc_head_norm, nextn.hc_head_down, nextn.hc_head_up,
                 nullptr, nullptr, n_embd, -1, cb);
 
-        cur = llm_build_lora_mm(lctx, ctx0, model.output, cur);
+        auto mtp_output = model.output_mtp ? model.output_mtp : model.output;
+        cur = llm_build_lora_mm(lctx, ctx0, mtp_output, cur);
         cb(cur, "result_output", -1);
         ggml_build_forward_expand(gf, cur);
         return gf;
