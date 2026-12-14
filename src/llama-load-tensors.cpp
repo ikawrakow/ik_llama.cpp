@@ -3519,7 +3519,7 @@ bool create_tensors_helper::create_gemma4_mtp_tensors(const LLM_TN & tn) {
         model.mtp_pre_proj = create_tensor(ctx_output,  "nextn.pre_projection.weight", {2*n_backbone, n_embd}, 0);
         model.mtp_post_proj = create_tensor(ctx_output, "nextn.post_projection.weight", {n_embd, n_backbone}, 0);
         model.mtp_token_ordering = create_tensor(ctx_output, "mtp.token_ordering.weight", {n_vocab}, llama_model_loader::TENSOR_NOT_REQUIRED);
-        printf("========================== hparams.mtp_num_centroids = %d\n", hparams.mtp_num_centroids);
+        LLAMA_LOG_INFO("========================== hparams.mtp_num_centroids = %d\n", hparams.mtp_num_centroids);
         model.mtp_centroids      = create_tensor(ctx_output, "mtp.centroids.weight", {n_embd, hparams.mtp_num_centroids}, llama_model_loader::TENSOR_NOT_REQUIRED);
     }
 
@@ -8164,6 +8164,10 @@ void create_tensors_helper::create_nt_companions() {
         ex.cols = ml.create_tensor(ctx, cname, {cm->ne[0], cm->ne[1]});
         ex.vals = ml.create_tensor(ctx, vname, {vm->ne[0], vm->ne[1], vm->ne[2]});
         if (t->extra) {
+            if (t->type == GGML_TYPE_IQ3_NT) {
+                auto err = std::string{"Tensor "} + t->name + " is of type GGML_TYPE_IQ3_NT, which cannot be split aling dimension 0";
+                throw std::runtime_error(err);
+            }
             auto extra = (ggml_split_tensor_t *)t->extra;
             std::vector<int> splits(extra->n_device);
             std::vector<size_t> mem_used(extra->n_device, 0);
@@ -8188,15 +8192,15 @@ void create_tensors_helper::create_nt_companions() {
                 // We need to spli along dim 0 due to the way the extra values are stored
                 prepare_split_tensors( 0, ctx, ex.vals, ex.split_vals, splits, mem_used);
             }
-            printf("==== Created exact column splits for %s with split dim %d and ne = %ld x %ld x %ld\n", t->name, extra->split_dim, t->ne[0], t->ne[1], t->ne[2]);
-            printf("full values: %ld x %ld x %ld\n", ex.vals->ne[0], ex.vals->ne[1], ex.vals->ne[2]);
-            printf("cols:");
-            auto e = (ggml_split_tensor_t *)ex.cols->extra;
-            for (int id = 0; id < extra->n_device; ++id) printf("    %ld x %ld,", e->splits[id] ? e->splits[id]->ne[0] : 0,  e->splits[id] ? e->splits[id]->ne[1] : 0);
-            printf("\nvals:");
+            LLAMA_LOG_DEBUG("==== Created exact column splits for %s with split dim %d and ne = %ld x %ld x %ld\n", t->name, extra->split_dim, t->ne[0], t->ne[1], t->ne[2]);
+            LLAMA_LOG_DEBUG("full values: %ld x %ld x %ld\n", ex.vals->ne[0], ex.vals->ne[1], ex.vals->ne[2]);
+            LLAMA_LOG_DEBUG("cols:");
+            [[maybe_unused]] auto e = (ggml_split_tensor_t *)ex.cols->extra;
+            for (int id = 0; id < extra->n_device; ++id) LLAMA_LOG_DEBUG("    %ld x %ld,", e->splits[id] ? e->splits[id]->ne[0] : 0,  e->splits[id] ? e->splits[id]->ne[1] : 0);
+            LLAMA_LOG_DEBUG("\nvals:");
             e = (ggml_split_tensor_t *)ex.vals->extra;
-            for (int id = 0; id < extra->n_device; ++id) printf("    %ld x %ld x %ld,", e->splits[id] ? e->splits[id]->ne[0] : 0,  e->splits[id] ? e->splits[id]->ne[1] : 0, e->splits[id] ? e->splits[id]->ne[2] : 0);
-            printf("\n");
+            for (int id = 0; id < extra->n_device; ++id) LLAMA_LOG_DEBUG("    %ld x %ld x %ld,", e->splits[id] ? e->splits[id]->ne[0] : 0,  e->splits[id] ? e->splits[id]->ne[1] : 0, e->splits[id] ? e->splits[id]->ne[2] : 0);
+            LLAMA_LOG_DEBUG("\n");
             for (int id = 0; id < extra->n_device; ++id) {
                 if (!extra->splits[id]) continue;
                 auto & ex_i = model.nt_exact_map[extra->splits[id]];

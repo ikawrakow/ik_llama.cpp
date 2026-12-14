@@ -5104,9 +5104,9 @@ static void llm_process_nt_dim0_tensors(const llama_model & model, const std::ve
         if (extra->n_device != cols_extra->n_device || extra->n_device != vals_extra->n_device) {
             throw std::runtime_error("Found bad exact columns entry");
         }
-        LLAMA_LOG_INFO("%s: processing exact columns for tensor %s with dim0 split\n", __func__, t->name);
-        LLAMA_LOG_INFO("    cols: %s, %ld x %ld x %ld\n", cols->name, cols->ne[0], cols->ne[1], cols->ne[2]);
-        LLAMA_LOG_INFO("    vals: %s, %ld x %ld x %ld\n", vals->name, vals->ne[0], vals->ne[1], vals->ne[2]);
+        LLAMA_LOG_DEBUG("%s: processing exact columns for tensor %s with dim0 split\n", __func__, t->name);
+        LLAMA_LOG_DEBUG("    cols: %s, %ld x %ld x %ld\n", cols->name, cols->ne[0], cols->ne[1], cols->ne[2]);
+        LLAMA_LOG_DEBUG("    vals: %s, %ld x %ld x %ld\n", vals->name, vals->ne[0], vals->ne[1], vals->ne[2]);
         auto nelem_cols = ggml_nelements(cols);
         auto nelem_vals = ggml_nelements(vals);
         columns_all.resize(nelem_cols);
@@ -5136,10 +5136,10 @@ static void llm_process_nt_dim0_tensors(const llama_model & model, const std::ve
             auto columns = columns_all;
             auto values  = values_all;
             int last_col = first_col + extra->splits[id]->ne[0];
-            printf("id = %d, first_col = %d, last_col = %d\n", id, first_col, last_col);
+            LLAMA_LOG_DEBUG("id = %d, first_col = %d, last_col = %d\n", id, first_col, last_col);
             for (int i = 0; i < (int)cols_extra->splits[id]->ne[0]; ++i) {
                 int col = columns[i];
-                printf("col[%d] = %d\n", i, col);
+                LLAMA_LOG_DEBUG("col[%d] = %d\n", i, col);
                 if (col >= first_col && col < last_col) {
                     columns[i] = col - first_col;
                 } else {
