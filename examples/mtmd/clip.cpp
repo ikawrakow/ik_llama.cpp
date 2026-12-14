@@ -489,7 +489,7 @@ struct clip_ctx {
 
     int max_nodes = 8192;
     ggml_backend_sched_ptr sched;
-    clip_flash_attn_type flash_attn_type = CLIP_FLASH_ATTN_TYPE_AUTO;
+    clip_flash_attn_type flash_attn_type = CLIP_FLASH_ATTN_TYPE_DISABLED;
     ggml_type kq_type = GGML_TYPE_F32;
 
     // for debugging
@@ -3995,7 +3995,7 @@ struct clip_model_loader {
                         if (model.proj_type == PROJECTOR_TYPE_DEEPSEEK41) {
                             hparams.dsv4_max_n_token  = 1024;
                             hparams.dsv4_max_wh_ratio = 0;
-                            get_u32("clip.vision.dsv4_max_n_token", hparams.dsv4_max_n_token);
+                            get_u32("clip.vision.dsv4_max_n_token", hparams.dsv4_max_n_token, false); // absent in upstream/unsloth mmproj: keep 1024
                         }
                         const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
                         // handle min/max token counts from CLI

@@ -303,7 +303,7 @@ static inline bool are_kv_types_supported(ggml_type type_k, ggml_type type_v, [[
         if (type_v != type_k) {
             return false;
         }
-#ifdef __AVX512BF16__
+#if defined(__AVX512BF16__) || defined(__ARM_FEATURE_BF16)
         return true;
 #else
         return false;
@@ -505,7 +505,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                 fprintf(stderr, "    %s\n", ggml_type_name(type));
             }
             fprintf(stderr, "    Warning: ik_llama.cpp does not support Q5_0 or Q5_1 KV cache on the CPU.\n");
-#ifdef __AVX512BF16__
+#if defined(__AVX512BF16__) || defined(__ARM_FEATURE_BF16)
             fprintf(stderr, "    %s, but only if K and V are both %s\n", ggml_type_name(GGML_TYPE_BF16), ggml_type_name(GGML_TYPE_BF16));
 #endif
 #ifndef GGML_IQK_FA_ALL_QUANTS
@@ -519,7 +519,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     auto key_positions = pos_k ? (const int32_t *)pos_k->data : nullptr;
     if (n_swa > 0 && mask) {
         constexpr int kMinBatch = 256;
-        int ntokens = std::max(kMinBatch, neq1);
+        int ntokens = std::max(kMinBatch, neq1 + kMinBatch - 2);
         int nblock  = (ntokens + n_swa + kMinBatch - 1)/kMinBatch;
         int first   = nek1 - nblock*kMinBatch;
         if (first > 0) {
@@ -646,6 +646,16 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                     R += j*Dv;
                     accumulate_qkv(Dv, M, S, Mj[j], Sj[j], Racc, R);
                 }
+                if (sinks) {
+                    float s = ((const float *)sinks)[j];
+                    if (s > M) {
+                        float m = expf(M - s);
+                        for (int i = 0; i < Dv; ++i) Racc[i] *= m;
+                        S = S*m + 1;
+                    } else {
+                        S += expf(s - M);
+                    }
+                }
                 float norm = S > 0 ? 1/S : 1;
                 for (int i = 0; i < Dv; ++i) Racc[i] *= norm;
             }
@@ -715,6 +725,16 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                         auto Sj = Mj + nq_this_j;
                         R += jj*Dv;
                         accumulate_qkv(Dv, M, S, Mj[jj], Sj[jj], Racc, R);
+                    }
+                    if (sinks) {
+                        float s = ((const float *)sinks)[j];
+                        if (s > M) {
+                            float m = expf(M - s);
+                            for (int i = 0; i < Dv; ++i) Racc[i] *= m;
+                            S = S*m + 1;
+                        } else {
+                            S += expf(s - M);
+                        }
                     }
                     float norm = S > 0 ? 1/S : 1;
                     for (int i = 0; i < Dv; ++i) Racc[i] *= norm;

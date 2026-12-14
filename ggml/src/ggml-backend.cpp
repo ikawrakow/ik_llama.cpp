@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include <set>
+#include <map>
 #include <array>
 #include <chrono>
 #include <barrier>
@@ -1214,6 +1215,9 @@ struct ggml_backend_sched {
     int n_copies;
     int cur_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
+    // MoE overlap: one event per backend for the CPU-input pre-copy, owned by this scheduler
+    // (created on first use, freed in ggml_backend_sched_free before the backends go away)
+    ggml_backend_event_t ovl_events[GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor * graph_inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_graph_inputs;
 
@@ -2684,6 +2688,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     size_t moe_next  = 0; // first moe_infos entry with split >= current split
     size_t moe_enq   = 0; // moe_infos entries already enqueued for lookahead
 
+    // MoE overlap: inputs of a CPU split copied ahead, see below. Only triggers on splits the MoE cache
+    // marked for overlap.
+    ggml_backend_event_t ovl_event = nullptr;
+    int ovl_precopied = -1;
+
     for (int i = 0; i < sched->n_splits; i++) {
 #if IK_PRINT_TIMING
         int64_t tim1 = ggml_time_us();
@@ -2710,7 +2719,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         // copy the input tensors to the split backend
-        auto copy_status = ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
+        bool copy_status;
+        if (i == ovl_precopied) {
+            // inputs were already copied asynchronously ahead of the GPU experts: only wait for that copy
+            ggml_backend_event_synchronize(ovl_event);
+            copy_status = false;
+        } else {
+            copy_status = ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
+        }
 
         // ids are now final and host-visible; enqueue the selected expert
         // slices of this split's host-computed MoE matmuls (up/gate and down
@@ -2735,6 +2751,64 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         auto ec = ggml_backend_sched_eval(sched, split_backend, split);
         if (ec != GGML_STATUS_SUCCESS) {
             return ec;
+        }
+        // MoE overlap: pattern GPU split i (lookups) | GPU split i+1 (cached experts, marked) | CPU split i+2.
+        // The inputs of i+2 are produced in split i or earlier, so copy them to the CPU now (before i+1 is
+        // queued) and record an event; split i+2 then only waits for that event and the CPU computes its
+        // experts while the GPU runs split i+1.
+        if (i + 2 < sched->n_splits && !ggml_backend_is_cpu(split_backend)) {
+            ggml_backend_sched_split * hot = &splits[i+1];
+            ggml_backend_sched_split * cpu = &splits[i+2];
+            ggml_backend_t cpu_backend = sched->backends[cpu->backend_id];
+            // The expert split opens with the expert op itself, or (direct ids) with the marked GPU
+            // map lookup directly followed by the expert op.
+            auto is_expert_op = [](const ggml_tensor * t) {
+                return t->op == GGML_OP_MOE_FUSED_UP_GATE || t->op == GGML_OP_MUL_MAT_ID;
+            };
+            auto hot_opens_experts = [&]() {
+                if (hot->graph.n_nodes <= 0) return false;
+                const ggml_tensor * first = hot->graph.nodes[0];
+                if (first->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] != 0xff) return false;
+                if (is_expert_op(first)) return true;
+                if (first->op != GGML_OP_GET_ROWS) return false;
+                for (int n = 1; n < hot->graph.n_nodes; ++n) {
+                    const ggml_tensor * node = hot->graph.nodes[n];
+                    if (ggml_is_view_op(node->op)) continue;
+                    return is_expert_op(node);
+                }
+                return false;
+            };
+            bool ok = hot->backend_id == split_backend_id && hot_opens_experts() &&
+                    ggml_backend_is_cpu(cpu_backend) && cpu->n_inputs > 0 && split_backend->iface.get_tensor_async;
+            for (int j = 0; ok && j < cpu->n_inputs; ++j) {
+                ggml_tensor * in = cpu->inputs[j];
+                if ((in->flags & GGML_TENSOR_FLAG_INPUT) || !in->buffer || ggml_backend_buffer_is_host(in->buffer) ||
+                        ggml_backend_sched_get_tensor_backend(sched, in) != split_backend) { ok = false; break; }
+                // inputs the copy callback handles itself (MoE cache) keep the regular path
+                if (sched->callback_copy && sched->callback_copy(cpu_backend, in, tensor_copy(in, cpu->backend_id, sched->cur_copy),
+                        &cpu->graph, GGML_BACKEND_SCHED_COPY_PHASE_QUERY, sched->callback_copy_user_data)) { ok = false; break; }
+                // must not be produced by the GPU expert split
+                const ggml_tensor * root = in->view_src ? in->view_src : in;
+                for (int n = 0; n < hot->graph.n_nodes; ++n) {
+                    const ggml_tensor * node = hot->graph.nodes[n];
+                    if (node == in || node == root || (node->view_src && node->view_src == root)) { ok = false; break; }
+                }
+            }
+            if (ok) {
+                auto & ev = sched->ovl_events[split_backend_id];
+                if (!ev) ev = ggml_backend_event_new(split_backend);
+                ovl_event = ev;
+                ok = ovl_event != nullptr;
+            }
+            if (ok) {
+                for (int j = 0; j < cpu->n_inputs; ++j) {
+                    ggml_tensor * in = cpu->inputs[j];
+                    ggml_tensor * in_cpy = tensor_copy(in, cpu->backend_id, sched->cur_copy);
+                    split_backend->iface.get_tensor_async(split_backend, in, in_cpy->data, 0, ggml_nbytes(in));
+                }
+                ggml_backend_event_record(ovl_event);
+                ovl_precopied = i + 2;
+            }
         }
 
         // the pages the lookahead streamer just read for this split are one-shot
@@ -2825,6 +2899,11 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
+        }
+    }
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->ovl_events[b]) {
+            ggml_backend_event_free(sched->ovl_events[b]);
         }
     }
     for (int i = 0; i < sched->n_backends; ++i) {

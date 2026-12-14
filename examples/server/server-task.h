@@ -63,6 +63,7 @@ struct slot_params {
     std::vector<std::string> antiprompt;
 
     bool timings_per_token = false;
+    bool return_tokens = false;
     bool post_sampling_probs = false;
     json input_prefix;
     json input_suffix;

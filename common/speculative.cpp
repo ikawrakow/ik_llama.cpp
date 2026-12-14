@@ -70,11 +70,6 @@ void common_speculative_checkpoint::clear() {
     mode = LLAMA_SPEC_CKPT_NONE;
     n_past = 0;
     sampled = LLAMA_TOKEN_NULL;
-
-    if (sampler != nullptr) {
-        common_sampler_free(sampler);
-        sampler = nullptr;
-    }
 }
 
 struct common_speculative_config {
@@ -107,6 +102,7 @@ static bool common_speculative_are_compatible(
     }
 
     if (!llama_model_is_gemma4_mtp_assistant(model_dft) &&
+        llama_model_mtp_package(model_dft) != LLAMA_MTP_PACKAGE_COMPANION &&
        (llama_vocab_get_add_bos(vocab_tgt) != llama_vocab_get_add_bos(vocab_dft) ||
         llama_vocab_get_add_eos(vocab_tgt) != llama_vocab_get_add_eos(vocab_dft) ||
         llama_vocab_bos(vocab_tgt) != llama_vocab_bos(vocab_dft) ||
@@ -235,10 +231,7 @@ static int32_t common_speculative_feature_width(const common_speculative * spec)
 static void mtp_invalidate_cached_drafts(common_speculative_state_mtp & state);
 static bool common_speculative_checkpoint_save(
     common_speculative_checkpoint & ckpt,
-    llama_model * model,
     llama_context * ctx,
-    common_sampler * sampler_src,
-    const common_params_sampling & sparams,
     llama_seq_id seq_id,
     llama_pos n_past,
     llama_token sampled,
@@ -263,6 +256,7 @@ struct mtp_last_embd {
     std::vector<float> embd;
     float prob = 0.0f;
     int   last_id = -1;
+    int   logits_idx = -1;
 };
 
 struct common_speculative_state_mtp : public common_speculative_state {
@@ -286,6 +280,16 @@ struct common_speculative_state_mtp : public common_speculative_state {
     int n_embd = 0;
     std::unordered_map<llama_seq_id, std::vector<float>> target_hidden_by_seq;
     std::unordered_map<llama_seq_id, mtp_last_embd> draft_cache_by_seq;
+
+    void sample_pending(llama_seq_id seq_id = -1, bool need_prob = true) {
+        for (auto & [id, last] : draft_cache_by_seq) {
+            if (last.logits_idx >= 0) {
+                last.last_id = common_sampler_sample_speculative(nullptr, ctx_mtp, last.logits_idx,
+                        id != seq_id || need_prob ? &last.prob : nullptr);
+                last.logits_idx = -1;
+            }
+        }
+    }
 
     common_speculative_state_mtp(
             enum common_speculative_type type,
@@ -2449,10 +2453,7 @@ bool common_speculative_finalize_startup(
 
 bool common_speculative_before_draft(
         common_speculative * spec,
-        llama_model * model,
         llama_context * ctx,
-        common_sampler * sampler_src,
-        const common_params_sampling & sparams,
         llama_seq_id seq_id,
         llama_pos n_past,
         llama_token sampled,
@@ -2464,10 +2465,7 @@ bool common_speculative_before_draft(
 
     return common_speculative_checkpoint_save(
         spec->checkpoint,
-        model,
         ctx,
-        sampler_src,
-        sparams,
         seq_id,
         n_past,
         sampled,
@@ -2663,10 +2661,7 @@ bool common_speculative_commit_accepted_output(
 
 static bool common_speculative_checkpoint_save(
         common_speculative_checkpoint & ckpt,
-        llama_model * model,
         llama_context * ctx,
-        common_sampler * sampler_src,
-        const common_params_sampling & sparams,
         llama_seq_id seq_id,
         llama_pos n_past,
         llama_token sampled,
@@ -2688,16 +2683,6 @@ static bool common_speculative_checkpoint_save(
         return false;
     }
 
-    ckpt.sampler = common_sampler_init(model, sparams);
-    if (ckpt.sampler == nullptr) {
-        common_speculative_checkpoint_discard(ckpt, ctx);
-        return false;
-    }
-
-    if (sampler_src != nullptr) {
-        common_sampler_clone(sampler_src, ckpt.sampler);
-    }
-
     return true;
 }
 
@@ -2716,7 +2701,6 @@ bool common_speculative_checkpoint_restore(
         common_speculative_checkpoint & ckpt,
         common_speculative * spec,
         llama_context * ctx,
-        common_sampler * sampler_dst,
         llama_seq_id seq_id,
         common_speculative_type spec_type_used,
         llama_token sampled_before,
@@ -2738,15 +2722,6 @@ bool common_speculative_checkpoint_restore(
     }
 
     if (restore_result == LLAMA_SPEC_CKPT_RESTORE_DIRECT) {
-        if (ckpt.sampler != nullptr && sampler_dst != nullptr) {
-            common_sampler_clone(ckpt.sampler, sampler_dst);
-        }
-        if (sampler_dst != nullptr) {
-            for (llama_token id : ids) {
-                common_sampler_accept(sampler_dst, ctx, id, true);
-            }
-        }
-
         if (common_speculative_has_target_features(spec) && !mtp_hidden_state_pre.empty()) {
             if (!common_speculative_commit_accepted_hidden_rows(
                     spec,
@@ -2766,10 +2741,6 @@ bool common_speculative_checkpoint_restore(
         LOG_DBG("%s: seq_id=%d per-step restore: step=%d (rejected %d drafts)\n",
                 __func__, (int) seq_id, step, (int) (n_draft - (ids.size() - 1)));
     } else {
-        if (ckpt.sampler != nullptr && sampler_dst != nullptr) {
-            common_sampler_clone(ckpt.sampler, sampler_dst);
-        }
-
         if (!ids.empty()) {
             const int n_re = (int) ids.size();
             std::vector<float> redecoded_hidden;
@@ -2815,12 +2786,6 @@ bool common_speculative_checkpoint_restore(
             }
             llama_batch_free(re_batch);
 
-            if (sampler_dst != nullptr) {
-                for (llama_token id : ids) {
-                    common_sampler_accept(sampler_dst, ctx, id, true);
-                }
-            }
-
             LOG_DBG("%s: seq_id=%d spec checkpoint restored: re-decoded %d tokens (rejected %d drafts)\n",
                     __func__, (int) seq_id, n_re, (int) (n_draft - (ids.size() - 1)));
         }
@@ -2833,7 +2798,6 @@ bool common_speculative_checkpoint_restore(
 bool common_speculative_commit(
         common_speculative * spec,
         llama_context * ctx,
-        common_sampler * sampler_dst,
         llama_seq_id seq_id,
         llama_token sampled_before,
         const std::vector<llama_token> & ids,
@@ -2870,7 +2834,6 @@ bool common_speculative_commit(
             ckpt,
             spec,
             ctx,
-            sampler_dst,
             seq_id,
             spec_type_used,
             sampled_before,
@@ -3017,13 +2980,13 @@ static void mtp_invalidate_cached_draft(common_speculative_state_mtp & state, ll
     }
 
     it->second.last_id = -1;
-    it->second.prob = 0.0f;
+    it->second.logits_idx = -1;
 }
 
 static void mtp_invalidate_cached_drafts(common_speculative_state_mtp & state) {
     for (auto & entry : state.draft_cache_by_seq) {
         entry.second.last_id = -1;
-        entry.second.prob = 0.0f;
+        entry.second.logits_idx = -1;
     }
 }
 
@@ -3193,6 +3156,7 @@ static int32_t mtp_accept_batch(
     if (!llama_set_draft_input_hidden_state_copy(state.ctx_mtp, hidden_rows, hidden_rows_floats)) {
         return -1;
     }
+    state.sample_pending();
     if (mtp_update_kv_cache(state.ctx_mtp, accepted_batch, false, state.mtp_heads_active) != 0) {
         return -1;
     }
@@ -3214,7 +3178,7 @@ static int32_t mtp_accept_batch(
         if (!llama_set_draft_input_hidden_state_copy(state.ctx_mtp, last.embd.data(), last.embd.size())) {
             return -1;
         }
-        last.last_id = common_sampler_sample_speculative(nullptr, state.ctx_mtp, accepted_batch.n_tokens - 1, &last.prob);
+        last.logits_idx = accepted_batch.n_tokens - 1;
     }
 
     return 0;
@@ -3344,6 +3308,7 @@ int32_t common_speculative_on_target_batch(
     if (!llama_set_draft_input_hidden_state_copy(mtp_state->ctx_mtp, conditioned_hidden_rows, hidden_rows_storage.size())) {
         return -1;
     }
+    mtp_state->sample_pending();
     const int32_t ret = mtp_update_kv_cache(mtp_state->ctx_mtp, batch, true, mtp_state->mtp_heads_active);
     mtp_invalidate_cached_draft(*mtp_state, seq_id);
     return ret;
@@ -3453,15 +3418,16 @@ std::vector<llama_token> mtp_speculative_gen_draft(
     llama_set_mtp_op_type(ctx, MTP_OP_DRAFT_GEN);
 
     float prob;
-    auto prob_ptr = p_min > 0 ? &prob : nullptr;
+    auto prob_ptr = n_draft > 1 && p_min > 0 ? &prob : nullptr;
 
     llama_token current_input_id = id_last;
     llama_pos current_n_past = n_past;
 
     auto & last = mtp_get_last_embd(state, seq_id);
+    state.sample_pending(seq_id, prob_ptr != nullptr);
     int i0 = 0;
     if (last.last_id >= 0) {
-        if (last.prob < p_min) {
+        if (prob_ptr && last.prob < p_min) {
             n_draft = 1;
         }
         current_input_id = last.last_id;
@@ -3665,10 +3631,7 @@ common_speculative_round_result common_speculative_run_round(
     if (common_speculative_needs_checkpoint(model)) {
         if (!common_speculative_before_draft(
                 spec,
-                model,
                 ctx,
-                sampler,
-                sparams,
                 seq_id,
                 n_past,
                 result.sampled_before,
@@ -3720,7 +3683,6 @@ common_speculative_round_result common_speculative_run_round(
         if (!common_speculative_commit(
             spec,
             ctx,
-            sampler,
             seq_id,
             result.sampled_before,
             ids,

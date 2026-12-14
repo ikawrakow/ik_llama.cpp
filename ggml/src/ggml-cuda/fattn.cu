@@ -89,7 +89,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     ggml_tensor local_dst, Kl, Vl, Ml, Pkl;
     if (n_swa > 0) {
-        int ntokens = std::max(FATTN_KQ_STRIDE, int(Q->ne[1]));
+        int ntokens = std::max(FATTN_KQ_STRIDE, int(Q->ne[1]) + FATTN_KQ_STRIDE - 2);
         int nton = FATTN_KQ_STRIDE*((ntokens + n_swa + FATTN_KQ_STRIDE - 1)/FATTN_KQ_STRIDE);
         int first = K->ne[1] - nton;
         local_dst = *dst;

@@ -412,7 +412,7 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
     // ---- indexer_q : {head_size * n_ihead, n_tokens} ----
     ggml_tensor * indexer_q = nullptr;
     if (n_top_k < n_kv) {
-        indexer_q = ggml_mul_mat(ctx0, layer.indexer_attn_q_b, qr);
+        indexer_q = llm_build_mm(model, ctx0, layer.indexer_attn_q_b, qr);
         cb(indexer_q, "dsa_indexer_q", il);
 
         // split rope/nope along dim0, per head
@@ -434,7 +434,7 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
     }
 
     // ---- indexer_k : {head_size, n_tokens} (single key head, MQA) ----
-    ggml_tensor * indexer_k = ggml_mul_mat(ctx0, layer.indexer_attn_k, cur);
+    ggml_tensor * indexer_k = llm_build_mm(model, ctx0, layer.indexer_attn_k, cur);
     // LayerNorm (with weight + bias) over head_size
     indexer_k = llm_build_norm(ctx0, indexer_k, hparams, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, cb, il);
     cb(indexer_k, "dsa_indexer_k", il);
@@ -504,7 +504,7 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
     cb(cached_k, "dsa_cached_k", il);
 
     // ---- indexer weights : {n_ihead, n_tokens} ----
-    ggml_tensor * indexer_weights = ggml_mul_mat(ctx0, layer.indexer_proj, cur);
+    ggml_tensor * indexer_weights = llm_build_mm(model, ctx0, layer.indexer_proj, cur);
     indexer_weights = ggml_scale(ctx0, indexer_weights, 1.0f / sqrtf(float(head_size * n_ihead)));
     cb(indexer_weights, "dsa_indexer_weights", il);
 
@@ -788,7 +788,7 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
             if (!is_lite) {
                 q = ggml_view_2d(ctx0, mqa, q_lora_rank, n_tokens, mqa->nb[1], 0);
                 q = llm_build_norm(ctx0, q, hparams, model.layers[il].attn_q_a_norm, NULL, LLM_NORM_RMS, cb, il);
-                q = ggml_mul_mat(ctx0, model.layers[il].wq_b, q);
+                q = llm_build_mm(model, ctx0, model.layers[il].wq_b, q);
                 qnb1 = q->nb[1];
                 cb(q, "q", il);
                 kv_rope_compressed = ggml_view_2d(ctx0, mqa, kv_lora_rank + n_embd_head_qk_rope, n_tokens, mqa->nb[1],
@@ -809,10 +809,10 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
         }
         else {
             if (!is_lite) {
-                q = ggml_mul_mat(ctx0, model.layers[il].wq_a, cur);
+                q = llm_build_mm(model, ctx0, model.layers[il].wq_a, cur);
                 cb(q, "q", il);
 
-                kv_rope_compressed = ggml_mul_mat(ctx0, model.layers[il].wkv_a_mqa, cur);
+                kv_rope_compressed = llm_build_mm(model, ctx0, model.layers[il].wkv_a_mqa, cur);
                 cb(kv_rope_compressed, "kv_rope_compressed", il);
 
                 ggml_build_forward_expand(gf, q);
@@ -853,13 +853,13 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
                     }
                 }
 
-                q = ggml_mul_mat(ctx0, model.layers[il].wq_b, q);
+                q = llm_build_mm(model, ctx0, model.layers[il].wq_b, q);
                 cb(q, "q", il);
             } else {
-                q = ggml_mul_mat(ctx0, model.layers[il].wq, cur);
+                q = llm_build_mm(model, ctx0, model.layers[il].wq, cur);
                 cb(q, "q", il);
 
-                kv_rope_compressed = ggml_mul_mat(ctx0, model.layers[il].wkv_a_mqa, cur);
+                kv_rope_compressed = llm_build_mm(model, ctx0, model.layers[il].wkv_a_mqa, cur);
                 cb(kv_rope_compressed, "kv_rope_compressed", il);
 
                 ggml_build_forward_expand(gf, q);
@@ -890,25 +890,27 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
 
         ggml_build_forward_expand(gf, q_rope);
         ggml_build_forward_expand(gf, k_rope);
-        if (rope_cache) {
-            q_rope = ggml_rope_fast(ctx0, q_rope, rope_cache);
-            k_rope = ggml_rope_fast(ctx0, k_rope, rope_cache);
-        } else if (hparams.use_mrope()) {
-            // BailingMoe3-VL: mrope sections over the rotary part of Q/K
-            q_rope = mrope_deinterleave_rotary_dims(ctx0, q_rope);
-            k_rope = mrope_deinterleave_rotary_dims(ctx0, k_rope);
-            int sections[4];
-            std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
-            q_rope = ggml_rope_multi(ctx0, q_rope, inp_pos, nullptr, n_rot, sections, rope_type,
-                    n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
-            k_rope = ggml_rope_multi(ctx0, k_rope, inp_pos, nullptr, n_rot, sections, rope_type,
-                    n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
-        } else {
-            q_rope = ggml_rope_ext(ctx0, q_rope, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                    ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+        if (hparams.rope_type != LLAMA_ROPE_TYPE_NONE) {
+            if (rope_cache) {
+                q_rope = ggml_rope_fast(ctx0, q_rope, rope_cache);
+                k_rope = ggml_rope_fast(ctx0, k_rope, rope_cache);
+            } else if (hparams.use_mrope()) {
+                // BailingMoe3-VL: mrope sections over the rotary part of Q/K
+                q_rope = mrope_deinterleave_rotary_dims(ctx0, q_rope);
+                k_rope = mrope_deinterleave_rotary_dims(ctx0, k_rope);
+                int sections[4];
+                std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
+                q_rope = ggml_rope_multi(ctx0, q_rope, inp_pos, nullptr, n_rot, sections, rope_type,
+                        n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+                k_rope = ggml_rope_multi(ctx0, k_rope, inp_pos, nullptr, n_rot, sections, rope_type,
+                        n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+            } else {
+                q_rope = ggml_rope_ext(ctx0, q_rope, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                        ext_factor, attn_factor_scaled, beta_fast, beta_slow);
 
-            k_rope = ggml_rope_ext(ctx0, k_rope, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                    ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+                k_rope = ggml_rope_ext(ctx0, k_rope, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                        ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+            }
         }
         cb(q_rope, "q_rope", il);
         cb(k_rope, "k_rope", il);
@@ -1137,7 +1139,7 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
         else {
 
             // {kv_lora_rank, n_head * (n_embd_head_qk_nope + n_embd_head_v)} * {kv_lora_rank, n_tokens} -> {n_head * (n_embd_head_qk_nope + n_embd_head_v), n_tokens}
-            struct ggml_tensor * kv = ggml_mul_mat(ctx0, model.layers[il].wkv_b, kv_compressed);
+            struct ggml_tensor * kv = llm_build_mm(model, ctx0, model.layers[il].wkv_b, kv_compressed);
             cb(kv, "kv", il);
 
             // split into {n_head * n_embd_head_qk_nope, n_tokens}

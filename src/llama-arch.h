@@ -44,6 +44,7 @@ enum llm_arch {
     LLM_ARCH_ORION,
     LLM_ARCH_INTERNLM2,
     LLM_ARCH_MINICPM,
+    LLM_ARCH_MINICPM5_MOE,
     LLM_ARCH_GEMMA,
     LLM_ARCH_GEMMA2,
     LLM_ARCH_GEMMA3,
@@ -105,6 +106,7 @@ enum llm_arch {
     LLM_ARCH_LFM2,
     LLM_ARCH_LFM2MOE,
     LLM_ARCH_LFM3,
+    LLM_ARCH_KIMI_K3,
     LLM_ARCH_MAPLE,
     LLM_ARCH_SPARK2_5,
     LLM_ARCH_RAON1,
@@ -112,6 +114,7 @@ enum llm_arch {
     LLM_ARCH_XING4_0,
     LLM_ARCH_STEP5,
     LLM_ARCH_INKLING2_LOOP,
+    LLM_ARCH_DORY,
     LLM_ARCH_UNKNOWN,
 };
 
@@ -151,6 +154,7 @@ enum llm_kv {
     LLM_KV_EXPERT_WEIGHTS_NORM,
     LLM_KV_MOE_LATENT_SIZE,
     LLM_KV_EXPERT_GATING_FUNC,
+    LLM_KV_EXPERT_LATENT_LENGTH,
     // K2 Horizon MoVA
     LLM_KV_ATTENTION_GROUPNORM_GROUPS,
     LLM_KV_ATTENTION_VALUE_EXPERT_COUNT,
@@ -273,6 +277,7 @@ enum llm_kv {
     LLM_KV_ENGRAM_OFFSETS,
     LLM_KV_ENGRAM_TOKEN_MAP,
     LLM_KV_ENGRAM_PAD_ID,
+    LLM_KV_ENGRAM_PAD_TOKEN_ID,
     LLM_KV_CANDIDATE_SOURCE_LAYER,
     LLM_KV_CANDIDATE_BLOCK_SIZE,
     LLM_KV_CANDIDATE_TOPK_BLOCKS,
@@ -527,6 +532,8 @@ enum llm_tensor {
     LLM_TENSOR_ENGRAM_K,
     LLM_TENSOR_ENGRAM_Q,
     LLM_TENSOR_ENGRAM_WKV,
+    LLM_TENSOR_ENGRAM_KV,   // engram_wkv as unsloth's ple.* GGUFs name it
+    LLM_TENSOR_ENGRAM_GATE, // engram_q * engram_k, stored fused in the ple.* layout
     LLM_TENSOR_HC_HEAD_BASE,
     LLM_TENSOR_HC_HEAD_FN,
     LLM_TENSOR_HC_HEAD_SCALE,
@@ -639,6 +646,11 @@ enum llm_tensor {
     LLM_TENSOR_ATTN_Q_INP_NORM,
     LLM_TENSOR_ATTN_K_INP_NORM,
     LLM_TENSOR_ATTN_V_INP_NORM,
+    LLM_TENSOR_DECISION_QUERY,
+    LLM_TENSOR_DECISION_KEY,
+    LLM_TENSOR_LOOP_ATTN_CTRL_DOWN,
+    LLM_TENSOR_LOOP_ATTN_CTRL_FORGET,
+    LLM_TENSOR_LOOP_ATTN_CTRL_GAIN,
     LLM_TENSOR_LOOP_Q_CTRL_DOWN,
     LLM_TENSOR_LOOP_Q_CTRL_FORGET,
     LLM_TENSOR_LOOP_Q_CTRL_GAIN,
@@ -655,6 +667,20 @@ enum llm_tensor {
     LLM_TENSOR_FFN_RES_QUERY,
     LLM_TENSOR_LOOP_MSG_QUERY,
 
+    // Dory (looped nGPT): raw learned per-channel scale parameters and residual rates
+    LLM_TENSOR_OUTPUT_SCALE,      // per-vocab logit scale
+    LLM_TENSOR_ATTN_QK_SCALE,     // sqk: rescales q after RoPE; constant rescale folded in at load (F32)
+    LLM_TENSOR_ATTN_GATE_SCALE,   // s_gate: inside the output-gate sigmoid; constant rescale folded in at load (F32)
+    LLM_TENSOR_FFN_GATE_SCALE,    // suv_gate
+    LLM_TENSOR_FFN_UP_SCALE,      // suv_up
+    LLM_TENSOR_RESIDUAL_ALPHA,    // lambda: per-channel residual interpolation rate
+
+    LLM_TENSOR_ATTN_RES_SCORE,
+    LLM_TENSOR_FFN_RES_SCORE,
+    LLM_TENSOR_FFN_ROUTED_DOWN,
+    LLM_TENSOR_FFN_ROUTED_NORM,
+    LLM_TENSOR_FFN_ROUTED_UP,
+    LLM_TENSOR_OUTPUT_RES_SCORE,
     LLM_TENSOR_UNKNOWN,
 };
 

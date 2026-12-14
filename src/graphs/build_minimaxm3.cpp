@@ -22,7 +22,7 @@ static ggml_tensor * minimaxm3_msa_cells(llm_build_context & bctx, ggml_cgraph *
                 bctx.freq_base, bctx.freq_scale, bctx.ext_factor, bctx.attn_factor, bctx.beta_fast, bctx.beta_slow);
     };
 
-    ggml_tensor * k = ggml_mul_mat(ctx0, layer.indexer_k_proj, cur);
+    ggml_tensor * k = llm_build_context::llm_build_mm(bctx.model, ctx0, layer.indexer_k_proj, cur);
     k = llm_build_context::llm_build_norm(ctx0, k, hparams, layer.indexer_k_norm, nullptr, LLM_NORM_RMS, bctx.cb, il);
     k = ggml_reshape_2d(ctx0, rope(ggml_reshape_3d(ctx0, k, n_dim, 1, n_tokens)), n_dim, n_tokens);
     ggml_tensor * kr_cpy = ggml_cpy(ctx0, k, ggml_view_2d(ctx0, kr_cache, n_dim, n_tokens,
@@ -37,7 +37,7 @@ static ggml_tensor * minimaxm3_msa_cells(llm_build_context & bctx, ggml_cgraph *
         return nullptr;
     }
 
-    ggml_tensor * q = ggml_mul_mat(ctx0, layer.indexer_q_proj, cur);
+    ggml_tensor * q = llm_build_context::llm_build_mm(bctx.model, ctx0, layer.indexer_q_proj, cur);
     q = llm_build_context::llm_build_norm(ctx0, ggml_reshape_3d(ctx0, q, n_dim, n_head, n_tokens), hparams,
             layer.indexer_q_norm, nullptr, LLM_NORM_RMS, bctx.cb, il);
     q = rope(q);

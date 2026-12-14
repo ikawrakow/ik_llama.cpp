@@ -256,12 +256,12 @@ ggml_tensor * llm_build_context::build_openpangu_attention(
     ggml_tensor * cur = x_normed;
 
     // --- Q path: q_a -> qa_conv -> q_a_norm -> q_b ---
-    ggml_tensor * q_lora = ggml_mul_mat(ctx0, layer.wq_a, cur);        // [q_lora_rank, T]
+    ggml_tensor * q_lora = llm_build_mm(model, ctx0, layer.wq_a, cur);        // [q_lora_rank, T]
     q_lora = openpangu_causal_conv(ctx0, gf, q_lora, layer.qa_conv, conv_state, conv_off_qa, seq_qnext, reset_conv_state);
     if (il == 0) ggml_set_name(q_lora, "opg0_qlora_conv");
     q_lora = llm_build_norm(ctx0, q_lora, hparams, layer.attn_q_a_norm, NULL, LLM_NORM_RMS, cb, il);
     if (il == 0) ggml_set_name(q_lora, "opg0_qlora_norm");
-    ggml_tensor * q = ggml_mul_mat(ctx0, layer.wq_b, q_lora);          // [n_head*192, T]
+    ggml_tensor * q = llm_build_mm(model, ctx0, layer.wq_b, q_lora);          // [n_head*192, T]
     q = ggml_reshape_3d(ctx0, q, n_embd_head_k, n_head, n_tokens);
     ggml_tensor * q_nope = ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, n_tokens, q->nb[1], q->nb[2], 0);
     ggml_tensor * q_rope = ggml_view_3d(ctx0, q, n_embd_head_qk_rope, n_head, n_tokens, q->nb[1], q->nb[2],
@@ -280,7 +280,7 @@ ggml_tensor * llm_build_context::build_openpangu_attention(
     if (il == 0) ggml_set_name(q_all, "opg0_q_lat");
 
     // --- KV path: kv_a -> split -> compresskv_conv -> kv_a_norm -> kv_b ---
-    ggml_tensor * kv = ggml_mul_mat(ctx0, layer.wkv_a_mqa, cur);       // [kv_lora+64, T]
+    ggml_tensor * kv = llm_build_mm(model, ctx0, layer.wkv_a_mqa, cur);       // [kv_lora+64, T]
     ggml_tensor * ckv = ggml_cont(ctx0, ggml_view_2d(ctx0, kv, kv_lora_rank, n_tokens, kv->nb[1], 0));
     ggml_tensor * k_pe = ggml_cont(ctx0, ggml_view_2d(ctx0, kv, n_embd_head_qk_rope, n_tokens, kv->nb[1],
                                         kv_lora_rank*ggml_element_size(kv)));
@@ -344,7 +344,7 @@ ggml_tensor * llm_build_context::build_openpangu_attention(
 
         // indexer keys for this batch -> position-indexed cache (write-before-read holds by
         // graph order, same as the kv store; committed columns never change -> rollback-safe)
-        ggml_tensor * k_idx = ggml_mul_mat(ctx0, layer.indexer_attn_k, x_normed);   // [d_idx, T]
+        ggml_tensor * k_idx = llm_build_mm(model, ctx0, layer.indexer_attn_k, x_normed);   // [d_idx, T]
         k_idx = llm_build_norm(ctx0, k_idx, hparams, layer.indexer_k_norm, layer.indexer_k_norm_b,
                                layer.indexer_k_norm_b ? LLM_NORM : LLM_NORM_RMS, cb, il);
         ggml_tensor * k_idx_rope = ggml_view_2d(ctx0, k_idx, n_embd_head_qk_rope, n_tokens, k_idx->nb[1], 0);
@@ -366,7 +366,7 @@ ggml_tensor * llm_build_context::build_openpangu_attention(
 
         if (n_kv > topk) {
             // indexer queries
-            ggml_tensor * q_idx = ggml_mul_mat(ctx0, layer.indexer_attn_q_b, q_lora); // [n_ihead*d_idx, T]
+            ggml_tensor * q_idx = llm_build_mm(model, ctx0, layer.indexer_attn_q_b, q_lora); // [n_ihead*d_idx, T]
             q_idx = ggml_reshape_3d(ctx0, q_idx, d_idx, n_ihead, n_tokens);
             ggml_tensor * q_idx_rope = ggml_view_3d(ctx0, q_idx, n_embd_head_qk_rope, n_ihead, n_tokens,
                                                     q_idx->nb[1], q_idx->nb[2], 0);
@@ -378,7 +378,7 @@ ggml_tensor * llm_build_context::build_openpangu_attention(
             if (il == 0) ggml_set_name(q_idx, "opg0_idx_q");
 
             ggml_tensor * k_all_idx = ggml_view_2d(ctx0, idx_cache, d_idx, n_kv, idx_cache->nb[1], 0);
-            ggml_tensor * w_idx = ggml_mul_mat(ctx0, layer.indexer_proj, x_normed);  // [n_ihead, T]
+            ggml_tensor * w_idx = llm_build_mm(model, ctx0, layer.indexer_proj, x_normed);  // [n_ihead, T]
 
             const bool chunk_scores = openpangu_idx_score_should_chunk(n_tokens, OPENPANGU_IDX_SCORE_CHUNK);
             const bool defer_sel_mask_to_att_chunks =
@@ -1251,7 +1251,7 @@ ggml_cgraph * llm_build_context::build_openpangu() {
     {
         ggml_tensor * flat = ggml_reshape_2d(ctx0, ggml_cont(ctx0, R), n_embd * S, n_tokens);
         ggml_tensor * normed = ggml_mul(ctx0, ggml_rms_norm(ctx0, flat, hparams.f_norm_rms_eps), model.mhc_merge_gamma);
-        ggml_tensor * w = ggml_mul_mat(ctx0, model.mhc_merge_phi, normed);          // [S, T]
+        ggml_tensor * w = llm_build_mm(model, ctx0, model.mhc_merge_phi, normed);          // [S, T]
         ggml_tensor * a_pre = ggml_view_1d(ctx0, model.mhc_merge_alpha, 1, 0);
         w = ggml_sigmoid(ctx0, ggml_add(ctx0, ggml_mul(ctx0, w, a_pre), model.mhc_merge_beta)); // [S,T]
         ggml_tensor * w3 = ggml_reshape_3d(ctx0, ggml_cont(ctx0, w), 1, S, n_tokens);

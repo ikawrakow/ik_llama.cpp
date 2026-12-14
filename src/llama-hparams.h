@@ -139,6 +139,8 @@ struct llama_hparams {
     bool     ssm_output_gate_silu = false;
     bool     kda_safe_gate = false;
     float    kda_gate_lower_bound = 0.0f;
+    float    situ_beta          = 4.0f;
+    float    situ_linear_beta   = 25.0f;
 
     // for hybrid state-space models (e.g. qwen3next)
     std::array<bool, LLAMA_MAX_LAYERS> recurrent_layer_arr;
@@ -196,8 +198,6 @@ struct llama_hparams {
     float    dsv4_compress_rope_base = 0.0f;
     float    dsv4_hc_eps             = 0.0f;
     float    hc_magnitude            = 0.0f;
-    float    situ_beta               = 4.0f;
-    float    situ_linear_beta        = 25.0f;
     std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios = {};
 
     // The two compressed-stream plan slots. V4 hardcodes 4 (overlapping groups) and 128;
@@ -288,6 +288,7 @@ struct llama_hparams {
     float    dflash_backbone_rotary_base = 0.0f;
     bool     dflash_laguna = false;
     bool     dflash_softcap_after_correction = false;
+    bool     dflash_target_attn_input = false;
     bool     dflash_dsv4 = false;
     bool     dflash_dsv41 = false;  // DSV4 draft with V4.1 rules: lagged hyper-connections, no output head
     // DSpark proposal blocks attend bidirectionally within the block and to one fixed window
@@ -325,6 +326,7 @@ struct llama_hparams {
         if (this->dflash_selector_top_k != other.dflash_selector_top_k) return true;
         if (this->dflash_laguna != other.dflash_laguna) return true;
         if (this->dflash_softcap_after_correction != other.dflash_softcap_after_correction) return true;
+        if (this->dflash_target_attn_input != other.dflash_target_attn_input) return true;
         if (this->dflash_dsv4   != other.dflash_dsv4)   return true;
         if (this->dflash_dsv41  != other.dflash_dsv41)  return true;
         if (this->dflash_block_bidir != other.dflash_block_bidir) return true;
@@ -353,6 +355,7 @@ struct llama_hparams {
         if (this->n_expert_shared    != other.n_expert_shared)    return true;
         if (this->rope_pattern       != other.rope_pattern)       return true;
         if (this->swa_layers         != other.swa_layers)         return true;
+        if (this->attn_res_block_size  != other.attn_res_block_size)  return true;
         if (this->n_value_expert      != other.n_value_expert)      return true;
         if (this->n_value_expert_used != other.n_value_expert_used) return true;
 

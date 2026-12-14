@@ -87,6 +87,7 @@ add_library(llama
             graphs/build_refact.cpp
             graphs/build_bert.cpp
             graphs/build_inkling2.cpp
+            graphs/build_dory.cpp
             graphs/build_bloom.cpp
             graphs/build_mpt.cpp
             graphs/build_stablelm.cpp
@@ -113,6 +114,7 @@ add_library(llama
             graphs/build_orion.cpp
             graphs/build_internlm2.cpp
             graphs/build_minicpm.cpp
+            graphs/build_minicpm5_moe.cpp
             graphs/build_gemma.cpp
             graphs/build_gemma2.cpp
             graphs/build_gemma3.cpp
@@ -143,6 +145,7 @@ add_library(llama
             graphs/build_openai.cpp
             graphs/build_bailingmoe2.cpp
             graphs/build_bailingmoe3.cpp
+            graphs/build_kimi_k3.cpp
             graphs/build_glm5next.cpp
             graphs/build_raon1.cpp
             graphs/build_xing4.cpp

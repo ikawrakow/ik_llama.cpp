@@ -294,12 +294,18 @@ bool ggml_cuda_op_fma_sus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (c->type != dst->type || c->type != a->type || c->type != b->type || c->type != u->type || c->type != s->type) return false;
     if (c->type != GGML_TYPE_F32) return false;
     if (!ggml_is_contiguous(dst) || !ggml_is_contiguous(c) || !ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
-        !ggml_is_contiguous(u) || !ggml_is_contiguous(s)) return false;
+        !ggml_is_contiguous(u) || !ggml_is_contiguous(s) || !ggml_is_contiguous(s->src[0])) return false;
 
 
     float s_before, s_after;
     memcpy(&s_before, bs->op_params, sizeof(float));
     memcpy(&s_after,  s->op_params, sizeof(float));
+
+    auto x = s->src[0];
+    const char * x0 = (const char *)x->data;
+    const char * d0 = (const char *)dst->data;
+    // x is free after the first scale and dst can be allocated on it
+    if (x0 < d0 + ggml_nbytes(dst) && d0 < x0 + ggml_nbytes(x)) return false;
 
     auto d = dst;
     auto tsize = sizeof(float);
@@ -308,14 +314,14 @@ bool ggml_cuda_op_fma_sus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (b->ne[0] == 1 && b->ne[0] != c->ne[0]) {
         GGML_ASSERT(c->nb[0] == tsize && a->nb[0] == tsize && b->nb[0] == tsize && dst->nb[0] == tsize);
         fma_kernel3<true><<<grid, k_block_size, 0, ctx.stream()>>>(c->ne[0], (float *)d->data,
-                (const float *)c->data, (const float *)a->data, (const float *)s->data,
+                (const float *)c->data, (const float *)a->data, (const float *)x->data,
                 a->ne[1], a->ne[2], b->ne[1], b->ne[2], d->nb[1]/tsize, d->nb[2]/tsize,
                 c->nb[1]/tsize, c->nb[2]/tsize, a->nb[1]/tsize, a->nb[2]/tsize, b->nb[1]/tsize, b->nb[2]/tsize,
                 s_before, s_after);
     } else {
         GGML_ASSERT(c->nb[0] == tsize && a->nb[0] == tsize && b->nb[0] == tsize && dst->nb[0] == tsize);
         fma_kernel3<false><<<grid, k_block_size, 0, ctx.stream()>>>(c->ne[0], (float *)d->data,
-                (const float *)c->data, (const float *)a->data, (const float *)s->data,
+                (const float *)c->data, (const float *)a->data, (const float *)x->data,
                 a->ne[1], a->ne[2], b->ne[1], b->ne[2], d->nb[1]/tsize, d->nb[2]/tsize,
                 c->nb[1]/tsize, c->nb[2]/tsize, a->nb[1]/tsize, a->nb[2]/tsize, b->nb[1]/tsize, b->nb[2]/tsize,
                 s_before, s_after);

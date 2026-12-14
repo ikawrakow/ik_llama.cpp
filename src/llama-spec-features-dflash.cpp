@@ -113,11 +113,8 @@ int32_t llama_model_dflash_n_target_features(const struct llama_model * model) {
     return model ? (int32_t) model->hparams.dflash_n_target_features : 0;
 }
 
-int32_t llama_model_dflash_target_streams(const struct llama_model * model) {
-    if (!model || model->hparams.dsv4_hc_mult <= 1) {
-        return 1;
-    }
-    return (int32_t) model->hparams.dsv4_hc_mult;
+bool llama_model_dflash_target_attn_input(const struct llama_model * model_dft, const struct llama_model * model_tgt) {
+    return model_dft->hparams.dflash_target_attn_input && model_tgt->arch == LLM_ARCH_QWEN4EXP;
 }
 
 int32_t llama_model_dflash_target_layer_ids(
@@ -636,7 +633,8 @@ static int llama_dflash_capture_eval_callback(struct ggml_tensor * tensor, bool 
 bool llama_set_dflash_capture_layers(
         struct llama_context * ctx,
         const int32_t * layer_ids,
-        int32_t n_layers) {
+        int32_t n_layers,
+        bool attn_input) {
     if (ctx == nullptr || layer_ids == nullptr || n_layers <= 0) {
         return false;
     }
@@ -647,6 +645,7 @@ bool llama_set_dflash_capture_layers(
 
     auto capture = std::make_unique<llama_context::dflash_runtime::capture_state>();
     capture->layer_ids.assign(layer_ids, layer_ids + n_layers);
+    capture->attn_input = attn_input;
     capture->layer_rows.resize((size_t) n_layers);
     capture->layer_chunks.resize((size_t) n_layers);
     capture->layer_rows_written.assign((size_t) n_layers, 0);

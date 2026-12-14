@@ -1153,6 +1153,7 @@ int main(int argc, char ** argv) {
             { "chat_template_caps",      ctx_server.chat_template_caps },
             { "bos_token",                   llama_token_bos(ctx_server.model) == LLAMA_TOKEN_NULL ? std::string() : common_token_to_piece(ctx_server.ctx, llama_token_bos(ctx_server.model), /* special= */ true)},
             { "eos_token",                   common_token_to_piece(ctx_server.ctx, llama_token_eos(ctx_server.model), /* special= */ true)},
+            { "media_marker",                get_media_marker() },
             { "model_path",                  ctx_server.params_base.model },
             { "modalities",                  json {
                 {"vision", ctx_server.chat_params.allow_image},
@@ -1188,6 +1189,7 @@ int main(int argc, char ** argv) {
                 {"vision", ctx_server.chat_params.allow_image},
                 {"audio",  ctx_server.chat_params.allow_audio},
             } },
+            { "media_marker",                get_media_marker() },
              { "n_ctx",                       ctx_server.n_ctx }
         };
         res.set_content(data.dump(), "application/json; charset=utf-8");

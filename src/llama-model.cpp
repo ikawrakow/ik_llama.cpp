@@ -88,6 +88,28 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
         },
     },
     {
+        LLM_ARCH_DORY,
+        {
+            { LLM_TENSOR_TOKEN_EMBD,      "token_embd" },
+            { LLM_TENSOR_OUTPUT,          "output" },
+            { LLM_TENSOR_OUTPUT_SCALE,    "output_scale" },
+            // even physical modules are attention, odd ones are MLP
+            { LLM_TENSOR_ATTN_Q,          "blk.%d.attn_q" },
+            { LLM_TENSOR_ATTN_K,          "blk.%d.attn_k" },
+            { LLM_TENSOR_ATTN_V,          "blk.%d.attn_v" },
+            { LLM_TENSOR_ATTN_OUT,        "blk.%d.attn_output" },
+            { LLM_TENSOR_ATTN_GATE,       "blk.%d.attn_gate" },
+            { LLM_TENSOR_ATTN_QK_SCALE,   "blk.%d.attn_qk_scale" },
+            { LLM_TENSOR_ATTN_GATE_SCALE, "blk.%d.attn_gate_scale" },
+            { LLM_TENSOR_FFN_GATE,        "blk.%d.ffn_gate" },
+            { LLM_TENSOR_FFN_UP,          "blk.%d.ffn_up" },
+            { LLM_TENSOR_FFN_DOWN,        "blk.%d.ffn_down" },
+            { LLM_TENSOR_FFN_GATE_SCALE,  "blk.%d.ffn_gate_scale" },
+            { LLM_TENSOR_FFN_UP_SCALE,    "blk.%d.ffn_up_scale" },
+            { LLM_TENSOR_RESIDUAL_ALPHA,  "blk.%d.residual_alpha" },
+        },
+    },
+    {
         LLM_ARCH_INKLING2_LOOP,
         {
             { LLM_TENSOR_TOKEN_EMBD,          "token_embd" },
@@ -1150,6 +1172,32 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
         },
     },
     {
+        LLM_ARCH_MINICPM5_MOE,
+        {
+            { LLM_TENSOR_TOKEN_EMBD,      "token_embd" },
+            { LLM_TENSOR_OUTPUT_NORM,     "output_norm" },
+            { LLM_TENSOR_OUTPUT,          "output" },
+            { LLM_TENSOR_ATTN_NORM,       "blk.%d.attn_norm" },
+            { LLM_TENSOR_ATTN_Q,          "blk.%d.attn_q" },
+            { LLM_TENSOR_ATTN_K,          "blk.%d.attn_k" },
+            { LLM_TENSOR_ATTN_V,          "blk.%d.attn_v" },
+            { LLM_TENSOR_ATTN_OUT,        "blk.%d.attn_output" },
+            { LLM_TENSOR_ATTN_GATE,       "blk.%d.attn_gate" },
+            { LLM_TENSOR_FFN_NORM,        "blk.%d.ffn_norm" },
+            { LLM_TENSOR_FFN_GATE,        "blk.%d.ffn_gate" },
+            { LLM_TENSOR_FFN_DOWN,        "blk.%d.ffn_down" },
+            { LLM_TENSOR_FFN_UP,          "blk.%d.ffn_up" },
+            { LLM_TENSOR_FFN_GATE_INP,    "blk.%d.ffn_gate_inp" },
+            { LLM_TENSOR_FFN_EXP_PROBS_B, "blk.%d.exp_probs_b" },
+            { LLM_TENSOR_FFN_GATE_EXPS,   "blk.%d.ffn_gate_exps" },
+            { LLM_TENSOR_FFN_DOWN_EXPS,   "blk.%d.ffn_down_exps" },
+            { LLM_TENSOR_FFN_UP_EXPS,     "blk.%d.ffn_up_exps" },
+            { LLM_TENSOR_FFN_GATE_SHEXP,  "blk.%d.ffn_gate_shexp" },
+            { LLM_TENSOR_FFN_DOWN_SHEXP,  "blk.%d.ffn_down_shexp" },
+            { LLM_TENSOR_FFN_UP_SHEXP,    "blk.%d.ffn_up_shexp" },
+        },
+    },
+    {
         LLM_ARCH_GEMMA,
         {
             { LLM_TENSOR_TOKEN_EMBD,      "token_embd" },
@@ -1743,6 +1791,8 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
             { LLM_TENSOR_ENGRAM_K,               "blk.%d.engram_k" },
             { LLM_TENSOR_ENGRAM_Q,               "blk.%d.engram_q" },
             { LLM_TENSOR_ENGRAM_WKV,             "blk.%d.engram_wkv" },
+            { LLM_TENSOR_ENGRAM_KV,              "blk.%d.engram_kv" },
+            { LLM_TENSOR_ENGRAM_GATE,            "blk.%d.engram_gate" },
         },
     },
     {
@@ -2245,6 +2295,15 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
             { LLM_TENSOR_NEXTN_ENORM,        "blk.%d.nextn.enorm" },
             { LLM_TENSOR_NEXTN_HNORM,        "blk.%d.nextn.hnorm" },
             { LLM_TENSOR_LAYER_OUT_NORM,     "blk.%d.layer_output_norm" },
+            { LLM_TENSOR_LOOP_ATTN_CTRL_DOWN,   "blk.%d.loop_attn_ctrl_down" },
+            { LLM_TENSOR_LOOP_ATTN_CTRL_FORGET, "blk.%d.loop_attn_ctrl_forget" },
+            { LLM_TENSOR_LOOP_ATTN_CTRL_GAIN,   "blk.%d.loop_attn_ctrl_gain" },
+            { LLM_TENSOR_LOOP_FFN_CTRL_DOWN,    "blk.%d.loop_ffn_ctrl_down" },
+            { LLM_TENSOR_LOOP_FFN_CTRL_FORGET,  "blk.%d.loop_ffn_ctrl_forget" },
+            { LLM_TENSOR_LOOP_FFN_CTRL_GAIN,    "blk.%d.loop_ffn_ctrl_gain" },
+            { LLM_TENSOR_LOOP_MSG_QUERY,        "blk.%d.loop_msg_query" },
+            { LLM_TENSOR_DECISION_QUERY,        "decision.query" },
+            { LLM_TENSOR_DECISION_KEY,          "decision.key" },
         },
     },
     {
@@ -2829,6 +2888,59 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
         },
     },
     {
+        LLM_ARCH_KIMI_K3,
+        {
+            { LLM_TENSOR_ATTN_GATE,         "blk.%d.attn_gate" },
+            { LLM_TENSOR_ATTN_K,            "blk.%d.attn_k" },
+            { LLM_TENSOR_ATTN_KV_A_MQA,     "blk.%d.attn_kv_a_mqa" },
+            { LLM_TENSOR_ATTN_KV_A_NORM,    "blk.%d.attn_kv_a_norm" },
+            { LLM_TENSOR_ATTN_KV_B,         "blk.%d.attn_kv_b" },
+            { LLM_TENSOR_ATTN_K_B,          "blk.%d.attn_k_b" },
+            { LLM_TENSOR_ATTN_NORM,         "blk.%d.attn_norm" },
+            { LLM_TENSOR_ATTN_OUT,          "blk.%d.attn_output" },
+            { LLM_TENSOR_ATTN_Q,            "blk.%d.attn_q" },
+            { LLM_TENSOR_ATTN_Q_A,          "blk.%d.attn_q_a" },
+            { LLM_TENSOR_ATTN_Q_A_NORM,     "blk.%d.attn_q_a_norm" },
+            { LLM_TENSOR_ATTN_Q_B,          "blk.%d.attn_q_b" },
+            { LLM_TENSOR_ATTN_RES_SCORE,    "blk.%d.attn_res_score" },
+            { LLM_TENSOR_ATTN_V,            "blk.%d.attn_v" },
+            { LLM_TENSOR_ATTN_V_B,          "blk.%d.attn_v_b" },
+            { LLM_TENSOR_FFN_DOWN,          "blk.%d.ffn_down" },
+            { LLM_TENSOR_FFN_DOWN_EXP,      "blk.%d.ffn_down.%d" },
+            { LLM_TENSOR_FFN_DOWN_EXPS,     "blk.%d.ffn_down_exps" },
+            { LLM_TENSOR_FFN_DOWN_SHEXP,    "blk.%d.ffn_down_shexp" },
+            { LLM_TENSOR_FFN_EXP_PROBS_B,   "blk.%d.exp_probs_b" },
+            { LLM_TENSOR_FFN_GATE,          "blk.%d.ffn_gate" },
+            { LLM_TENSOR_FFN_GATE_EXP,      "blk.%d.ffn_gate.%d" },
+            { LLM_TENSOR_FFN_GATE_EXPS,     "blk.%d.ffn_gate_exps" },
+            { LLM_TENSOR_FFN_GATE_INP,      "blk.%d.ffn_gate_inp" },
+            { LLM_TENSOR_FFN_GATE_SHEXP,    "blk.%d.ffn_gate_shexp" },
+            { LLM_TENSOR_FFN_NORM,          "blk.%d.ffn_norm" },
+            { LLM_TENSOR_FFN_RES_SCORE,     "blk.%d.ffn_res_score" },
+            { LLM_TENSOR_FFN_ROUTED_DOWN,   "blk.%d.ffn_routed_down" },
+            { LLM_TENSOR_FFN_ROUTED_NORM,   "blk.%d.ffn_routed_norm" },
+            { LLM_TENSOR_FFN_ROUTED_UP,     "blk.%d.ffn_routed_up" },
+            { LLM_TENSOR_FFN_UP,            "blk.%d.ffn_up" },
+            { LLM_TENSOR_FFN_UP_EXP,        "blk.%d.ffn_up.%d" },
+            { LLM_TENSOR_FFN_UP_EXPS,       "blk.%d.ffn_up_exps" },
+            { LLM_TENSOR_FFN_UP_SHEXP,      "blk.%d.ffn_up_shexp" },
+            { LLM_TENSOR_OUTPUT,            "output" },
+            { LLM_TENSOR_OUTPUT_NORM,       "output_norm" },
+            { LLM_TENSOR_OUTPUT_RES_SCORE,  "output_res_score" },
+            { LLM_TENSOR_SSM_A_NOSCAN,      "blk.%d.ssm_a" },
+            { LLM_TENSOR_SSM_BETA,          "blk.%d.ssm_beta" },
+            { LLM_TENSOR_SSM_CONV1D_K,      "blk.%d.ssm_conv1d_k" },
+            { LLM_TENSOR_SSM_CONV1D_Q,      "blk.%d.ssm_conv1d_q" },
+            { LLM_TENSOR_SSM_CONV1D_V,      "blk.%d.ssm_conv1d_v" },
+            { LLM_TENSOR_SSM_DT,            "blk.%d.ssm_dt" },
+            { LLM_TENSOR_SSM_F_A,           "blk.%d.ssm_f_a" },
+            { LLM_TENSOR_SSM_F_B,           "blk.%d.ssm_f_b" },
+            { LLM_TENSOR_SSM_G,             "blk.%d.ssm_g" },
+            { LLM_TENSOR_SSM_NORM,          "blk.%d.ssm_norm" },
+            { LLM_TENSOR_TOKEN_EMBD,        "token_embd" },
+        },
+    },
+    {
         LLM_ARCH_UNKNOWN,
         {
             { LLM_TENSOR_TOKEN_EMBD,         "token_embd" },
@@ -2971,6 +3083,8 @@ std::string llama_model_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_IQ5_KS_R4:return "IQ5_KS_R4 - 5.25 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ5_KS_R16:return "IQ5_KS_R16 - 5.25 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ4_KSS:  return "IQ4_KSS - 4.0 bpw";
+        case LLAMA_FTYPE_MOSTLY_IQ4_NT:   return "IQ4_NT - 4.1 bpw";
+        case LLAMA_FTYPE_MOSTLY_IQ3_NT:   return "IQ3_NT - 3.1 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ5_KS:   return "IQ5_KS - 5.25 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ2_K:    return "IQ2_K - 2.375 bpw";
         case LLAMA_FTYPE_MOSTLY_IQ2_K_R4: return "IQ2_K_R4 - 2.375 bpw";
@@ -3052,6 +3166,7 @@ const char * llama_model_type_name(e_model type) {
         case MODEL_13B:           return "13B";
         case MODEL_14B:           return "14B";
         case MODEL_15B:           return "15B";
+        case MODEL_15B_A2_5B:     return "15B.A2.5B";
         case MODEL_16B:           return "16B";
         case MODEL_20B:           return "20B";
         case MODEL_27B:           return "27B";
@@ -3331,6 +3446,11 @@ size_t llama_model::cache_size(int il, ggml_type type_k, ggml_type type_v, ggml_
         }
         return size;
     }
+    if (arch == LLM_ARCH_KIMI_K3) {
+        const uint32_t k_rows = llama_kv_layer_rows(hparams, il, kv_size, swa_compress && supports_swa_compress(), n_ubatch,
+                                                    llama_kv_cache::get_padding(flash_attn));
+        return ggml_row_size(type_k, hparams.n_embd_head_k(il)) * hparams.n_head_kv(il) * k_rows;
+    }
     bool is_mla_attn = is_mla_model();
     if (is_mla_attn && mla_attn) {
         auto n_embd_head_qk_rope = hparams.n_rot;
@@ -3394,7 +3514,9 @@ size_t llama_model::cache_size(int il, ggml_type type_k, ggml_type type_v, ggml_
     // pooled key per block of `ratio` cells
     if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0 && hparams.is_qsa(il)) {
         const uint32_t ratio = hparams.dsv4_compress_ratios[il];
-        k_size += ggml_row_size(idx_type_k, hparams.indexer_head_size) * (rows + (rows + ratio - 1)/ratio);
+        const uint32_t pool_rows = n_seq_max > 1
+                ? GGML_PAD((rows/ratio + 1)*n_seq_max, 32) : (rows + ratio - 1)/ratio;
+        k_size += ggml_row_size(idx_type_k, hparams.indexer_head_size) * (rows + pool_rows);
     }
     // a PLE layer that is not recurrent still gets a state row for its convolution history
     if (hparams.n_embd_ple_conv(il) > 0) {

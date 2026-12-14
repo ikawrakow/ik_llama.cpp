@@ -13,6 +13,14 @@
 extern "C" {
 #endif
 
+struct iqk_exact_cols {
+    const float   * x;    size_t x_nb1;
+    const int32_t * cols;
+    const void    * vals; size_t vals_nb1;
+    int k, bf16;
+    size_t x_nb2;
+};
+
 IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -23,7 +31,7 @@ IQK_API bool iqk_mul_mat_4d(long Nx, long Ny, long ne00,
         long nb02, long nb03, long nb12, long nb13, long nb2, long nb3,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
-        float * C, long stride_C, int ith, int nth);
+        float * C, long stride_C, int ith, int nth, const struct iqk_exact_cols * aec);
 
 IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
         int typeA, const void * A, long strideA,
@@ -35,7 +43,8 @@ IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int ne11, int un
         int typeB, const void * B, long strideB,
         const char * up_b, const char * gate_b,
         float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
-        float situ_beta, float situ_beta_linear, int ith, int nth);
+        float situ_beta, float situ_beta_linear, int ith, int nth,
+        const struct iqk_exact_cols * aec_up, const struct iqk_exact_cols * aec_gate);
 
 IQK_API int iqk_dequant_type(int type, int Ny);
 

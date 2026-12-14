@@ -34,7 +34,6 @@ struct common_speculative_checkpoint {
     int mode = LLAMA_SPEC_CKPT_NONE;
     llama_pos n_past = 0;
     llama_token sampled = LLAMA_TOKEN_NULL;
-    common_sampler * sampler = nullptr;
 
     void clear();
 };
@@ -163,10 +162,7 @@ void common_speculative_accept(common_speculative * spec, uint16_t n_accepted);
 
 bool common_speculative_before_draft(
     common_speculative * spec,
-    llama_model * model,
     llama_context * ctx,
-    common_sampler * sampler_src,
-    const common_params_sampling & sparams,
     llama_seq_id seq_id,
     llama_pos n_past,
     llama_token sampled,
@@ -221,7 +217,6 @@ bool common_speculative_checkpoint_restore(
     common_speculative_checkpoint & ckpt,
     common_speculative * spec,
     llama_context * ctx,
-    common_sampler * sampler_dst,
     llama_seq_id seq_id,
     common_speculative_type spec_type_used,
     llama_token sampled_before,
@@ -233,7 +228,6 @@ bool common_speculative_checkpoint_restore(
 bool common_speculative_commit(
         common_speculative * spec,
         llama_context * ctx,
-        common_sampler * sampler_dst,
         llama_seq_id seq_id,
         llama_token sampled_before,
         const std::vector<llama_token> & ids,

@@ -469,6 +469,7 @@ struct gpt_params {
     int  dsa_top_k         = -1;    // DSA top-k override (<0 => use the model's configured indexer_top_k)
     int  min_experts       = -1;
     float thresh_experts   = 0;
+    llama_flash_attn_type mtmd_flash_attn = LLAMA_FLASH_ATTN_TYPE_DISABLED; // mtmd flash attention, off by defaulty, needs to be explicitly enabled via -mtmd-fa
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool ignore_eos        = false; // ignore generated EOS tokens

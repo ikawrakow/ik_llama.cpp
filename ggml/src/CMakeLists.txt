@@ -194,6 +194,7 @@ if (GGML_IQK_MUL_MAT)
                             iqk/iqk_gemm_floats.cpp
                             iqk/iqk_gemm_kquants.cpp
                             iqk/iqk_gemm_ktquants.cpp
+                            iqk/iqk_gemm_nt.cpp
                             iqk/iqk_gemm_iquants.cpp
                             iqk/iqk_gemm_iqk_quants.cpp
                             iqk/iqk_gemm_1bit.cpp
@@ -204,6 +205,7 @@ if (GGML_IQK_MUL_MAT)
                             iqk/iqk_gemm_floats.h
                             iqk/iqk_gemm_kquants.h
                             iqk/iqk_gemm_ktquants.h
+                            iqk/iqk_gemm_nt.h
                             iqk/iqk_gemm_iquants.h
                             iqk/iqk_gemm_iqk_quants.h
                             iqk/iqk_gemm_1bit.h
@@ -1161,7 +1163,7 @@ if (CMAKE_OSX_ARCHITECTURES      STREQUAL "arm64" OR
                 list(APPEND ARCH_FLAGS -march=native)
             endif()
             list(APPEND ARCH_FLAGS -flax-vector-conversions)
-        elseif (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND GGML_NATIVE AND NOT APPLE)
+        elseif (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND GGML_NATIVE)
             list(APPEND ARCH_FLAGS -mcpu=native)
         endif()
     endif()

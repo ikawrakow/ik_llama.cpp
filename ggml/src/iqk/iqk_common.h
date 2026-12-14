@@ -92,6 +92,8 @@ typedef struct {
     int32_t i2;
 } mmid_row_mapping;
 
+struct iqk_exact_cols;
+
 struct DataInfo {
     float       * s;
     const char  * cy;
@@ -101,6 +103,8 @@ struct DataInfo {
     int           ne11;
     const mmid_row_mapping * row_mapping = nullptr;
     size_t        bs2 = 0;
+    const iqk_exact_cols * aec = nullptr;
+    int           row0 = 0, col0 = 0;
 
     inline const char * src1_row(int iy) const {
         if (!row_mapping) return cy + (cur_y + iy)*by;

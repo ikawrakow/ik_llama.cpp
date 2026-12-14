@@ -1,5 +1,6 @@
 #include "../llama-build-context.h"
 #include "../llama-context.h"
+#include "../llama-loop.h"
 #include "../llama-model.h"
 
 #include <algorithm>
@@ -9,44 +10,31 @@
 #include <unordered_map>
 
 // Saved sources, each RMS-normalized once: keys [n_embd, n, n_tokens]; values, their transpose, for the loop bank.
+// Inkling keeps its own stack (normalized values, suffix + partial); the shared
+// primitives live in llama-loop.h.
 struct inkling_stack {
     std::vector<ggml_tensor *> rows;
     ggml_tensor * keys = nullptr;
 };
 
-static ggml_tensor * inkling_norm(ggml_context * ctx, ggml_tensor * value) {
-    return ggml_rms_norm(ctx, ggml_reshape_3d(ctx, value, value->ne[0], 1, value->ne[1]), 1e-6f);
-}
-
-static ggml_tensor * inkling_append(ggml_context * ctx, ggml_tensor * keys, ggml_tensor * row) {
-    return keys ? ggml_concat(ctx, keys, row, 1) : row;
-}
-
 static void inkling_push(ggml_context * ctx, inkling_stack & stack, ggml_tensor * value) {
-    stack.rows.push_back(inkling_norm(ctx, value));
-    stack.keys = inkling_append(ctx, stack.keys, stack.rows.back());
+    stack.rows.push_back(llama_loop::norm_row(ctx, value));
+    stack.keys = llama_loop::append(ctx, stack.keys, stack.rows.back());
 }
 
 static inkling_stack inkling_sources(ggml_context * ctx, const inkling_stack & blocks, ggml_tensor * partial, int first) {
     inkling_stack stack;
     for (int i = first; i < (int) blocks.rows.size(); ++i) {
         stack.rows.push_back(blocks.rows[i]);
-        stack.keys = inkling_append(ctx, stack.keys, blocks.rows[i]);
+        stack.keys = llama_loop::append(ctx, stack.keys, blocks.rows[i]);
     }
     inkling_push(ctx, stack, partial);
     return stack;
 }
 
 static ggml_tensor * inkling_mix(ggml_context * ctx, const inkling_stack & stack, ggml_tensor * partial, ggml_tensor * query) {
-    auto keys = partial ? inkling_append(ctx, stack.keys, inkling_norm(ctx, partial)) : stack.keys;
-    auto scores = ggml_mul_mat(ctx, query, keys);
-    auto result = ggml_inkling2_mix(ctx, keys, scores, 1.0f / std::sqrt(float(keys->ne[0])));
-    return result;
-}
-
-static ggml_tensor * inkling_row(ggml_context * ctx, ggml_tensor * mixed, int index) {
-    auto view = ggml_view_2d(ctx, mixed, mixed->ne[0], mixed->ne[2], mixed->nb[2], index * mixed->nb[1]);
-    return ggml_is_contiguous(view) ? view : ggml_cont(ctx, view);
+    auto keys = partial ? llama_loop::append(ctx, stack.keys, llama_loop::norm_row(ctx, partial)) : stack.keys;
+    return llama_loop::mix_values(ctx, keys, llama_loop::scores(ctx, keys, query));
 }
 
 static ggml_tensor * inkling_control(ggml_context * ctx, ggml_tensor * dest, ggml_tensor * message, ggml_tensor * down,
@@ -323,7 +311,7 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
             messages = inkling_mix(ctx0, bank, nullptr, query);
         }
         auto blend = [&](ggml_tensor * dest, int stream) {
-            return messages ? inkling_control(ctx0, dest, inkling_row(ctx0, messages, stream), layer.loop_ctrl_down[stream],
+            return messages ? inkling_control(ctx0, dest, llama_loop::row(ctx0, messages, stream), layer.loop_ctrl_down[stream],
                     layer.loop_ctrl_forget[stream], layer.loop_ctrl_gain[stream], norm_rms_eps, gf) : dest;
         };
 
@@ -333,9 +321,9 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
         ggml_tensor * v = x;
         if (ip != 0) {
             auto mixed = inkling_mix(ctx0, blocks, x, layer.attn_res_query);
-            q = inkling_row(ctx0, mixed, 0);
-            k = full ? inkling_row(ctx0, mixed, 1) : q;
-            v = full ? inkling_row(ctx0, mixed, 2) : q;
+            q = llama_loop::row(ctx0, mixed, 0);
+            k = full ? llama_loop::row(ctx0, mixed, 1) : q;
+            v = full ? llama_loop::row(ctx0, mixed, 2) : q;
         }
         q = ggml_fused_rms_norm(ctx0, blend(q, 0), full ? layer.attn_q_inp_norm : layer.attn_norm, norm_rms_eps);
         if (full || messages) {
@@ -362,7 +350,7 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
             }
         }
 
-        auto ffn_input = inkling_row(ctx0, inkling_mix(ctx0, blocks, residual, layer.ffn_res_query), 0);
+        auto ffn_input = llama_loop::row(ctx0, inkling_mix(ctx0, blocks, residual, layer.ffn_res_query), 0);
         ffn_input = ggml_fused_rms_norm(ctx0, blend(ffn_input, 3), layer.ffn_norm, norm_rms_eps);
         auto ffn = llm_build_moe_ffn(ctx0, lctx, ffn_input, layer.ffn_gate_inp,
                 nullptr, nullptr, ffn_down_exps, layer.ffn_exp_probs_b,
@@ -381,7 +369,7 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
         ggml_build_forward_expand(gf, x);
         return gf;
     }
-    x = inkling_row(ctx0, inkling_mix(ctx0, blocks, x, model.output_res_query), 0);
+    x = llama_loop::row(ctx0, inkling_mix(ctx0, blocks, x, model.output_res_query), 0);
     auto norm = model.output_norm;
     if (lctx.dflash.capture) {
         x = ggml_fused_rms_norm(ctx0, x, norm, norm_rms_eps);

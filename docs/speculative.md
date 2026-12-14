@@ -153,6 +153,9 @@ Examples:
 # Single-stage MTP
 ./llama-server [...] --spec-type mtp:n_max=1,p_min=0.0
 
+# MTP from a predictor-only companion GGUF
+./llama-server [...] --model-draft mtp-companion.gguf --spec-type mtp:n_max=1,p_min=0.0
+
 # Single-stage ngram-mod
 ./llama-server [...] --spec-type ngram-mod:n_max=64,n_min=48,ngram_size_n=24
 

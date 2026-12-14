@@ -289,11 +289,11 @@ bool server_context::load_model(const gpt_params& params_) {
     if (!mmproj_path.empty()) {
         mtmd_context_params mparams = mtmd_context_params_default();
         mparams.use_gpu = params_base.mmproj_use_gpu;
+        mparams.flash_attn_type = params_base.mtmd_flash_attn;
         mparams.print_timings = false;
         mparams.n_threads = params_base.n_threads_mtmd != -1 ? params_base.n_threads_mtmd
                              : params_base.n_threads_batch != -1 ? params_base.n_threads_batch
                                                                  : params_base.n_threads;
-        mparams.flash_attn_type = params_base.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
         mparams.verbosity = params_base.verbosity > 0 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_INFO;
         mparams.image_min_tokens = params_base.image_min_tokens;
         mparams.image_max_tokens = params_base.image_max_tokens;
@@ -345,9 +345,8 @@ void server_context::init() {
         SRV_WRN("%s\n", "LFM2 model detected: enabling Jinja chat templates automatically");
     }
 
-    if (!system_prompt.empty() &&
-        (llama_model_is_deepseek4(model) || llama_model_is_openpangu(model))) {
-        throw std::runtime_error("server system prompts are unsupported for openPangu and DeepSeek4 because seq_cp does not copy private cache state");
+    if (!system_prompt.empty() && llama_model_has_recurrent(model)) {
+        throw std::runtime_error("server system prompts are unsupported for recurrent and hybrid models because their state cannot be rewound to the end of the system prompt");
     }
 
     LOG_INFO("initializing slots", { {"n_slots", params_base.n_parallel} });
@@ -601,6 +600,7 @@ void server_slot::reset() {
     rewind_status = false;
 
     generated_token_probs.clear();
+    generated_tokens.clear();
     checkpoint_pos = -1;
     image_just_processed = false;
     do_checkpoint = false;
@@ -1268,6 +1268,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     slot.oai_resp_message_id = "msg_" + random_string();
     slot.oai_resp_fc_id.clear();
     slot.params.timings_per_token = json_value(data, "timings_per_token", false);
+    slot.params.return_tokens = json_value(data, "return_tokens", false);
     slot.params.stream = json_value(data, "stream", false);
     auto stream_opt = json_value(data, "stream_options", json::object());
     slot.params.include_usage = json_value(stream_opt, "include_usage", false);
@@ -2243,9 +2244,8 @@ void server_context::system_prompt_update() {
 }
 
 bool server_context::system_prompt_set(const std::string& sys_prompt) {
-    if (!sys_prompt.empty() &&
-        (llama_model_is_deepseek4(model) || llama_model_is_openpangu(model))) {
-        LOG_ERROR("server system prompts are unsupported for openPangu and DeepSeek4 because seq_cp does not copy private cache state", {});
+    if (!sys_prompt.empty() && model != nullptr && llama_model_has_recurrent(model)) {
+        LOG_ERROR("server system prompts are unsupported for recurrent and hybrid models because their state cannot be rewound to the end of the system prompt", {});
         return false;
     }
 
@@ -2309,6 +2309,9 @@ bool server_context::process_token(completion_token_output& result, server_slot&
     // EOG is a control token, not content; keep it out even with --special.
     const std::string token_str = is_eog ? "" : result.text_to_send;
     slot.sampled = result.tok;
+    if (slot.params.return_tokens) {
+        slot.generated_tokens.push_back(result.tok);
+    }
 
     // search stop word and delete it
     slot.last_gentxt_len = slot.generated_text.size();
@@ -2765,6 +2768,10 @@ void server_context::send_final_response(server_slot& slot) {
         res->data["completion_probabilities"] = probs_vector_to_json(ctx, res->probs_output);
     }
 
+    if (slot.params.return_tokens) {
+        res->data["tokens"] = slot.generated_tokens;
+    }
+
     if (slot.oaicompat) {
         res->data["oaicompat_token_ctr"] = slot.n_decoded;
         res->data["model"] = slot.oaicompat_model;
@@ -3097,7 +3104,18 @@ void server_context::process_single_task(server_task&& task) {
         server_slot* slot;
 
         if (id_slot != -1) {
-            slot = get_slot_by_id(id_slot);
+            // note: allow id_slot to be out of bounds (wrap around)
+            if (id_slot < 0 || id_slot >= (int) slots.size()) {
+                static bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    LOG_WARNING("id_slot is out of range, wrapping around (logged once)", {
+                        {"id_slot", id_slot},
+                        {"n_slots", slots.size()},
+                    });
+                }
+            }
+            slot = get_slot_by_id(id_slot % slots.size());
         }
         else {
             slot = get_available_slot(task);
@@ -3119,7 +3137,7 @@ void server_context::process_single_task(server_task&& task) {
         if (task.data.contains("system_prompt")) {
             std::string sys_prompt = json_value(task.data, "system_prompt", std::string());
             if (!system_prompt_set(sys_prompt)) {
-                send_error(task, "server system prompts are unsupported for openPangu and DeepSeek4", ERROR_TYPE_INVALID_REQUEST);
+                send_error(task, "server system prompts are unsupported for recurrent and hybrid models", ERROR_TYPE_INVALID_REQUEST);
                 break;
             }
 
@@ -4779,7 +4797,6 @@ void server_context::speculative_decoding_accept() {
         if (!common_speculative_commit(
             slot.spec,
             ctx,
-            slot.ctx_sampling,
             slot.id,
             sampled_before,
             ids,
@@ -5594,10 +5611,7 @@ void server_context::update_slots() {
             }
             if (common_speculative_before_draft(
                     slot.spec,
-                    model,
                     ctx,
-                    slot.ctx_sampling,
-                    slot.sparams,
                     slot.id,
                     n_past_pre_spec,
                     slot.sampled,

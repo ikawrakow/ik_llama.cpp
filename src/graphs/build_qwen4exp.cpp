@@ -17,6 +17,13 @@ static ggml_tensor * qwen4exp_grouped_rms(
     return ggml_fused_grouped_rms_norm(ctx0, t, w, hparams.f_norm_rms_eps, hc_dim / x->ne[0]);
 }
 
+static bool qwen4exp_has_lora(llama_context & lctx, ggml_tensor * w) {
+    for (auto & it : lctx.lora_adapters) {
+        if (it.first->get_weight(w)) return true;
+    }
+    return false;
+}
+
 // the low-rank down/up pair is a gate over the normalized streams, not a mixing matrix
 static ggml_tensor * qwen4exp_hc_mix(
         ggml_context      * ctx0,
@@ -39,10 +46,26 @@ static ggml_tensor * qwen4exp_hc_mix(
     ggml_tensor * xn = qwen4exp_grouped_rms(ctx0, hparams, x, w_norm, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
-    ggml_tensor * lo = llm_build_context::llm_build_lora_mm(lctx, ctx0, w_down, xn);
+    ggml_tensor * lo;
+    ggml_tensor * w_both = inject && nt == 1 ? w_down->view_src : nullptr;
+    if (w_both && ggml_is_quantized(w_both->type) &&
+            !qwen4exp_has_lora(lctx, w_down) && !qwen4exp_has_lora(lctx, w_inject)) {
+        ggml_tensor * both = ggml_mul_mat(ctx0, w_both, xn);
+        cb(both, "mix_down_inject", il);
+        const int32_t n_lo  = w_down->ne[1];
+        const int32_t n_inj = w_inject->ne[1];
+        const size_t  o_lo  = w_down->view_offs/w_both->nb[1]*both->nb[0];
+        const size_t  o_inj = w_inject->view_offs/w_both->nb[1]*both->nb[0];
+        lo      = ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, both, n_lo, o_lo), n_lo, 1);
+        *inject = ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, both, n_inj, o_inj), n_inj, 1);
+    } else {
+        lo = llm_build_context::llm_build_lora_mm(lctx, ctx0, w_down, xn);
+        if (inject) {
+            *inject = llm_build_context::llm_build_lora_mm(lctx, ctx0, w_inject, xn);
+        }
+    }
     cb(lo, "mix_down", il);
     if (inject) {
-        *inject = llm_build_context::llm_build_lora_mm(lctx, ctx0, w_inject, xn);
         cb(*inject, "hc_inject", il);
         ggml_build_forward_expand(gf, lo);
         ggml_build_forward_expand(gf, *inject);
@@ -307,11 +330,24 @@ static ggml_tensor * qwen4exp_qsa_mask(
         ggml_build_forward_expand(gf, kr_cpy);
     }
 
-    const int32_t n_blocks = (n_kv + r - 1)/r;
+    const bool multi_seq = lctx.cparams.n_seq_max > 1 && lctx.qsa_multi_active;
+    bool cellwise = false;
+    int32_t n_blocks = multi_seq ? GGML_PAD((n_kv/r + 1)*lctx.cparams.n_seq_max, 32) : (n_kv + r - 1)/r;
+    if (multi_seq) {
+        // the plan of this ubatch, when there is one (the reserve graph keeps the bound above)
+        for (const auto & p : lctx.qsa_multi) {
+            if (p.ratio == r && p.n_blocks <= n_blocks) {
+                n_blocks = p.n_blocks;
+                cellwise = p.cellwise;
+                break;
+            }
+        }
+    }
+    GGML_ASSERT(n_blocks <= kp_cache->ne[1]);
 
     // a raw key never changes once written, so only the blocks this ubatch wrote need pooling
     // again: n_tokens consecutive cells span n_tokens/r, plus one when the run straddles
-    const int32_t n_win = lctx.qsa_pooled_stale ? n_blocks : std::min(n_blocks, (n_tokens + r - 1)/r + 1);
+    const int32_t n_win = multi_seq || lctx.qsa_pooled_stale ? n_blocks : std::min(n_blocks, (n_tokens + r - 1)/r + 1);
 
     llama_context::qsa_input * inp = nullptr;
     for (auto & q : lctx.inp_qsa) {
@@ -324,23 +360,38 @@ static ggml_tensor * qwen4exp_qsa_mask(
         lctx.inp_qsa.emplace_back();
         inp = &lctx.inp_qsa.back();
         inp->ratio      = (int32_t) r;
-        inp->cell_blk   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
-        inp->bias       = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tokens);
+        if (!multi_seq) {
+            inp->cell_blk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
+            inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tokens);
+            inp->cut_mask = inp->bias;
+        }
         inp->win_blocks = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_win);
         inp->win_cells  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, r*n_win);
         inp->win_pos    = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, GGML_MROPE_SECTIONS*n_win);
-        inp->head_w     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens);
-        cb(inp->cell_blk,   "qsa_cell_blk",   -1);
-        cb(inp->bias,       "qsa_bias",       -1);
+        if (lctx.cparams.fused_idx_topk) {
+            inp->head_w = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens);
+        }
+        if (inp->cell_blk) cb(inp->cell_blk, "qsa_cell_blk", -1);
+        if (inp->bias) cb(inp->bias, "qsa_bias", -1);
         cb(inp->win_blocks, "qsa_win_blocks", -1);
         cb(inp->win_cells,  "qsa_win_cells",  -1);
         cb(inp->win_pos,    "qsa_win_pos",    -1);
-        cb(inp->head_w,     "qsa_head_w",     -1);
+        if (inp->head_w) cb(inp->head_w, "qsa_head_w", -1);
         for (ggml_tensor * t : {inp->cell_blk, inp->bias, inp->win_blocks, inp->win_cells, inp->win_pos, inp->head_w}) {
+            if (!t) continue;
             ggml_set_input(t);
             ggml_build_forward_expand(gf, t);
         }
-        inp->cut_mask = inp->bias;
+        if (multi_seq) {
+            if (cellwise) inp->cell_bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, r*n_blocks, n_tokens);
+            else inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_blocks, n_tokens);
+            inp->tail_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, r-1, n_tokens);
+            auto bias = cellwise ? inp->cell_bias : inp->pool_mask;
+            ggml_set_input(bias);
+            ggml_set_input(inp->tail_cells);
+            ggml_build_forward_expand(gf, bias);
+            ggml_build_forward_expand(gf, inp->tail_cells);
+        }
     }
 
     ggml_tensor * k_all = ggml_view_2d(ctx0, kr_cache, idx_dim, n_kv,
@@ -396,6 +447,39 @@ static ggml_tensor * qwen4exp_qsa_mask(
             bctx.n_rot, sections, bctx.rope_type, bctx.n_ctx_orig, bctx.freq_base, bctx.freq_scale,
             bctx.ext_factor, bctx.attn_factor, bctx.beta_fast, bctx.beta_slow);
     cb(q, "qsa_q", il);
+
+
+    if (multi_seq) {
+        // Select whole sequence-local blocks. Mapping a shared cell to one pooled
+        // key would lose another sequence's block when they fork inside a block.
+        const int32_t n_top = cellwise ? std::min(r*n_blocks, top_k_cells) : std::min(n_blocks, top_k_cells/r);
+        ggml_tensor * top = nullptr;
+        if (lctx.cparams.fused_idx_topk && n_top < n_blocks) {
+            // the fused scorer over blocks, with the block mask as its cut and group size 1
+            top = ggml_indexer_topk(ctx0, pooled, q, inp->head_w, inp->pool_mask, nullptr,
+                    GGML_UNARY_OP_RELU, n_top, 1, false, nullptr);
+        } else {
+            auto score = ggml_mul_mat(ctx0, pooled, ggml_reshape_2d(ctx0, ggml_cont(ctx0, q), idx_dim, n_idx_h*n_tokens));
+            score = ggml_reshape_3d(ctx0, score, n_blocks, n_idx_h, n_tokens);
+            score = ggml_relu(ctx0, score);
+            score = ggml_reshape_2d(ctx0, ggml_sum_rows_ext(ctx0, score, 1), n_blocks, n_tokens);
+            if (cellwise) {
+                score = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, score, 1, n_blocks, n_tokens), r, n_blocks, n_tokens, 1);
+                score = ggml_reshape_2d(ctx0, score, r*n_blocks, n_tokens);
+            }
+            score = ggml_add(ctx0, score, cellwise ? inp->cell_bias : inp->pool_mask);
+            top = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top));
+        }
+        const int32_t stride = cellwise ? 1 : r;
+        auto member_ids = ggml_reshape_4d_ext(ctx0, inp->win_cells, GGML_TYPE_F32, stride, r*n_blocks/stride, 1, 1);
+        auto selected = ggml_get_rows(ctx0, member_ids, ggml_reshape_1d(ctx0, top, n_top*n_tokens));
+        selected = ggml_reshape_2d(ctx0, selected, stride*n_top, n_tokens);
+        selected = ggml_concat(ctx0, selected, inp->tail_cells, 0);
+        selected = ggml_reshape_4d_ext(ctx0, selected, GGML_TYPE_I32, stride*n_top + r-1, n_tokens, 1, 1);
+        ggml_build_forward_expand(gf, selected);
+        *top_k_out = selected;
+        return ggml_indexer_mask(ctx0, KQ_mask, selected);
+    }
 
     auto cut_mask = inp->cut_mask;
     GGML_ASSERT(cut_mask);
@@ -625,6 +709,10 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 model.layers[il].hc_attn_norm, model.layers[il].hc_attn_down,
                 model.layers[il].hc_attn_up,   model.layers[il].hc_attn_inject,
                 &inject, n_embd, il, cb);
+        if (!is_mtp && lctx.dflash.capture && lctx.dflash.capture->attn_input && il > 0 &&
+                llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il - 1)) {
+            cb(cur, "l_out", il - 1);
+        }
 
         if (hparams.is_recurrent(il)) {
             cur = delta_opt->build_layer_attn_linear(ctx0, gf, cur, nullptr, il, cb, /* external_residual */ true,
@@ -703,13 +791,14 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
 
         res_hc = qwen4exp_hc_combine(ctx0, hparams, res_hc, cur, inject, n_embd, il, cb);
         res_hc = lctx.cvec.apply_to(ctx0, res_hc, il);
-        if (!is_mtp && lctx.dflash.capture &&
-                llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il)) {
+        const bool tap = !is_mtp && lctx.dflash.capture &&
+                llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il);
+        if (tap && !lctx.dflash.capture->attn_input) {
             ggml_tensor * capture = llama_dflash_hc_mean_for_capture(ctx0, res_hc, hparams.dsv4_hc_mult);
             cb(capture, "l_out", il);
             ggml_build_forward_expand(gf, capture);
         } else {
-            cb(res_hc, "l_out", il);
+            cb(res_hc, tap ? "l_hc" : "l_out", il);
         }
     }
 
@@ -734,7 +823,8 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 nextn.hc_head_norm, nextn.hc_head_down, nextn.hc_head_up,
                 nullptr, nullptr, n_embd, -1, cb);
 
-        cur = llm_build_lora_mm(lctx, ctx0, model.output, cur);
+        auto mtp_output = model.output_mtp ? model.output_mtp : model.output;
+        cur = llm_build_lora_mm(lctx, ctx0, mtp_output, cur);
         cb(cur, "result_output", -1);
         ggml_build_forward_expand(gf, cur);
         return gf;

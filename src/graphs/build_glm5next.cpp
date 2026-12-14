@@ -38,7 +38,7 @@ static ggml_tensor * glm5next_build_hc_pre(
     auto flat   = ggml_reshape_2d(ctx0, x, n_embd * hc, nt);
     auto normed = ggml_rms_norm(ctx0, flat, norm_rms_eps);
     cb(normed, "hc_pre", il);
-    auto mixes = ggml_mul_mat(ctx0, hc_fn, normed);
+    auto mixes = llm_build_context::llm_build_mm(llm.model, ctx0, hc_fn, normed);
     cb(mixes, "hc_pre_mixes", il);
 
     auto all = ggml_hc_pre(ctx0, mixes, hc_scale, hc_base, hc, hparams.dsv4_hc_sinkhorn_iters, hparams.dsv4_hc_eps, 0.0f);
@@ -53,6 +53,31 @@ static ggml_tensor * glm5next_build_hc_pre(
     return llm.build_mhc_weighted_sum(x, pre, n_embd, hc);
 }
 
+// Window inputs of the pooled-key cache (kv_self.kp_l), host-filled in llama_set_inputs: with the
+// cache the graph pools n_win pools per indexer layer instead of all n_pool.
+static void glm5next_build_kpool_window(
+        llm_build_context & llm, ggml_cgraph * gf, int64_t n_pool,
+        ggml_tensor ** win_cells, ggml_tensor ** win_pools) {
+    auto & lctx = llm.lctx;
+    if (lctx.kv_self.kp_l.empty()) {
+        return;
+    }
+    const int64_t r     = llm.hparams.indexer_block_size;
+    const int64_t n_win = llm.worst_case || lctx.kpool_n_win <= 0 ? n_pool
+                        : std::min<int64_t>(n_pool, lctx.kpool_n_win);
+    *win_cells = ggml_new_tensor_1d(llm.ctx0, GGML_TYPE_I32, r * n_win);
+    *win_pools = ggml_new_tensor_1d(llm.ctx0, GGML_TYPE_I32, n_win);
+    lctx.inp_kpool_win_cells = *win_cells;
+    lctx.inp_kpool_win_pools = *win_pools;
+    lctx.kpool_n_scatter     = 0;
+    llm.cb(*win_cells, "inp_kpool_win_cells", -1);
+    llm.cb(*win_pools, "inp_kpool_win_pools", -1);
+    for (ggml_tensor * t : {*win_cells, *win_pools}) {
+        ggml_set_input(t);
+        ggml_build_forward_expand(gf, t);
+    }
+}
+
 // DSA k-pool indexer: scores k-pools of kpool tokens (a pool key is a learned convex mix of
 // the member keys) and returns top-k cell indices [n_sel*kpool, n_tokens] into the KV cache,
 // or nullptr for the dense fallback. The kr_l cache holds [key; gate] per token (2*d wide).
@@ -65,7 +90,9 @@ static ggml_tensor * build_glm5next_dsa_top_k(
         ggml_tensor * pool_cells,     // I32 [kpool*n_pool]   — cell index of each pool member
         ggml_tensor * pool_bias,      // F32 [n_pool, n_tokens] — 0 if pool visible, else -inf
         ggml_tensor * tail_cells,     // I32 [kpool-1, n_tokens, 1, 1] or null — trailing incomplete pool
-        ggml_tensor * ape_slots) {    // I32 [kpool]          — identity [0..kpool-1]
+        ggml_tensor * ape_slots,      // I32 [kpool]          — identity [0..kpool-1]
+        ggml_tensor * win_cells,      // I32 [kpool*n_win] or null - member cells of the pools to pool again
+        ggml_tensor * win_pools) {    // I32 [n_win] or null  - kp_l row of each of them
     auto & lctx    = llm.lctx;
     auto & ctx0    = llm.ctx0;
     auto & hparams = llm.hparams;
@@ -86,11 +113,11 @@ static ggml_tensor * build_glm5next_dsa_top_k(
     }
 
     // ---- indexer key + gate (per token) ----
-    ggml_tensor * k = ggml_mul_mat(ctx0, layer.indexer_attn_k, cur);   // [d, n_tok]
+    ggml_tensor * k = llm_build_context::llm_build_mm(model, ctx0, layer.indexer_attn_k, cur);   // [d, n_tok]
     k = llm_build_context::llm_build_norm(ctx0, k, hparams, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, cb, il);
     cb(k, "dsa_indexer_k", il);
 
-    ggml_tensor * g = ggml_mul_mat(ctx0, layer.indexer_comp_wgate, cur);  // [d, n_tok]
+    ggml_tensor * g = llm_build_context::llm_build_mm(model, ctx0, layer.indexer_comp_wgate, cur);  // [d, n_tok]
     cb(g, "dsa_indexer_gate", il);
 
     // pack [key; gate] into one cache row: [2*d, n_tok]
@@ -111,16 +138,22 @@ static ggml_tensor * build_glm5next_dsa_top_k(
     auto all = ggml_view_2d(ctx0, kv_self.kr_l[il], 2 * d, n_kv, kr_row, 0);
     cb(all, "dsa_cached_all", il);
 
-    // ---- gather pool members: pool_cells indexes which cells belong to each pool ----
-    // pool_cells is 1D [r*n_pool]: membership depends on cache positions, shared across all query tokens
-    auto members = ggml_get_rows(ctx0, all, pool_cells);     // [2*d, r*n_pool]
-    members = ggml_reshape_3d(ctx0, members, 2 * d, r, n_pool);
+    // a pooled key changes only when one of its cells is written, so with the kp_l cache only the
+    // pools in win_pools are pooled here; the other keys are read from the cache
+    ggml_tensor * kp_cache = win_cells && win_pools && (size_t) il < kv_self.kp_l.size() ? kv_self.kp_l[il] : nullptr;
+    ggml_tensor * cells    = kp_cache ? win_cells : pool_cells;
+    const int64_t n_win    = kp_cache ? win_pools->ne[0] : n_pool;
+
+    // ---- gather pool members: cells indexes which cells belong to each pool ----
+    // cells is 1D [r*n_win]: membership depends on cache positions, shared across all query tokens
+    auto members = ggml_get_rows(ctx0, all, cells);     // [2*d, r*n_win]
+    members = ggml_reshape_3d(ctx0, members, 2 * d, r, n_win);
     cb(members, "dsa_pool_members", il);
 
-    // split into keys [d, r, n_pool] and gates [d, r, n_pool] (packed along dim 0)
-    auto m_k = ggml_cont(ctx0, ggml_view_3d(ctx0, members, d, r, n_pool,
+    // split into keys [d, r, n_win] and gates [d, r, n_win] (packed along dim 0)
+    auto m_k = ggml_cont(ctx0, ggml_view_3d(ctx0, members, d, r, n_win,
             members->nb[1], members->nb[2], 0));
-    auto m_g = ggml_cont(ctx0, ggml_view_3d(ctx0, members, d, r, n_pool,
+    auto m_g = ggml_cont(ctx0, ggml_view_3d(ctx0, members, d, r, n_win,
             members->nb[1], members->nb[2], ggml_row_size(members->type, d)));
     cb(m_k, "dsa_pool_k", il);
     cb(m_g, "dsa_pool_g", il);
@@ -134,16 +167,26 @@ static ggml_tensor * build_glm5next_dsa_top_k(
     auto v = ggml_cont(ctx0, ggml_permute(ctx0, m_k, 1, 0, 2, 3));
     auto pooled = ggml_sum_rows(ctx0, ggml_mul(ctx0, v, w));
     pooled = ggml_cont(ctx0, ggml_permute(ctx0, pooled, 1, 0, 2, 3));
-    pooled = ggml_reshape_2d(ctx0, pooled, d, n_pool);
+    pooled = ggml_reshape_2d(ctx0, pooled, d, n_win);
+    if (kp_cache) {
+        cb(pooled, "dsa_indexer_k_pooled_win", il);
+        // score against the scatter's result, not the cache, so the read depends on the write
+        auto kp_all = ggml_set_rows(ctx0, kp_cache, pooled, win_pools);
+        cb(kp_all, "dsa_kpool_scatter", il);
+        // the dense fallback below returns without reading the keys, the rows are written anyway
+        ggml_build_forward_expand(gf, kp_all);
+        lctx.kpool_n_scatter++;
+        pooled = ggml_view_2d(ctx0, kp_all, d, n_pool, ggml_row_size(kp_cache->type, d), 0);
+    }
     cb(pooled, "dsa_indexer_k_pooled", il);
 
     // ---- indexer query (nope-only: no rope) ----
-    auto q = ggml_mul_mat(ctx0, layer.indexer_attn_q_b, qr);  // [d*nh, n_tok]
+    auto q = llm_build_context::llm_build_mm(model, ctx0, layer.indexer_attn_q_b, qr);  // [d*nh, n_tok]
     q = ggml_reshape_3d(ctx0, q, d, nh, n_tok);
     cb(q, "dsa_indexer_q", il);
 
     // relu(x*s) == s*relu(x) for s > 0, so both positive scalars fold into the weights
-    auto wts = ggml_mul_mat(ctx0, layer.indexer_proj, cur);  // [nh, n_tok]
+    auto wts = llm_build_context::llm_build_mm(model, ctx0, layer.indexer_proj, cur);  // [nh, n_tok]
     wts = ggml_scale(ctx0, wts, 1.0f / sqrtf(float(d * nh)));
     wts = ggml_reshape_3d(ctx0, wts, nh, 1, n_tok);
     cb(wts, "dsa_indexer_weights", il);
@@ -239,7 +282,9 @@ static ggml_tensor * build_glm5next_mla_attention(
         ggml_tensor * pool_cells    = nullptr,
         ggml_tensor * pool_bias     = nullptr,
         ggml_tensor * tail_cells    = nullptr,
-        ggml_tensor * ape_slots     = nullptr) {
+        ggml_tensor * ape_slots     = nullptr,
+        ggml_tensor * win_cells     = nullptr,
+        ggml_tensor * win_pools     = nullptr) {
     auto & lctx    = llm.lctx;
     auto & ctx0    = llm.ctx0;
     auto & hparams = llm.hparams;
@@ -258,7 +303,7 @@ static ggml_tensor * build_glm5next_mla_attention(
     cb(cur, "attn_norm", il);
 
     // q = wq_b(wq_a(x)) → [n_head * head_dim, n_tokens]
-    auto qr = ggml_mul_mat(ctx0, layer.wq_a, cur);
+    auto qr = llm_build_context::llm_build_mm(model, ctx0, layer.wq_a, cur);
     cb(qr, "q_a", il);
     qr = llm_build_context::llm_build_norm(ctx0, qr, hparams, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, cb, il);
     cb(qr, "q_a_norm", il);
@@ -267,10 +312,11 @@ static ggml_tensor * build_glm5next_mla_attention(
     // Gate: --dsa flag + indexer tensors present + kpool > 0 + pool metadata created.
     ggml_tensor * top_k = nullptr;
     if (lctx.cparams.dsa && layer.indexer_attn_q_b && hparams.indexer_block_size > 0 && pool_cells) {
-        top_k = build_glm5next_dsa_top_k(llm, gf, il, cur, qr, pool_cells, pool_bias, tail_cells, ape_slots);
+        top_k = build_glm5next_dsa_top_k(llm, gf, il, cur, qr, pool_cells, pool_bias, tail_cells, ape_slots,
+                win_cells, win_pools);
     }
 
-    auto q = ggml_mul_mat(ctx0, layer.wq_b, qr);
+    auto q = llm_build_context::llm_build_mm(model, ctx0, layer.wq_b, qr);
     cb(q, "q", il);
 
     // absorbed: Qcur = wk_b(permute(q)) → [kv_lora_rank, n_tokens, n_head]
@@ -280,7 +326,7 @@ static ggml_tensor * build_glm5next_mla_attention(
     cb(Qcur, "Qcur", il);
 
     // kv_cmpr = norm(wkv_a_mqa(x)) → [kv_lora_rank, n_tokens]
-    auto kv_cmpr = ggml_mul_mat(ctx0, layer.wkv_a_mqa, cur);
+    auto kv_cmpr = llm_build_context::llm_build_mm(model, ctx0, layer.wkv_a_mqa, cur);
     cb(kv_cmpr, "kv_a_mqa", il);
     kv_cmpr = llm_build_context::llm_build_norm(ctx0, kv_cmpr, hparams, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, cb, il);
     cb(kv_cmpr, "kv_compressed", il);
@@ -423,6 +469,8 @@ ggml_cgraph * llm_build_context::build_glm5next_mtp() {
     ggml_tensor * pool_bias  = nullptr;
     ggml_tensor * tail_cells = nullptr;
     ggml_tensor * ape_slots  = nullptr;
+    ggml_tensor * win_cells  = nullptr;
+    ggml_tensor * win_pools  = nullptr;
     const bool use_dsa = lctx.cparams.dsa
         && hparams.indexer_head_size > 0
         && hparams.indexer_block_size > 0
@@ -453,13 +501,14 @@ ggml_cgraph * llm_build_context::build_glm5next_mtp() {
             if (tail_cells) {
                 cb(tail_cells, "inp_kpool_tail", -1);
             }
+            glm5next_build_kpool_window(*this, gf, n_pool, &win_cells, &win_pools);
         }
     }
 
     auto cur = build_mtp_input(mtp_layer, hidden_state, token_emb, il);
     auto inpSA = cur;
     cur = build_glm5next_mla_attention(*this, gf, il, cur, KQ_mask, kq_scale,
-            pool_cells, pool_bias, tail_cells, ape_slots);
+            pool_cells, pool_bias, tail_cells, ape_slots, win_cells, win_pools);
 
     auto ffn_inp = ggml_add(ctx0, cur, inpSA);
     cb(ffn_inp, "mtp_ffn_inp", il);
@@ -545,6 +594,8 @@ ggml_cgraph * llm_build_context::build_glm5next() {
     ggml_tensor * pool_bias  = nullptr;
     ggml_tensor * tail_cells = nullptr;
     ggml_tensor * ape_slots  = nullptr;
+    ggml_tensor * win_cells  = nullptr;
+    ggml_tensor * win_pools  = nullptr;
     const bool use_dsa = lctx.cparams.dsa
         && hparams.indexer_head_size > 0
         && hparams.indexer_block_size > 0
@@ -575,6 +626,7 @@ ggml_cgraph * llm_build_context::build_glm5next() {
             if (tail_cells) {
                 cb(tail_cells, "inp_kpool_tail", -1);
             }
+            glm5next_build_kpool_window(*this, gf, n_pool, &win_cells, &win_pools);
         }
     }
 
@@ -605,7 +657,7 @@ ggml_cgraph * llm_build_context::build_glm5next() {
             // NoPE absorbed MLA (applies attn_norm internally; no residual — mHC handles it).
             // When --dsa is active, the indexer builds a sparse top-k mask; else dense.
             cur = build_glm5next_mla_attention(*this, gf, il, cur, KQ_mask, kq_scale,
-                    pool_cells, pool_bias, tail_cells, ape_slots);
+                    pool_cells, pool_bias, tail_cells, ape_slots, win_cells, win_pools);
         }
 
         inpL = build_mhc_post(cur, post_attn, residual_attn, comb_attn, n_embd, hc, true);
