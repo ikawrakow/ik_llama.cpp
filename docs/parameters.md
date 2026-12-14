@@ -223,7 +223,7 @@ MLA models already have the cache compressed, it doesn't really make sense to co
 | `-ctk, --cache-type-k TYPE` | KV cache data type for K | f16 | Reduces K size in KV which improves speed and reduces memory requirements, but may reduce output quality. |
 | `-ictk, --indexer-cache-type-k TYPE` | Indexer K-cache data type | f16 | [PR 2075](https://github.com/ikawrakow/ik_llama.cpp/pull/2075) |
 | `-ctv, --cache-type-v TYPE` | KV cache data type for V | f16 | See: `-ctk` |
-| `-mtprot, --mtp-requantize-output-tensor type` | Use output requantized to type for MTP | - |  Improves TG performance for when using MTP. It requantizes the tensor on-the-fly while loading the model, see [PR 1809](https://github.com/ikawrakow/ik_llama.cpp/pull/1809) for details and [PR 1810](https://github.com/ikawrakow/ik_llama.cpp/pull/1810) `--extra-output-tensor` as offline requantize alternative. |
+| `-mtprot, --mtp-requantize-output-tensor type` | Use output requantized to type for MTP | - |  Improves TG performance for when using MTP. It requantizes the tensor on-the-fly while loading the model, see [PR 1809](https://github.com/ikawrakow/ik_llama.cpp/pull/1809) for details and [PR 1810](https://github.com/ikawrakow/ik_llama.cpp/pull/1810) `--extra-output-tensor` as offline requantize alternative. Qwen4 supports it too [PR 3151](https://github.com/ikawrakow/ik_llama.cpp/pull/3151). |
 | `--mtmd-kq-type type` | Define the type used for the `K*Q` matrix multiplication | - | Use one of `f16`/`bf16` instead of `f32` to speed up multimodal |
 | `--no-context-shift` | Disable context-shift | - |  |
 | `--context-shift` | Set context-shift | on | auto / on / off / 0 / 1 [PR 973](https://github.com/ikawrakow/ik_llama.cpp/pull/973) |
@@ -248,9 +248,10 @@ Use multimodal models.
 | `--image-min-tokens N` | Minimum number of tokens each image can take, only used by vision models with dynamic resolution | read from model | - |
 | `--image-max-tokens N` | Maximum number of tokens each image can take, only used by vision models with dynamic resolution | read from model | - |
 | `--no-mmproj-offload` | Disable GPU offloading for multimodal projector | enabled | See `--threads-mtmd` |
+| `-mtmd-fa, --mtmd-flash-attn MODE` | Flash attention for the multimodal projector (vision/audio) | off | `auto`, `on` or `off`. Separate from `--flash-attn`; needs to be enabled explicitly. [PR 3126](https://github.com/ikawrakow/ik_llama.cpp/pull/3126) |
 
 Notes:
-- Vision flash attention follows `--flash-attn`; IQK FA runs without a mask, so vision encoding no longer falls back to the scalar path [PR 3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071).
+- MTMD flash attention is off by default. Enable it with `-mtmd-fa on`; IQK FA runs without a mask, so vision encoding can avoid the scalar path [PR 3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071) [PR 3126](https://github.com/ikawrakow/ik_llama.cpp/pull/3126).
 - With `--mmproj`, ngram and suffix self-speculation are supported because they only use the text history (media positions are skipped). MTP/DFlash/DSpark remain the other options [PR 3058](https://github.com/ikawrakow/ik_llama.cpp/pull/3058).
 
 ## GPU Offload
@@ -390,8 +391,8 @@ WIP
 | `-mg, --main-gpu i` | The GPU to use for the model (with split-mode = none) | - |  |
 | `-cuda fa-offset=value` | FP16 precision offset for FA calculation | 0 | Rarely, fp16 precision is inadequate, at least for some models, when computing FA for very long contexts. Value must be a valid floating point number in the interval [0...3] (this is checked and if the supplied value is outside this interval it is ignored). By the default the offset is zero. If you find that a model works up to a given context length but then starts producing gibberish/incoherent output/endless repetitions, it is very likely it is due to f16 overflow in the FA calculation, and using this command line option is likely to solve it. [PR 1198](https://github.com/ikawrakow/ik_llama.cpp/pull/1198) |
 | `-cuda fa-fabsum=1` | Bound the fp16 accumulation error of the tile FA kernel | 0 (off) | Only affects Pascal cards with fast fp16, i.e. compute capability 6.0 and 6.2, where flash attention with head size 64 or 128 uses the f16 tile kernel. The P40 (6.1) takes the f32 tile kernel instead. The f16 tile kernel sums the softmax denominator and the `P*V` product in fp16 over every key, so the error grows with context. With `fa-fabsum=1` these sums go through fp32 accumulators at a fixed block size, which bounds the error independently of the context length. It costs some prefill speed, so it is off by default. [PR 2510](https://github.com/ikawrakow/ik_llama.cpp/pull/2510) |
-| `-cuda dsv4-router=0,1` | Fused sqrt-softplus top-k router (DeepSeek-V4) | 1 (on) | One kernel for the router chain including the following `expert_weights_scale`. Can pick a different expert on exact ties of the selection value. |
-| `-cuda dsv4-hc=0,1` | Fused hyper-connection rms_norm + mixes GEMM (DeepSeek-V4) | 1 (on) | rms_norm (no weight) + the small mixes mat-vec + the Sinkhorn `hc_pre` in two kernels. Different summation order than rms_norm + mul_mat. |
+| `-cuda dsv4-router=0,1` | Fused sqrt-softplus top-k router (DeepSeek-V4/V4.1) | 1 (on) | One kernel for the router chain including the following `expert_weights_scale`. Can pick a different expert on exact ties of the selection value. [PR 3088](https://github.com/ikawrakow/ik_llama.cpp/pull/3088) [PR 3135](https://github.com/ikawrakow/ik_llama.cpp/pull/3135) |
+| `-cuda dsv4-hc=0,1` | Fused hyper-connection rms_norm + mixes GEMM (DeepSeek-V4/V4.1) | 1 (on) | rms_norm (no weight) + the small mixes mat-vec + the Sinkhorn `hc_pre` in two kernels. Different summation order than rms_norm + mul_mat. [PR 3089](https://github.com/ikawrakow/ik_llama.cpp/pull/3089) [PR 3135](https://github.com/ikawrakow/ik_llama.cpp/pull/3135) |
 | `-cuda max-graphs=N` | Cap on the number of cached CUDA graphs | 0 | The cache holds at most N graphs and evicts the least recently used when a new capture exceeds the limit. Default `0` keeps the cache unlimited. Useful to bound VRAM growth in `llama-server` runs with many prompt lengths (e.g. `-cuda max-graphs=1024`). [PR 2715](https://github.com/ikawrakow/ik_llama.cpp/pull/2715) |
 | `--nvfp4-precision MODE` | NVFP4 matmul precision on Blackwell (sm_120/sm_121) | auto | One of `auto`, `w4a4`, `int8`. `w4a4` 4-bit activations, fastest, lower accuracy; `int8` 8-bit activations, more accurate; `auto` uses `w4a4` when the model has input scales, unless it is marked W4A16 or has imatrix data; older ggml-org/llama.cpp W4A16 conversions may need int8. `w4a4` also covers MXFP4 on Blackwell [PR 2880](https://github.com/ikawrakow/ik_llama.cpp/pull/2880). [PR 2868](https://github.com/ikawrakow/ik_llama.cpp/pull/2868) |
 | `--fp8-precision MODE` | FP8 (E4M3) weight matmul precision | auto | One of `auto`, `w8a16`, `w8a8`. `auto` uses W8A8 when the file declares 8-bit activations or has FP8 input scales, otherwise W8A16. `w8a8` uses dynamic E4M3 activations on CUDA Ada/Blackwell and is faster but less accurate; `w8a16` is the exact-mode choice. [PR 2918](https://github.com/ikawrakow/ik_llama.cpp/pull/2918) |
@@ -539,7 +540,7 @@ llama-gguf-split --split --split-max-size 1G --no-tensor-first-split /models/mod
 | `--extra-output-tensor ggml_type` | Requantize and add output tensor of that type. | - | [PR 1810](https://github.com/ikawrakow/ik_llama.cpp/pull/1810) see `--mtp-requantize-output-tensor type` as on-the-fly alternative. |
 | `--fudge-factor` | Value to undo the built-in fudge factors of certain quant types | - | Some quant types now carry built-in fudge factors; supply the matching value from the PR's type/factor table to undo them. [PR 2361](https://github.com/ikawrakow/ik_llama.cpp/pull/2361) |
 | `--slab-size N` | Process tensors larger than N MiB in slabs to limit peak memory | 1024 | `--slab-size 0` disables slab processing (previous behavior). [PR 2537](https://github.com/ikawrakow/ik_llama.cpp/pull/2537) |
-| `--cuda-quantize` | Encode quantization on the CUDA GPU | - | Currently supports `IQ4_KT` and `IQ3_KT` [PR 2572](https://github.com/ikawrakow/ik_llama.cpp/pull/2572), `IQ2_KT` and `IQ1_KT` [PR 2682](https://github.com/ikawrakow/ik_llama.cpp/pull/2682), plus `IQ3_KS`, `IQ4_KS`, `IQ5_KS`, `IQ4_KS_R4`, `IQ4_KS_R16`, `IQ5_KS_R4` [PR 2671](https://github.com/ikawrakow/ik_llama.cpp/pull/2671) |
+| `--cuda-quantize` | Encode quantization on the CUDA GPU | - | Currently supports `IQ4_KT`, `IQ3_KT` [PR 2572](https://github.com/ikawrakow/ik_llama.cpp/pull/2572), `IQ2_KT`, `IQ1_KT` [PR 2682](https://github.com/ikawrakow/ik_llama.cpp/pull/2682), `IQ3_KS`, `IQ4_KS`, `IQ5_KS`, `IQ4_KS_R4`, `IQ4_KS_R16`, `IQ5_KS_R4` [PR 2671](https://github.com/ikawrakow/ik_llama.cpp/pull/2671), `IQ4_NT` and `IQ3_NT` [PR 3161](https://github.com/ikawrakow/ik_llama.cpp/pull/3161) |
 | `-dev, --device DEVICES` | Devices for `--cuda-quantize`: one device = mono (default CUDA0), two or more = multi-GPU row-split; types without a CUDA kernel fall back to CPU | CUDA0 | Example: `llama-quantize --pure --imatrix im.dat --cuda-quantize -dev CUDA0,CUDA1 in.gguf out.gguf IQ4_KT` [PR 2674](https://github.com/ikawrakow/ik_llama.cpp/pull/2674) |
 | `-ts, --tensor-split SPLIT` | Per-device row shares for multi-GPU `--cuda-quantize` (comma-separated) | equal split | Largest-remainder apportionment, ties to lower index. Example: `-ts 3,3,2` [PR 2674](https://github.com/ikawrakow/ik_llama.cpp/pull/2674) |
 | `--estimate-imatrix` | Use an estimated imatrix for quantization, possibly combining with the input imatrix (if specified) | - | No `llama-imatrix` run or calibration data needed; turns off the low-bpw "imatrix missing" checks. With `--imatrix` as well, the estimate is combined with the computed imatrix. [PR 2862](https://github.com/ikawrakow/ik_llama.cpp/pull/2862) |
@@ -548,6 +549,7 @@ llama-gguf-split --split --split-max-size 1G --no-tensor-first-split /models/mod
 Notes:
 - Native FP8 (E4M3) GGUFs load directly. Choose the activation precision with `--fp8-precision auto|w8a16|w8a8`; `auto` selects W8A8 only when the file declares 8-bit activations or has FP8 input scales, and `w8a16` is the exact-mode choice [PR 2918](https://github.com/ikawrakow/ik_llama.cpp/pull/2918).
 - Trellis quants (`IQ1_KT`, `IQ2_KT`, `IQ3_KT`, `IQ4_KT`) can be quantized on AVX2 CPUs and, since [PR 3068](https://github.com/ikawrakow/ik_llama.cpp/pull/3068), on ARM NEON CPUs; `llama-quantize` aborts with an error on other CPUs. [PR 2613](https://github.com/ikawrakow/ik_llama.cpp/pull/2613)
+- `IQ3_NT` / `IQ4_NT` CPU Viterbi quantization is slow; `--cuda-quantize` with an imatrix is recommended [PR 2978](https://github.com/ikawrakow/ik_llama.cpp/pull/2978) [PR 3161](https://github.com/ikawrakow/ik_llama.cpp/pull/3161).
 
 ### Build Arguments
 
@@ -578,6 +580,7 @@ cmake --build build --config Release -j$(nproc)
 | `-DGGML_MAX_CONTEXTS=2048` | Live GGML contexts are allocated dynamically since [PR 2931](https://github.com/ikawrakow/ik_llama.cpp/pull/2931), so this does not cap them. On Windows, values above 512 still raise the model loader's stdio limit for models with many shards (capped at 8192). |
 | `-DGGML_MAX_SRC=N` | The maximum number of GPUs. |
 | `-DGGML_CUDA_USE_DMMV=ON` | Use the DMMV (dequantize + fp16 dot product) kernels where they beat MMVQ. Requires `-DGGML_CUDA_F16=ON` and a GPU with fast fp16. [PR 2781](https://github.com/ikawrakow/ik_llama.cpp/pull/2781) |
+| `-DGGML_HIP_UMA=ON` | Force HIP managed memory for all GPUs. On Linux, integrated GPUs use it automatically; on discrete cards it hurts performance. [PR 3082](https://github.com/ikawrakow/ik_llama.cpp/pull/3082) |
 | `-DGGML_CPU_INTEL_CLIENT=ON` | Build for non-Xeon Intel AVX-512 CPUs (Ice Lake, Rocket Lake, Tiger Lake): `VPDPBUSD` runs only on port 0 there, so the dual-tile `q8_k_r16` kernel from [PR 2813](https://github.com/ikawrakow/ik_llama.cpp/pull/2813) is slower; Zen4/Zen5/Sapphire Rapids should keep it off. [PR 2818](https://github.com/ikawrakow/ik_llama.cpp/pull/2818) |
 | `-DGGML_USE_I32GATHER=ON` | Prefer ZMM gather instructions in the AVX-512 IQK kernels. Requires `GGML_NATIVE=ON` or an explicit `-march` so the macro reaches `ggml/src`. [PR 2818](https://github.com/ikawrakow/ik_llama.cpp/pull/2818) |
 
@@ -600,6 +603,12 @@ CUDA_VISIBLE_DEVICES=0,2 llama-server -m /models/model-bf16.gguf
 | V41_SEPARATE | DeepSeek-V4.1 graph builder. Default `1` (since [PR 2878](https://github.com/ikawrakow/ik_llama.cpp/pull/2878)) uses the separate builder; `V41_SEPARATE=0 llama-server ...` reverts to the original V4.1 builder |
 | LLAMA_LOAD_DIRECT | `1` reads large host tensors (≥ 8 MiB in their own non-mmapped buffer, e.g. pinned CUDA_Host experts) with `O_DIRECT` on Linux through a 64 MiB bounce buffer. Opt-in because it bypasses the page cache, so every load reads from disk again; falls back to buffered reads if `O_DIRECT` is unavailable (tmpfs). Default `0`. [PR 3056](https://github.com/ikawrakow/ik_llama.cpp/pull/3056) |
 | LLAMA_LOAD_THREADS | Number of model-loading workers. Default `8`. [PR 3056](https://github.com/ikawrakow/ik_llama.cpp/pull/3056) |
+| LLAMA_LOAD_DIRECT_SPLIT | Number of threads that split reads of huge `O_DIRECT` tensors (≥ 16 GiB) into interleaved 64 MiB chunks. Default `8`; `1` disables splitting. [PR 3096](https://github.com/ikawrakow/ik_llama.cpp/pull/3096) |
+| GGML_CUDA_HOST_PREFAULT_THREADS | Threads used to prefault pinned host buffers ≥ 8 GiB. Default `32`; `1` restores the old serial path. [PR 3096](https://github.com/ikawrakow/ik_llama.cpp/pull/3096) |
+| GGML_CUDA_ENABLE_UNIFIED_MEMORY | Force HIP managed (unified) memory. On Linux, integrated GPUs use it automatically. [PR 3082](https://github.com/ikawrakow/ik_llama.cpp/pull/3082) |
+| GGML_HIP_NO_UMA | Disable the automatic HIP managed-memory choice for integrated GPUs. [PR 3082](https://github.com/ikawrakow/ik_llama.cpp/pull/3082) |
+| GGML_HIP_NO_MEMINFO_CAP | Use the HIP driver's free-memory value as-is instead of `MemAvailable` on integrated GPUs. [PR 3082](https://github.com/ikawrakow/ik_llama.cpp/pull/3082) |
+| LLAMA_GLM5NEXT_KPOOL_CACHE | `0` disables the GLM5next pooled-indexer-key cache and restores the old graph. [PR 3131](https://github.com/ikawrakow/ik_llama.cpp/pull/3131) |
 
 ## Unique parameters
 
@@ -644,4 +653,5 @@ LLM_ARCH_MISTRAL4,
 LLM_ARCH_MELLUM,
 LLM_ARCH_LAGUNA,
 LLM_ARCH_MUSE_GLIMMER,
+LLM_ARCH_MINICPM5_MOE,
 ```

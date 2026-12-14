@@ -25,7 +25,7 @@ Fork of [llama.cpp](https://github.com/ggerganov/llama.cpp), started in June 202
 
 - Split mode `graph`: graph-parallel multi-GPU inference ([details](#features))
 - MLA and FlashMLA on CPU and CUDA ([details](#flash-mla))
-- IQK quantization: AVX-512 repacking, trellis, ternary, native FP8 and NVFP4 types ([details](#quantization))
+- IQK quantization: AVX-512 repacking, trellis, ternary, FP8/NVFP4 and IQ3_NT/IQ4_NT ([details](#quantization))
 - Speculative decoding: MTP, DFlash/DSpark and self-speculation ([details](#features))
 - MoE: dynamic expert cache, tuner and on-demand tensor reload ([details](#features))
 - Backends: CPU and CUDA, including multi-GPU CUDA quantization ([details](#features))
@@ -112,10 +112,14 @@ Check [Step by step guide](./docker/README.md) for image customization and other
 
 ## Latest News
 
-_Last updated: 2026-12-03. Newest first. Older entries are in the sections below._
+_Last updated: 2026-12-14. Newest first. Older entries are in the sections below._
 
 **Models**
 
+- Dory 1.0 (`dory`, looped nGPT architecture), with KV cache improvements [PR 2992](https://github.com/ikawrakow/ik_llama.cpp/pull/2992) [PR 3148](https://github.com/ikawrakow/ik_llama.cpp/pull/3148)
+- LingLoop / LingLoop-2 variants of BailingMoE3 (`bailingmoe3_loop`), with separate KV/recurrent state per logical slot [PR 3120](https://github.com/ikawrakow/ik_llama.cpp/pull/3120) [PR 3160](https://github.com/ikawrakow/ik_llama.cpp/pull/3160)
+- MiniCPM5-MoE (`minicpm5_moe`): gated GQA, dense lead, sigmoid-routed and shared experts [PR 3114](https://github.com/ikawrakow/ik_llama.cpp/pull/3114)
+- Qwen4 and Qwen4-MoE (`qwen4exp`), including the open Qwen4-35B-A3B, with DFlash2 draft [PR 3083](https://github.com/ikawrakow/ik_llama.cpp/pull/3083) [PR 3103](https://github.com/ikawrakow/ik_llama.cpp/pull/3103) and `-mtprot` support [PR 3151](https://github.com/ikawrakow/ik_llama.cpp/pull/3151)
 - Inkling 2 Mini (`inkling2_loop`: looped MoE, relative-position bias FA, vision), with DFlash2 draft [PR 2967](https://github.com/ikawrakow/ik_llama.cpp/pull/2967) [PR 3028](https://github.com/ikawrakow/ik_llama.cpp/pull/3028) [PR 2994](https://github.com/ikawrakow/ik_llama.cpp/pull/2994)
 - SenseNova-Loop (partial layer loop with per-visit state, mHC, `qwen35`) [PR 2936](https://github.com/ikawrakow/ik_llama.cpp/pull/2936), with DFlash2 draft [PR 3009](https://github.com/ikawrakow/ik_llama.cpp/pull/3009)
 - Nemotron-H / Nemotron 3.5 (Mamba-2 + NoPE attention + squared ReLU FFN/MoE) [PR 2850](https://github.com/ikawrakow/ik_llama.cpp/pull/2850), see [docs/README-nemotron.md](docs/README-nemotron.md)
@@ -127,6 +131,7 @@ _Last updated: 2026-12-03. Newest first. Older entries are in the sections below
 
 **Quantization**
 
+- `IQ4_NT` / `IQ3_NT` nibble and 3-bit trellis types (4.1 / 3.1 bpw), with exact columns, CPU AVX-512/AVX2, CUDA MMVQ/MMQ, MoE exact columns and faster CUDA Viterbi quantization [PR 2978](https://github.com/ikawrakow/ik_llama.cpp/pull/2978) [PR 3142](https://github.com/ikawrakow/ik_llama.cpp/pull/3142) [PR 3161](https://github.com/ikawrakow/ik_llama.cpp/pull/3161)
 - NEON `MXFP4_R8` / `Q2_0_R8` GEMM kernels, and NEON quantization for `IQ1_KT`-`IQ4_KT` [PR 3049](https://github.com/ikawrakow/ik_llama.cpp/pull/3049) [PR 3068](https://github.com/ikawrakow/ik_llama.cpp/pull/3068)
 - CUDA dequant/MMVQ/MMQ/MMQ-ID kernels for CPU-repacked (`-rtr`) `Q3_K_R4`, `MXFP4_R8`, `IQ3_S_R4`, `IQ2_S_R4` and `IQ3_XXS_R4` [PR 3023](https://github.com/ikawrakow/ik_llama.cpp/pull/3023) [PR 3027](https://github.com/ikawrakow/ik_llama.cpp/pull/3027) [PR 3057](https://github.com/ikawrakow/ik_llama.cpp/pull/3057)
 - `Q4_0_4_4`, `Q4_0_4_8` and `Q4_0_8_8` removed [PR 2960](https://github.com/ikawrakow/ik_llama.cpp/pull/2960)
@@ -137,33 +142,50 @@ _Last updated: 2026-12-03. Newest first. Older entries are in the sections below
 **Performance**
 
 - Inkling 2: about 2x faster on CUDA and 1.5x on CPU since the initial support, from the mix, relative-bias FA, fused SiTU and the convolution op [PR 2967](https://github.com/ikawrakow/ik_llama.cpp/pull/2967) [PR 2972](https://github.com/ikawrakow/ik_llama.cpp/pull/2972) [PR 2982](https://github.com/ikawrakow/ik_llama.cpp/pull/2982) [PR 3019](https://github.com/ikawrakow/ik_llama.cpp/pull/3019) [PR 3024](https://github.com/ikawrakow/ik_llama.cpp/pull/3024) [PR 3074](https://github.com/ikawrakow/ik_llama.cpp/pull/3074)
-- Sampling and speculative decode: penalties only on window tokens and direct greedy argmax give up to ~12% more TG on CPU [PR 3001](https://github.com/ikawrakow/ik_llama.cpp/pull/3001); IQK FA split-K for 2-7 token decode [PR 3005](https://github.com/ikawrakow/ik_llama.cpp/pull/3005); parallel recurrent-state restore after rejected drafts [PR 3006](https://github.com/ikawrakow/ik_llama.cpp/pull/3006)
-- CPU vision prefill is about 2x faster at 2048x2048 and up to ~12x at high resolution [PR 3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071); the CUDA FA GQA=5 path improves Nemotron-H long context [PR 2949](https://github.com/ikawrakow/ik_llama.cpp/pull/2949)
-- MoE decode with an empty prompt or `-w 0` no longer keeps the warmup graph: up to ~5x TG on CPU, ~2.6x with `-sm graph` on 2 GPUs [PR 2926](https://github.com/ikawrakow/ik_llama.cpp/pull/2926)
+- DeepSeek-V4/V4.1: fused sqrt-softplus router and HC rms_norm + mixes on CUDA, enabled by default [PR 3088](https://github.com/ikawrakow/ik_llama.cpp/pull/3088) [PR 3089](https://github.com/ikawrakow/ik_llama.cpp/pull/3089) [PR 3135](https://github.com/ikawrakow/ik_llama.cpp/pull/3135)
+- MoE cache: GPU/CPU overlap for share-split layers, direct expert-id lookup and the shared expert inside the overlap window [PR 3060](https://github.com/ikawrakow/ik_llama.cpp/pull/3060) [PR 3093](https://github.com/ikawrakow/ik_llama.cpp/pull/3093) [PR 3092](https://github.com/ikawrakow/ik_llama.cpp/pull/3092)
+- CUDA: MoE prefill MMQ speedups [PR 3102](https://github.com/ikawrakow/ik_llama.cpp/pull/3102), BF16 cuBLAS writes F32 output directly [PR 3156](https://github.com/ikawrakow/ik_llama.cpp/pull/3156), shift-and-mask byte extraction in IQ1/IQ2/IQ3 kernels [PR 3155](https://github.com/ikawrakow/ik_llama.cpp/pull/3155)
+- Qwen4/Dory: fused hyper-connection combine/rms_norm/mix [PR 3147](https://github.com/ikawrakow/ik_llama.cpp/pull/3147), one product for HC down/inject [PR 3109](https://github.com/ikawrakow/ik_llama.cpp/pull/3109), Dory KV cache improvements [PR 3148](https://github.com/ikawrakow/ik_llama.cpp/pull/3148)
+- Indexer and load: faster grouped indexer `top_k` on CPU [PR 3128](https://github.com/ikawrakow/ik_llama.cpp/pull/3128), cached GLM5next pooled indexer keys [PR 3131](https://github.com/ikawrakow/ik_llama.cpp/pull/3131), parallel pinned-buffer prefault and split O_DIRECT reads [PR 3096](https://github.com/ikawrakow/ik_llama.cpp/pull/3096), CUB MaxPairs when available [PR 3115](https://github.com/ikawrakow/ik_llama.cpp/pull/3115)
+- Sampling and speculative decode: penalties only on window tokens and direct greedy argmax speed up CPU sampling [PR 3001](https://github.com/ikawrakow/ik_llama.cpp/pull/3001); IQK FA split-K for 2-7 token decode [PR 3005](https://github.com/ikawrakow/ik_llama.cpp/pull/3005); parallel recurrent-state restore after rejected drafts [PR 3006](https://github.com/ikawrakow/ik_llama.cpp/pull/3006)
+- CPU vision prefill is significantly faster at high resolutions with `-mtmd-fa on` [PR 3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071); the CUDA FA GQA=5 path improves Nemotron-H long context [PR 2949](https://github.com/ikawrakow/ik_llama.cpp/pull/2949)
 
 **Features**
 
+- `-mtmd-fa, --mtmd-flash-attn auto|on|off`: MTMD vision/audio flash attention is now opt-in and off by default [PR 3126](https://github.com/ikawrakow/ik_llama.cpp/pull/3126)
+- Server: `return_tokens` returns the generated token ids in `tokens` [PR 3146](https://github.com/ikawrakow/ik_llama.cpp/pull/3146)
+- DeepSeek-V4.1 unsloth GGUFs and `deepseek41v` mmproj, with Jinja `dict()` [PR 3055](https://github.com/ikawrakow/ik_llama.cpp/pull/3055)
+- `reasoning_effort: "off"` also works inside `chat_template_kwargs` [PR 3098](https://github.com/ikawrakow/ik_llama.cpp/pull/3098)
 - `LLAMA_LOAD_DIRECT=1` (`O_DIRECT` for large host tensors) and `LLAMA_LOAD_THREADS=N` [PR 3056](https://github.com/ikawrakow/ik_llama.cpp/pull/3056)
 - `-feod, --force-expert-offload-device` puts the MoE ops on the default layer device [PR 2933](https://github.com/ikawrakow/ik_llama.cpp/pull/2933)
 - `sweep-bench-tune.py` searches MoE-cache budgets and CPU shares for a sweep and reports the fastest confirmed setting [PR 3008](https://github.com/ikawrakow/ik_llama.cpp/pull/3008)
-- ngram/suffix self-speculation with `--mmproj` [PR 3058](https://github.com/ikawrakow/ik_llama.cpp/pull/3058); CPU vision Flash Attention in `mtmd` (follows `--flash-attn`) with a maskless/padded IQK FA path [PR 3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071)
+- ngram/suffix self-speculation with `--mmproj` [PR 3058](https://github.com/ikawrakow/ik_llama.cpp/pull/3058)
 - DFlash/DSpark reuse the target-window ring buffer and project the draft KV cache during PP [PR 3046](https://github.com/ikawrakow/ik_llama.cpp/pull/3046) [PR 3061](https://github.com/ikawrakow/ik_llama.cpp/pull/3061)
 - Gemma 4 unified vision/audio projectors (`gemma4uv`, `gemma4ua`), including audio input in `llama-mtmd-cli`/`llama-server` [PR 2896](https://github.com/ikawrakow/ik_llama.cpp/pull/2896)
 - Estimated imatrix from the model weights: `--estimate-imatrix`, `--analytical-imatrix FILE` [PR 2862](https://github.com/ikawrakow/ik_llama.cpp/pull/2862)
 
 **Fixes**
 
+- DeepSeek-V4.1-Flash-1017 vision fix [PR 3111](https://github.com/ikawrakow/ik_llama.cpp/pull/3111), Granite tool-call role and generation prefix [PR 3157](https://github.com/ikawrakow/ik_llama.cpp/pull/3157)
+- Qwen4 QSA block construction [PR 3141](https://github.com/ikawrakow/ik_llama.cpp/pull/3141), stale state on recurrent/hybrid models [PR 3145](https://github.com/ikawrakow/ik_llama.cpp/pull/3145), out-of-range `id_slot` wrapping [PR 3153](https://github.com/ikawrakow/ik_llama.cpp/pull/3153)
+- FA: SWA KV trim dropping keys inside the window [PR 3138](https://github.com/ikawrakow/ik_llama.cpp/pull/3138), single-token sink normalization [PR 3129](https://github.com/ikawrakow/ik_llama.cpp/pull/3129)
+- DFlash2 with a grammar decoding slowly [PR 3116](https://github.com/ikawrakow/ik_llama.cpp/pull/3116), MTP companion GGUFs comparing special tokens [PR 3137](https://github.com/ikawrakow/ik_llama.cpp/pull/3137)
+- Windows build after the indexer `top_k` changes [PR 3132](https://github.com/ikawrakow/ik_llama.cpp/pull/3132), Arm F16 x F16 rows shorter than 32 [PR 3118](https://github.com/ikawrakow/ik_llama.cpp/pull/3118)
+- Empty JSON schema treated as any object [PR 3066](https://github.com/ikawrakow/ik_llama.cpp/pull/3066)
 - `IQ3_KS_R16` AVX2 kernel fix [PR 3065](https://github.com/ikawrakow/ik_llama.cpp/pull/3065), checkpoint restore and spill eviction fixes [PR 3067](https://github.com/ikawrakow/ik_llama.cpp/pull/3067), whitespace-only checkpoint divergence [PR 3038](https://github.com/ikawrakow/ik_llama.cpp/pull/3038)
 - MoE-cache lookup with small batches [PR 3030](https://github.com/ikawrakow/ik_llama.cpp/pull/3030), Gemma4 non-causal vision with a compacted SWA cache [PR 3034](https://github.com/ikawrakow/ik_llama.cpp/pull/3034)
 - Sampling: expiring logit bias parsed before the sampler is created, fixing a crash [PR 3020](https://github.com/ikawrakow/ik_llama.cpp/pull/3020); parameters read after `llama_sampling_prepare()`, fixing an abort when a temperature bias expires [PR 3021](https://github.com/ikawrakow/ik_llama.cpp/pull/3021); a sequence-state file not read to its end is refused [PR 2996](https://github.com/ikawrakow/ik_llama.cpp/pull/2996)
 - Server slots that reject a prompt before starting are released instead of staying busy [PR 2970](https://github.com/ikawrakow/ik_llama.cpp/pull/2970); slot/LoRA task errors are delivered to the waiting worker [PR 2995](https://github.com/ikawrakow/ik_llama.cpp/pull/2995); `n_kv` with a hole in the last KV block cell [PR 2964](https://github.com/ikawrakow/ik_llama.cpp/pull/2964)
 - `qwen35` MTP `result_norm` lifetime [PR 2965](https://github.com/ikawrakow/ik_llama.cpp/pull/2965), CUDA `MULTI_ADD+SCALE` fusion bound check [PR 2966](https://github.com/ikawrakow/ik_llama.cpp/pull/2966)
-- `llama-quantize` keeps the input `.input_scale` tensors for `NVFP4_KS`, so converted files run W4A4 under `--nvfp4-precision auto` [PR 2891](https://github.com/ikawrakow/ik_llama.cpp/pull/2891)
 
 ## Model Support
 
 Newest first.
 
+- Dory 1.0 (`dory`, looped nGPT architecture) [PR 2992](https://github.com/ikawrakow/ik_llama.cpp/pull/2992)
+- LingLoop / LingLoop-2 (`bailingmoe3_loop`) [PR 3120](https://github.com/ikawrakow/ik_llama.cpp/pull/3120) [PR 3160](https://github.com/ikawrakow/ik_llama.cpp/pull/3160)
+- MiniCPM5-MoE (`minicpm5_moe`) [PR 3114](https://github.com/ikawrakow/ik_llama.cpp/pull/3114)
+- Qwen4 / Qwen4-MoE (`qwen4exp`, including Qwen4-35B-A3B) [PR 3083](https://github.com/ikawrakow/ik_llama.cpp/pull/3083)
 - Inkling 2 Mini (`inkling2_loop`, looped MoE, vision) [PR 2967](https://github.com/ikawrakow/ik_llama.cpp/pull/2967) [PR 3028](https://github.com/ikawrakow/ik_llama.cpp/pull/3028)
 - SenseNova-Loop (partial layer loop + mHC, `qwen35`) [PR 2936](https://github.com/ikawrakow/ik_llama.cpp/pull/2936)
 - Nemotron-H / Nemotron 3.5 (`nemotron_h`, `nemotron_h_moe`) [PR 2850](https://github.com/ikawrakow/ik_llama.cpp/pull/2850)
@@ -180,8 +202,8 @@ Newest first.
 - Flint [PR 2725](https://github.com/ikawrakow/ik_llama.cpp/pull/2725)
 - Maple (20B-A1B ternary MoE) [PR 2694](https://github.com/ikawrakow/ik_llama.cpp/pull/2694)
 - Ling-3.0 [PR 2295](https://github.com/ikawrakow/ik_llama.cpp/pull/2295), with vision [PR 2609](https://github.com/ikawrakow/ik_llama.cpp/pull/2609)
-- Nanbeige 4.2 [PR 2590](https://github.com/ikawrakow/ik_llama.cpp/pull/2590)
-- Ternary Bonsai 2 / Prism ternary (`PQ2_0`/`PTQ1_0`) [PR 2550](https://github.com/ikawrakow/ik_llama.cpp/pull/2550)
+- Nanbeige 4.x (looped transformer, 4.2 / 4.3) [PR 2590](https://github.com/ikawrakow/ik_llama.cpp/pull/2590)
+- Ternary Bonsai 2.x / Prism ternary (`PQ2_0`/`PTQ1_0`) [PR 2550](https://github.com/ikawrakow/ik_llama.cpp/pull/2550)
 - DeepSeek-V4.1 [PR 2455](https://github.com/ikawrakow/ik_llama.cpp/pull/2455), with vision [PR 2545](https://github.com/ikawrakow/ik_llama.cpp/pull/2545)
 - LFM2.5 [PR 2382](https://github.com/ikawrakow/ik_llama.cpp/pull/2382) and LFM2-MoE [PR 2530](https://github.com/ikawrakow/ik_llama.cpp/pull/2530)
 - K2-Horizon [PR 2435](https://github.com/ikawrakow/ik_llama.cpp/pull/2435) and [PR 2466](https://github.com/ikawrakow/ik_llama.cpp/pull/2466)
@@ -292,6 +314,10 @@ Implemented for Zen4, AVX2, ARM_NEON, Metal, CUDA [PR 682](https://github.com/ik
 
 FP8 E4M3 weights, loaded directly from FP8 GGUFs or produced by conversion/quantization [PR 2918](https://github.com/ikawrakow/ik_llama.cpp/pull/2918). `F8_E4M3_KS` keeps a row scale as for `IQ4_KS`; `F8_E4M3_B128` uses 128-value blocks. CPU has W8A8 (AVX-512 VNNI) and BF16 BFDOT paths, CUDA has mat-vec and MMA kernels including TMA FP8 on Blackwell. `--fp8-precision auto|w8a16|w8a8` chooses the activation precision: `auto` uses W8A8 when the file declares 8-bit activations or carries FP8 input scales, otherwise W8A16; `w8a16` is the exact-mode choice. The converter also reads ModelOpt NVFP4 checkpoints of Qwen3.5 and Qwen4Exp, keeping native FP8 tensors and the MTP head [PR 2919](https://github.com/ikawrakow/ik_llama.cpp/pull/2919).
 
+##### Nibble / 3-bit trellis (`IQ3_NT`, `IQ4_NT`)
+
+`IQ4_NT` (4.1 bpw) and `IQ3_NT` (3.1 bpw) are 4096-state trellis types: `IQ4_NT` indexes the next nibble from the four previous nibbles, `IQ3_NT` uses five previous 3-bit symbols. Values are decoded with four 8-entry tables (`vpshufb` on CPU, `__byte_perm` on CUDA), with a row scale and one scale byte per 128 weights. The four matrix columns with the highest imatrix values are stored exactly as BF16 outliers. CPU has AVX-512 and AVX2 kernels for 1-8 activation columns; there are no ARM NEON or Metal kernels yet. CPU Viterbi quantization is slow, so `--cuda-quantize` with an imatrix is recommended. CUDA quantization is about 45% faster for `IQ4_NT` and 22% for `IQ3_NT` than the initial CUDA quantizer [PR 2978](https://github.com/ikawrakow/ik_llama.cpp/pull/2978) [PR 3142](https://github.com/ikawrakow/ik_llama.cpp/pull/3142) [PR 3161](https://github.com/ikawrakow/ik_llama.cpp/pull/3161).
+
 ##### Retired quantization types
 
 `Q4_0_4_4`, `Q4_0_4_8` and `Q4_0_8_8` were removed [PR 2960](https://github.com/ikawrakow/ik_llama.cpp/pull/2960).
@@ -305,6 +331,7 @@ FP8 E4M3 weights, loaded directly from FP8 GGUFs or produced by conversion/quant
 
 #### Quantization performance improvements 
 
+* `IQ3_NT` / `IQ4_NT`: CPU AVX-512/AVX2 and CUDA MMVQ/MMQ kernels, exact columns, MoE expert-cache support, fused MoE up/gate mat-vec, and faster CUDA Viterbi quantization [PR 2978](https://github.com/ikawrakow/ik_llama.cpp/pull/2978) [PR 3142](https://github.com/ikawrakow/ik_llama.cpp/pull/3142) [PR 3161](https://github.com/ikawrakow/ik_llama.cpp/pull/3161)
 * Native FP8: CPU W8A8 (AVX-512 VNNI) and BF16 BFDOT paths, CUDA mat-vec/MMA and Blackwell TMA FP8 kernels [PR 2918](https://github.com/ikawrakow/ik_llama.cpp/pull/2918)
 * CUDA kernels for CPU-repacked (`-rtr`) `Q3_K_R4`, `MXFP4_R8`, `IQ3_S_R4`, `IQ2_S_R4` and `IQ3_XXS_R4` [PR 3023](https://github.com/ikawrakow/ik_llama.cpp/pull/3023) [PR 3027](https://github.com/ikawrakow/ik_llama.cpp/pull/3027) [PR 3057](https://github.com/ikawrakow/ik_llama.cpp/pull/3057)
 * NEON `MXFP4_R8` and `Q2_0_R8` GEMM kernels, and NEON quantization for `IQ1_KT`-`IQ4_KT` [PR 3049](https://github.com/ikawrakow/ik_llama.cpp/pull/3049) [PR 3068](https://github.com/ikawrakow/ik_llama.cpp/pull/3068)
@@ -322,12 +349,16 @@ FP8 E4M3 weights, loaded directly from FP8 GGUFs or produced by conversion/quant
 
 ## Features
 
+* Server: `return_tokens` returns the generated token ids in `tokens`, including EOG and matched stop-string tokens [PR 3146](https://github.com/ikawrakow/ik_llama.cpp/pull/3146)
+* DeepSeek-V4.1 unsloth GGUFs (`ple.*` Engram layout, shared per-layer table, fused `engram_gate`) and `deepseek41v` mmproj; Jinja `dict()` [PR 3055](https://github.com/ikawrakow/ik_llama.cpp/pull/3055)
+* `reasoning_effort: "off"` inside `chat_template_kwargs` turns thinking off instead of raising a template conflict [PR 3098](https://github.com/ikawrakow/ik_llama.cpp/pull/3098)
+* Qwen4 supports `-mtprot` [PR 3151](https://github.com/ikawrakow/ik_llama.cpp/pull/3151)
 * FP8 E4M3 weights: `F8_E4M3_KS` and `F8_E4M3_B128`, with `--fp8-precision auto|w8a16|w8a8` [PR 2918](https://github.com/ikawrakow/ik_llama.cpp/pull/2918); the converter also handles ModelOpt NVFP4 Qwen3.5/Qwen4Exp checkpoints with native FP8 tensors and the MTP head [PR 2919](https://github.com/ikawrakow/ik_llama.cpp/pull/2919)
 * `LLAMA_LOAD_DIRECT=1` reads large tensors that live in their own host buffer with `O_DIRECT` on Linux; `LLAMA_LOAD_THREADS=N` sets the number of load workers [PR 3056](https://github.com/ikawrakow/ik_llama.cpp/pull/3056)
 * `-feod, --force-expert-offload-device` puts the MoE ops on the default layer device so the scheduler can run RAM-resident experts on the GPU [PR 2933](https://github.com/ikawrakow/ik_llama.cpp/pull/2933)
 * `sweep-bench-tune.py` searches MoE-cache budgets and CPU shares for a sweep and reports the fastest confirmed setting [PR 3008](https://github.com/ikawrakow/ik_llama.cpp/pull/3008)
 * ngram and suffix self-speculation work with `--mmproj`; media positions are left out of the text history [PR 3058](https://github.com/ikawrakow/ik_llama.cpp/pull/3058)
-* `mtmd` follows `--flash-attn` for vision encoding, and IQK FA adds a maskless path with padded support for unaligned K/V lengths (avoiding the slow scalar fallback on CPU) [PR 3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071)
+* `mtmd` vision Flash Attention is opt-in via `-mtmd-fa`/`--mtmd-flash-attn` (off by default), and IQK FA adds a maskless path with padded support for unaligned K/V lengths (avoiding the slow scalar fallback on CPU) [PR 3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071) [PR 3126](https://github.com/ikawrakow/ik_llama.cpp/pull/3126)
 * DFlash/DSpark read target features directly from the ring buffer when contiguous, and project the draft KV cache during prompt processing instead of the first decode step [PR 3046](https://github.com/ikawrakow/ik_llama.cpp/pull/3046) [PR 3061](https://github.com/ikawrakow/ik_llama.cpp/pull/3061)
 * The MoE cache shares entries between layers that use the same expert tensors (looped models) and resolves expert views by the weight they alias [PR 3015](https://github.com/ikawrakow/ik_llama.cpp/pull/3015) [PR 3063](https://github.com/ikawrakow/ik_llama.cpp/pull/3063) [PR 3075](https://github.com/ikawrakow/ik_llama.cpp/pull/3075)
 * Grammar: large repetition upper bounds are treated as unbounded [PR 3069](https://github.com/ikawrakow/ik_llama.cpp/pull/3069), and unanchored JSON-schema patterns become search rules [PR 3035](https://github.com/ikawrakow/ik_llama.cpp/pull/3035)
@@ -336,6 +367,7 @@ FP8 E4M3 weights, loaded directly from FP8 GGUFs or produced by conversion/quant
 * CLIP op for Inkling 2 [PR 2971](https://github.com/ikawrakow/ik_llama.cpp/pull/2971)
 * Split mode `attn` was removed [PR 2929](https://github.com/ikawrakow/ik_llama.cpp/pull/2929)
 * Gemma 4 unified vision/audio projectors (`gemma4uv`, `gemma4ua`), including audio input in `llama-mtmd-cli` and `llama-server` [PR 2896](https://github.com/ikawrakow/ik_llama.cpp/pull/2896)
+* HIP: integrated AMD GPUs use managed memory automatically and report host `MemAvailable`; `GGML_CUDA_ENABLE_UNIFIED_MEMORY`, `GGML_HIP_NO_UMA` and `GGML_HIP_NO_MEMINFO_CAP` override the defaults [PR 3082](https://github.com/ikawrakow/ik_llama.cpp/pull/3082)
 * Estimated imatrix from the model weights: `--estimate-imatrix`, `--analytical-imatrix FILE` [PR 2862](https://github.com/ikawrakow/ik_llama.cpp/pull/2862)
 * `llama-bench`: common options and `-ncmoe` loader [PR 2841](https://github.com/ikawrakow/ik_llama.cpp/pull/2841)
 * `minimax-m3`: BF16 indexer projections [PR 2792](https://github.com/ikawrakow/ik_llama.cpp/pull/2792) and CPU MSA behind `--dsa` [PR 2790](https://github.com/ikawrakow/ik_llama.cpp/pull/2790)
@@ -347,7 +379,7 @@ FP8 E4M3 weights, loaded directly from FP8 GGUFs or produced by conversion/quant
 * MTP decoding support for popular models like GLM-4.x MoE [1270](https://github.com/ikawrakow/ik_llama.cpp/pull/1270), GLM-5.3/glm5next [2548](https://github.com/ikawrakow/ik_llama.cpp/pull/2548), Qwen 3.5/3.6 [1698](https://github.com/ikawrakow/ik_llama.cpp/pull/1698) [1745](https://github.com/ikawrakow/ik_llama.cpp/pull/1745), Gemma 4 [1744](https://github.com/ikawrakow/ik_llama.cpp/pull/1744), GLM 5 [1890](https://github.com/ikawrakow/ik_llama.cpp/pull/1890), Step 3.7 [2250](https://github.com/ikawrakow/ik_llama.cpp/pull/2250), Qwen 3.8 [2369](https://github.com/ikawrakow/ik_llama.cpp/pull/2369) (incl. standalone MTP heads via `-md`)
 * Self speculative decoding, ngram [PR 1261](https://github.com/ikawrakow/ik_llama.cpp/pull/1261), suffix [PR 1646](https://github.com/ikawrakow/ik_llama.cpp/pull/1646)
 * DFlash initial support [PR 1970](https://github.com/ikawrakow/ik_llama.cpp/pull/1970)
-* DFlash 2 support for models like GLM-5.3-Flash and Qwen3.8-Flash-Next [PR 2761](https://github.com/ikawrakow/ik_llama.cpp/pull/2761), Raon-1 mini, SenseNova-Loop [PR 3009](https://github.com/ikawrakow/ik_llama.cpp/pull/3009) and Inkling 2 Mini [PR 2994](https://github.com/ikawrakow/ik_llama.cpp/pull/2994)
+* DFlash 2 support for models like GLM-5.3-Flash and Qwen3.8-Flash-Next [PR 2761](https://github.com/ikawrakow/ik_llama.cpp/pull/2761), Raon-1 mini, SenseNova-Loop [PR 3009](https://github.com/ikawrakow/ik_llama.cpp/pull/3009), Inkling 2 Mini [PR 2994](https://github.com/ikawrakow/ik_llama.cpp/pull/2994) and Qwen4 [PR 3103](https://github.com/ikawrakow/ik_llama.cpp/pull/3103)
 * DSpark initial support [PR 2280](https://github.com/ikawrakow/ik_llama.cpp/pull/2280)
 * Nemotron-H / Nemotron-H-MoE (Mamba-2 + NoPE attention + squared ReLU FFN/MoE) [PR 2850](https://github.com/ikawrakow/ik_llama.cpp/pull/2850),
   incl. Nemotron 3.5 Bolt 74B-A9B; one sequence per context for the Mamba-2 path. See [docs/README-nemotron.md](docs/README-nemotron.md)
@@ -391,11 +423,20 @@ FP8 E4M3 weights, loaded directly from FP8 GGUFs or produced by conversion/quant
 
 ## Performance improvements
 
-* December 3 2026: Inkling 2 convolution op (token generation only for now) [PR 3074](https://github.com/ikawrakow/ik_llama.cpp/pull/3074)
-* December 2 2026: Short IQK MMVQ rows on CUDA use one warp per row [PR 3052](https://github.com/ikawrakow/ik_llama.cpp/pull/3052); masked MoE matmuls return zeros early when no expert id is active [PR 3043](https://github.com/ikawrakow/ik_llama.cpp/pull/3043); CPU vision prefill roughly 2x faster at 2048x2048 and up to ~12x at high resolutions [PR 3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071)
+* December 13 2026: Qwen4 sequence-local QSA blocks for parallel decoding (prototype) [PR 3099](https://github.com/ikawrakow/ik_llama.cpp/pull/3099), shift-and-mask byte extraction in IQ1/IQ2/IQ3 CUDA kernels [PR 3155](https://github.com/ikawrakow/ik_llama.cpp/pull/3155), BF16 cuBLAS writes F32 output directly [PR 3156](https://github.com/ikawrakow/ik_llama.cpp/pull/3156)
+* December 12 2026: Merged up/gate experts are interleaved only once per model [PR 3154](https://github.com/ikawrakow/ik_llama.cpp/pull/3154), CUDA fuses the Qwen4 hyper-connection combine, rms_norm and mix for prompt batches [PR 3147](https://github.com/ikawrakow/ik_llama.cpp/pull/3147), MTP keeps the sampler state after a rejected draft, samples the pending token only when needed, and bounds KV cell scans by `used_max` [PR 3149](https://github.com/ikawrakow/ik_llama.cpp/pull/3149), faster grouped indexer `top_k` on CPU [PR 3128](https://github.com/ikawrakow/ik_llama.cpp/pull/3128)
+* December 11 2026: GLM5next caches pooled indexer keys instead of re-pooling the cache [PR 3131](https://github.com/ikawrakow/ik_llama.cpp/pull/3131), IQK FA adds BF16 K/V on Arm and applies the KQ mask after softcap [PR 3130](https://github.com/ikawrakow/ik_llama.cpp/pull/3130)
+* December 10 2026: Faster cold load with parallel pinned-buffer prefault and split O_DIRECT reads [PR 3096](https://github.com/ikawrakow/ik_llama.cpp/pull/3096), DeepSeek-V4/V4.1 sqrt-softplus router and HC rms_norm + mixes fusions on CUDA [PR 3088](https://github.com/ikawrakow/ik_llama.cpp/pull/3088) [PR 3089](https://github.com/ikawrakow/ik_llama.cpp/pull/3089), enabled by default [PR 3135](https://github.com/ikawrakow/ik_llama.cpp/pull/3135); MoE cache overlaps GPU/CPU experts, uses direct expert-id lookups and runs the shared expert in the overlap window [PR 3060](https://github.com/ikawrakow/ik_llama.cpp/pull/3060) [PR 3093](https://github.com/ikawrakow/ik_llama.cpp/pull/3093) [PR 3092](https://github.com/ikawrakow/ik_llama.cpp/pull/3092) [PR 3091](https://github.com/ikawrakow/ik_llama.cpp/pull/3091)
+* December 9 2026: CUDA indexer top-k skips the sorted buffer when not needed and folds ReLU into the weighted score [PR 3125](https://github.com/ikawrakow/ik_llama.cpp/pull/3125), `k_topk_select` enabled on HIP for more than 1024 columns [PR 3124](https://github.com/ikawrakow/ik_llama.cpp/pull/3124)
+* December 7 2026: Qwen4 hyper-connection down and inject projections share one product at one token [PR 3109](https://github.com/ikawrakow/ik_llama.cpp/pull/3109), CUB MaxPairs for indexer top-k when available [PR 3115](https://github.com/ikawrakow/ik_llama.cpp/pull/3115)
+* December 6 2026: CUDA one warp per row for short MMVQ rows [PR 3108](https://github.com/ikawrakow/ik_llama.cpp/pull/3108)
+* December 5 2026: CUDA MoE prefill MMQ speedups, tiled routed MMQ by expert columns and parallel stream-K fixups [PR 3102](https://github.com/ikawrakow/ik_llama.cpp/pull/3102)
+* December 4 2026: Better `ncmoe` strategy for looped models [PR 3077](https://github.com/ikawrakow/ik_llama.cpp/pull/3077), DeepSeek-V4 KV cell scans stop at `used_max` [PR 3084](https://github.com/ikawrakow/ik_llama.cpp/pull/3084), CUDA q8_1 block sums from the quantized values [PR 3101](https://github.com/ikawrakow/ik_llama.cpp/pull/3101), faster dup on CUDA [PR 3100](https://github.com/ikawrakow/ik_llama.cpp/pull/3100)
+* December 3 2026: Inkling 2 convolution op (token generation only for now) [PR 3074](https://github.com/ikawrakow/ik_llama.cpp/pull/3074), masked fused MoE matmuls skip preparation [PR 3072](https://github.com/ikawrakow/ik_llama.cpp/pull/3072), CUDA FA expands q8_0/q4_0 KV in place for speculative verify [PR 3079](https://github.com/ikawrakow/ik_llama.cpp/pull/3079), expert views created only when needed [PR 3076](https://github.com/ikawrakow/ik_llama.cpp/pull/3076)
+* December 2 2026: Short IQK MMVQ rows on CUDA use one warp per row [PR 3052](https://github.com/ikawrakow/ik_llama.cpp/pull/3052); masked MoE matmuls return zeros early when no expert id is active [PR 3043](https://github.com/ikawrakow/ik_llama.cpp/pull/3043); CPU vision prefill is significantly faster at high resolutions with `-mtmd-fa on` [PR 3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071)
 * December 1 2026: The CPU half of a `--moe-cache-cpu-share` split uses the fused up/gate kernel [PR 3059](https://github.com/ikawrakow/ik_llama.cpp/pull/3059); CUDA concat avoids the two-`cudaMemcpy` path for transposed and contiguous F32 inputs [PR 3048](https://github.com/ikawrakow/ik_llama.cpp/pull/3048)
 * November 30 2026: CUDA FA expands `q8_0`/`q4_0` KV tiles in place for 2-8 row MMA batches [PR 3051](https://github.com/ikawrakow/ik_llama.cpp/pull/3051), Inkling 2 mix op [PR 3024](https://github.com/ikawrakow/ik_llama.cpp/pull/3024)
-* November 27 2026: Repetition/frequency/presence penalties only touch window tokens, and the greedy path takes the argmax directly when nothing else needs the candidate array, up to ~12% more TG on CPU [PR 3001](https://github.com/ikawrakow/ik_llama.cpp/pull/3001); faster AVX2 top-1 [PR 3022](https://github.com/ikawrakow/ik_llama.cpp/pull/3022)
+* November 27 2026: Repetition/frequency/presence penalties only touch window tokens, and the greedy path takes the argmax directly when nothing else needs the candidate array [PR 3001](https://github.com/ikawrakow/ik_llama.cpp/pull/3001); faster AVX2 top-1 [PR 3022](https://github.com/ikawrakow/ik_llama.cpp/pull/3022)
 * November 26 2026: Rejected speculative drafts restore recurrent state with one parallel host copy [PR 3006](https://github.com/ikawrakow/ik_llama.cpp/pull/3006), IQK FA split-K for 2-7 token decode batches [PR 3005](https://github.com/ikawrakow/ik_llama.cpp/pull/3005), delta-net PP split over heads and 32-row blocks [PR 2999](https://github.com/ikawrakow/ik_llama.cpp/pull/2999), fused `ssm_conv_m2` + add + scale [PR 3012](https://github.com/ikawrakow/ik_llama.cpp/pull/3012)
 * November 24 2026: In-place scaling of quantized rows for per-expert folding [PR 2979](https://github.com/ikawrakow/ik_llama.cpp/pull/2979), one softmax row per pass [PR 2984](https://github.com/ikawrakow/ik_llama.cpp/pull/2984)
 * November 22 2026: Inkling 2 gets SiTU folded into the CUDA up/gate op, mix and SSM convolution optimizations, relative-bias FA (also for an F16 cache) [PR 2972](https://github.com/ikawrakow/ik_llama.cpp/pull/2972) [PR 2974](https://github.com/ikawrakow/ik_llama.cpp/pull/2974) [PR 2982](https://github.com/ikawrakow/ik_llama.cpp/pull/2982) [PR 3019](https://github.com/ikawrakow/ik_llama.cpp/pull/3019) [PR 2987](https://github.com/ikawrakow/ik_llama.cpp/pull/2987) [PR 2993](https://github.com/ikawrakow/ik_llama.cpp/pull/2993); CPU FA handles GQA=3 [PR 2975](https://github.com/ikawrakow/ik_llama.cpp/pull/2975)
@@ -477,6 +518,14 @@ FP8 E4M3 weights, loaded directly from FP8 GGUFs or produced by conversion/quant
 
 ## Fixes
 
+* December 14 2026: Granite tool-call role and generation prefix [PR 3157](https://github.com/ikawrakow/ik_llama.cpp/pull/3157), `size_t` compile error [PR 3162](https://github.com/ikawrakow/ik_llama.cpp/pull/3162)
+* December 13 2026: Out-of-range `id_slot` is wrapped as in `llama.cpp` [PR 3153](https://github.com/ikawrakow/ik_llama.cpp/pull/3153)
+* December 12 2026: No stale state on recurrent and hybrid models in `llama-cli`/`llama-server` [PR 3145](https://github.com/ikawrakow/ik_llama.cpp/pull/3145), Qwen4 QSA block construction [PR 3141](https://github.com/ikawrakow/ik_llama.cpp/pull/3141)
+* December 10 2026: DFlash2 selector tables are no longer repacked by `-rtr` [PR 3139](https://github.com/ikawrakow/ik_llama.cpp/pull/3139), FA SWA KV trim dropping keys inside the window [PR 3138](https://github.com/ikawrakow/ik_llama.cpp/pull/3138), MTP companion GGUFs comparing special tokens [PR 3137](https://github.com/ikawrakow/ik_llama.cpp/pull/3137), Windows build after indexer `top_k` changes [PR 3132](https://github.com/ikawrakow/ik_llama.cpp/pull/3132), Arm F16 x F16 rows shorter than 32 [PR 3118](https://github.com/ikawrakow/ik_llama.cpp/pull/3118), single-token sink normalization [PR 3129](https://github.com/ikawrakow/ik_llama.cpp/pull/3129)
+* December 9 2026: Arm Q4_1 K cache quantizes Q to `block_q8_1` [PR 3121](https://github.com/ikawrakow/ik_llama.cpp/pull/3121), DFlash2 decoding with a grammar was slow [PR 3116](https://github.com/ikawrakow/ik_llama.cpp/pull/3116)
+* December 7 2026: DeepSeek-V4.1-Flash-1017 vision fix [PR 3111](https://github.com/ikawrakow/ik_llama.cpp/pull/3111)
+* December 6 2026: CUDA dup uses the F32 copy path only when src and dst have the same shape [PR 3112](https://github.com/ikawrakow/ik_llama.cpp/pull/3112); Qwen4 `ple_conv1d` is no longer repacked by `-rtr` [PR 3107](https://github.com/ikawrakow/ik_llama.cpp/pull/3107)
+* December 3 2026: An empty JSON schema is treated as any object [PR 3066](https://github.com/ikawrakow/ik_llama.cpp/pull/3066), CPU `dup` support for I32 tensors [PR 3073](https://github.com/ikawrakow/ik_llama.cpp/pull/3073)
 * December 2 2026: `IQ3_KS_R16` AVX2 kernel fix [PR 3065](https://github.com/ikawrakow/ik_llama.cpp/pull/3065), checkpoint restore and spill eviction fixes [PR 3067](https://github.com/ikawrakow/ik_llama.cpp/pull/3067), ICC build errors/warnings [PR 3040](https://github.com/ikawrakow/ik_llama.cpp/pull/3040)
 * December 1 2026: A whitespace-only prompt difference no longer invalidates recurrent checkpoints [PR 3038](https://github.com/ikawrakow/ik_llama.cpp/pull/3038)
 * November 30 2026: MoE-cache lookup for small batches [PR 3030](https://github.com/ikawrakow/ik_llama.cpp/pull/3030), Gemma4 non-causal vision with compacted SWA cache [PR 3034](https://github.com/ikawrakow/ik_llama.cpp/pull/3034), GCC 16 aarch64 warnings [PR 3032](https://github.com/ikawrakow/ik_llama.cpp/pull/3032)
@@ -554,10 +603,12 @@ The model and kernel tests added with recent architectures can be run directly w
 
 ```bash
 cd build
-ctest -R 'test-(mamba2|sensenova-loop|quant-scale)' --output-on-failure
+ctest -R 'test-(mamba2|sensenova-loop|dory-loop|quant-scale|moe-cache-shares)' --output-on-failure
 ```
 
-`test-mamba2` compares chunked Mamba-2 conv/scan prefill with token-by-token decoding, `test-sensenova-loop` checks the partial layer-loop execution plan (`phys_layer`/`stored_layer`), and `test-quant-scale` runs `ggml_scale_row_inplace()` over the quant types used for per-expert folding.
+`test-mamba2` compares chunked Mamba-2 conv/scan prefill with token-by-token decoding, `test-sensenova-loop` and `test-dory-loop` check the partial layer-loop plans (`phys_layer`/`stored_layer`), `test-quant-scale` runs `ggml_scale_row_inplace()` over the quant types used for per-expert folding, and `test-moe-cache-shares` covers cache sharing between layers with the same expert tensors.
+
+With CUDA built, the `test-cuda-router-fusion` and `test-hc-epilogue` build targets compare the DeepSeek-V4 router fusion and the HC rms_norm + mixes epilogue against their reference paths.
 
 ## Contributing
 
@@ -572,6 +623,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - [Server](examples/server/README.md)
 - [GBNF grammars](grammars/README.md)
 - [How to build](docs/build.md)
+- [Speculative decoding](docs/speculative.md)
 - [Nemotron-H and Mamba-2](docs/README-nemotron.md)
 - [Running on Docker](docker/README.md)
 - [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
