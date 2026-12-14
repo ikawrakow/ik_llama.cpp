@@ -8197,6 +8197,14 @@ void create_tensors_helper::create_nt_companions() {
             e = (ggml_split_tensor_t *)ex.vals->extra;
             for (int id = 0; id < extra->n_device; ++id) printf("    %ld x %ld x %ld,", e->splits[id] ? e->splits[id]->ne[0] : 0,  e->splits[id] ? e->splits[id]->ne[1] : 0, e->splits[id] ? e->splits[id]->ne[2] : 0);
             printf("\n");
+            for (int id = 0; id < extra->n_device; ++id) {
+                if (!extra->splits[id]) continue;
+                auto & ex_i = model.nt_exact_map[extra->splits[id]];
+                auto e = (ggml_split_tensor_t *)ex.cols->extra;
+                ex_i.cols = e->splits[id];
+                e = (ggml_split_tensor_t *)ex.vals->extra;
+                ex_i.vals = e->splits[id];
+            }
         }
     }
     std::unordered_set<std::string> attached;

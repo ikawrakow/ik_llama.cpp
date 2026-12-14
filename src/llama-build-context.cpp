@@ -1581,11 +1581,17 @@ ggml_tensor * llm_build_context::llm_build_ffn(
                 cur->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
             }
             if (can_fuse_up_gate(split_u, split_g)) {
-                cur = ggml_fused_up_gate(ctx, split_u, split_g, cur, unary_op);
-                cb(cur, "ffn_up_gate", il_cb);
-                *(float *)(cur->op_params + 1) = lctx.model.swiglu_limit(il, lctx.model.arch == LLM_ARCH_BAILINGMOE3);
-                *(float *)(cur->op_params + 2) = lctx.model.hparams.situ_beta;
-                *(float *)(cur->op_params + 3) = lctx.model.hparams.situ_linear_beta;
+                if (lctx.model.nt_exact_cols(split_u) || lctx.model.nt_exact_cols(split_g)) {
+                    auto up_cur   = llm_build_lora_mm(lctx, ctx, split_u, cur);
+                    auto gate_cur = llm_build_lora_mm(lctx, ctx, split_g, cur);
+                    cur = ggml_fused_mul_unary(ctx, gate_cur, up_cur, unary_op);
+                } else {
+                    cur = ggml_fused_up_gate(ctx, split_u, split_g, cur, unary_op);
+                    cb(cur, "ffn_up_gate", il_cb);
+                    *(float *)(cur->op_params + 1) = lctx.model.swiglu_limit(il, lctx.model.arch == LLM_ARCH_BAILINGMOE3);
+                    *(float *)(cur->op_params + 2) = lctx.model.hparams.situ_beta;
+                    *(float *)(cur->op_params + 3) = lctx.model.hparams.situ_linear_beta;
+                }
             } else {
                 auto up_cur   = llm_build_lora_mm(lctx, ctx, split_u, cur);
                 auto gate_cur = llm_build_lora_mm(lctx, ctx, split_g, cur);
