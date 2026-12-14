@@ -54,6 +54,8 @@ struct llama_mmap {
     // Selectively warm [first,last); deferred/VRAM-bound ranges stay cold.
     void prefetch_fragment(size_t first, size_t last);
 
+    void prefetch_rows(void * data, size_t stride, int64_t rows, const int32_t * ids, int n) const;
+
     void unmap_fragment(size_t first, size_t last);
 
     static const bool SUPPORTED;
