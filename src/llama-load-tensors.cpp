@@ -5506,6 +5506,16 @@ bool create_tensors_helper::create_bailingmoe3_tensors(const LLM_TN & tn) {
     model.output_norm = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd});
     model.output      = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab});
 
+    // LingLoop-2 ships an unused (for text) decision head: consume its tensors but skip them.
+    if (const auto * meta = ml.get_tensor_meta(tn(LLM_TENSOR_DECISION_QUERY, "weight").c_str())) {
+        const int64_t n_dec = meta->ne[1];
+        const int flags = llama_model_loader::TENSOR_SKIP | llama_model_loader::TENSOR_NOT_REQUIRED;
+        create_tensor(ctx_output, tn(LLM_TENSOR_DECISION_QUERY, "weight"), {n_embd, n_dec}, flags);
+        create_tensor(ctx_output, tn(LLM_TENSOR_DECISION_QUERY, "bias"),   {n_dec},        flags);
+        create_tensor(ctx_output, tn(LLM_TENSOR_DECISION_KEY,   "weight"), {n_embd, n_dec}, flags);
+        create_tensor(ctx_output, tn(LLM_TENSOR_DECISION_KEY,   "bias"),   {n_dec},        flags);
+    }
+
     for (uint32_t il = 0; il < hparams.n_layer; ++il) {
         auto & layer = model.layers[il];
         ggml_context * ctx_layer = ctx_for_layer(il);

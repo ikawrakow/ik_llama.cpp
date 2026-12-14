@@ -2302,6 +2302,8 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
             { LLM_TENSOR_LOOP_FFN_CTRL_FORGET,  "blk.%d.loop_ffn_ctrl_forget" },
             { LLM_TENSOR_LOOP_FFN_CTRL_GAIN,    "blk.%d.loop_ffn_ctrl_gain" },
             { LLM_TENSOR_LOOP_MSG_QUERY,        "blk.%d.loop_msg_query" },
+            { LLM_TENSOR_DECISION_QUERY,        "decision.query" },
+            { LLM_TENSOR_DECISION_KEY,          "decision.key" },
         },
     },
     {

@@ -1856,6 +1856,7 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         if (model.hparams.n_layer_phys > 0 && model.hparams.n_layer_all > model.hparams.n_layer_phys) {
             quantize &= name.find(".loop_") == std::string::npos && name.rfind("loop_", 0) != 0;
         }
+        quantize &= name.rfind("decision.", 0) != 0;
 
         // Dory: raw learned per-channel nGPT scales and residual rates must stay unquantized
         if (model.arch == LLM_ARCH_DORY) {
@@ -2527,6 +2528,7 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
         if (model.hparams.n_layer_phys > 0 && model.hparams.n_layer_all > model.hparams.n_layer_phys) {
             quantize &= name.find(".loop_") == std::string::npos && name.rfind("loop_", 0) != 0;
         }
+        quantize &= name.rfind("decision.", 0) != 0;
 
         // Dory: raw learned per-channel nGPT scales and residual rates must stay unquantized
         if (model.arch == LLM_ARCH_DORY) {
