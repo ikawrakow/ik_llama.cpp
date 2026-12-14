@@ -5077,6 +5077,84 @@ static int llama_fix_mla_attn(const llama_model & model, int mla_attn, bool flas
     return mla_attn;
 }
 
+static void llm_process_nt_dim0_tensors(const llama_model & model, const std::vector<ggml_tensor *> & nt_dim0_tensors) {
+    if (nt_dim0_tensors.empty()) return;
+
+    std::vector<int32_t> columns_all;
+    std::vector<ggml_bf16_t> values_all;
+    for (auto t : nt_dim0_tensors) {
+        if (!t->extra) {
+            throw std::runtime_error("Found tensor in the list of exact column tensors that is not split between GPUs");
+        }
+        auto it = model.nt_exact_map.find(t);
+        if (it == model.nt_exact_map.end()) {
+            throw std::runtime_error("Found tensor in the list of exact column tensors that does not have an entry in the nt_tensors map");
+        }
+        auto extra = (ggml_split_tensor_t *)t->extra;
+        auto cols  = it->second.cols;
+        auto vals  = it->second.vals;
+        if (!cols || !vals) {
+            throw std::runtime_error("Found bad exact columns entry");
+        }
+        auto cols_extra = (ggml_split_tensor_t *)cols->extra;
+        auto vals_extra = (ggml_split_tensor_t *)vals->extra;
+        if (!cols_extra || !vals_extra) {
+            throw std::runtime_error("Found bad exact columns entry");
+        }
+        if (extra->n_device != cols_extra->n_device || extra->n_device != vals_extra->n_device) {
+            throw std::runtime_error("Found bad exact columns entry");
+        }
+        LLAMA_LOG_INFO("%s: processing exact columns for tensor %s with dim0 split\n", __func__, t->name);
+        LLAMA_LOG_INFO("    cols: %s, %ld x %ld x %ld\n", cols->name, cols->ne[0], cols->ne[1], cols->ne[2]);
+        LLAMA_LOG_INFO("    vals: %s, %ld x %ld x %ld\n", vals->name, vals->ne[0], vals->ne[1], vals->ne[2]);
+        auto nelem_cols = ggml_nelements(cols);
+        auto nelem_vals = ggml_nelements(vals);
+        columns_all.resize(nelem_cols);
+        values_all.resize(nelem_vals);
+        bool fetched = false;
+        //std::vector<int32_t> columns;
+        //std::vector<ggml_bf16_t> values;
+        int first_col = 0;
+        for (int id = 0; id < extra->n_device; ++id) {
+            if (!extra->splits[id]) {
+                if (cols_extra->splits[id] || vals_extra->splits[id]) {
+                    throw std::runtime_error("Found bad exact columns entry");
+                }
+                continue;
+            }
+            if (!cols_extra->splits[id] || !vals_extra->splits[id]) {
+                throw std::runtime_error("Found bad exact columns entry");
+            }
+            if (ggml_backend_buffer_is_host(cols_extra->splits[id]->buffer) || ggml_backend_buffer_is_host(vals_extra->splits[id]->buffer)) {
+                throw std::runtime_error("Found exact column data on the host in split mode graph");
+            }
+            if (!fetched) {
+                ggml_backend_tensor_get(cols_extra->splits[id], columns_all.data(), 0, nelem_cols*sizeof(int32_t));
+                ggml_backend_tensor_get(vals_extra->splits[id], values_all.data(),  0, nelem_vals*sizeof(ggml_bf16_t));
+                fetched = true;
+            }
+            auto columns = columns_all;
+            auto values  = values_all;
+            int last_col = first_col + extra->splits[id]->ne[0];
+            printf("id = %d, first_col = %d, last_col = %d\n", id, first_col, last_col);
+            for (int i = 0; i < (int)cols_extra->splits[id]->ne[0]; ++i) {
+                int col = columns[i];
+                printf("col[%d] = %d\n", i, col);
+                if (col >= first_col && col < last_col) {
+                    columns[i] = col - first_col;
+                } else {
+                    columns[i] = 0;
+                    auto v = values.data() + i*vals->ne[0];
+                    std::memset(v, 0, vals->ne[0]*sizeof(ggml_bf16_t));
+                }
+            }
+            ggml_backend_tensor_set(cols_extra->splits[id], columns.data(), 0, nelem_cols*sizeof(int32_t));
+            ggml_backend_tensor_set(vals_extra->splits[id], values.data(),  0, nelem_vals*sizeof(ggml_bf16_t));
+            first_col = last_col;
+        }
+    }
+}
+
 // Returns false if canceled by progress_callback
 static bool llm_load_tensors(
         llama_model_loader & ml,
@@ -5602,55 +5680,6 @@ static bool llm_load_tensors(
 
     use_mmap_buffer = cth->create_tensors();
 
-    {
-        std::vector<std::pair<ggml_context *, ggml_tensor *>> nt_weights, nt_views;
-        for (auto & it : ctx_map) {
-            for (ggml_tensor * t = ggml_get_first_tensor(it.second); t; t = ggml_get_next_tensor(it.second, t)) {
-                if (t->type == GGML_TYPE_IQ4_NT || t->type == GGML_TYPE_IQ3_NT) (t->view_src ? nt_views : nt_weights).push_back({it.second, t});
-            }
-        }
-        auto nt_companions = [&ml](const ggml_tensor * t, std::string & cname, std::string & vname) {
-            std::string base = ggml_get_name(t);
-            if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) base.resize(base.size() - 7);
-            cname = base + ".nt_cols";
-            vname = base + ".nt_vals";
-            return std::make_pair(ml.get_tensor_meta(cname.c_str()), ml.get_tensor_meta(vname.c_str()));
-        };
-        for (auto & [ctx, t] : nt_views) {
-            std::string cname, vname;
-            if (nt_companions(t, cname, vname).first) {
-                throw std::runtime_error(format("%s has NT exact columns but is loaded as a view of a merged tensor", ggml_get_name(t)));
-            }
-        }
-        for (auto & [ctx, t] : nt_weights) {
-            std::string cname, vname;
-            const auto [cm, vm] = nt_companions(t, cname, vname);
-            if (!cm || !vm) continue;
-            if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH && t->extra) {
-                throw std::runtime_error(format("%s has NT exact columns, which split mode graph does not support", ggml_get_name(t)));
-            }
-            if (cm->type != GGML_TYPE_I32 || (vm->type != GGML_TYPE_BF16 && vm->type != GGML_TYPE_F32) || vm->ne[0] != t->ne[1] ||
-                vm->ne[1] != cm->ne[0] || vm->ne[2] != cm->ne[1] || cm->ne[1] != t->ne[2]) {
-                throw std::runtime_error(format("NT companion tensors of %s have unexpected shapes", ggml_get_name(t)));
-            }
-            auto & ex = model.nt_exact_map[t];
-            ex.cols = ml.create_tensor(ctx, cname, {cm->ne[0], cm->ne[1]});
-            ex.vals = ml.create_tensor(ctx, vname, {vm->ne[0], vm->ne[1], vm->ne[2]});
-        }
-        std::unordered_set<std::string> attached;
-        for (auto & it : model.nt_exact_map) { attached.insert(ggml_get_name(it.second.cols)); attached.insert(ggml_get_name(it.second.vals)); }
-        std::vector<std::pair<std::string, std::vector<int64_t>>> orphans;
-        for (const auto & w : ml.weights) {
-            const std::string n = ggml_get_name(w.tensor);
-            const bool companion = (n.size() > 8 && (n.compare(n.size() - 8, 8, ".nt_cols") == 0 || n.compare(n.size() - 8, 8, ".nt_vals") == 0));
-            if (companion && !attached.count(n)) orphans.push_back({n, std::vector<int64_t>(w.tensor->ne, w.tensor->ne + ggml_n_dims(w.tensor))});
-        }
-        for (auto & [n, ne] : orphans) ml.create_tensor(nullptr, n, ne, llama_model_loader::TENSOR_SKIP);
-        if (!model.nt_exact_map.empty()) {
-            LLAMA_LOG_INFO("%s: NT exact columns for %zu of %zu IQ4_NT/IQ3_NT tensors (%zu companions of unused weights skipped)\n", __func__,
-                    model.nt_exact_map.size(), nt_weights.size(), orphans.size());
-        }
-    }
     // Keep file mappings for deferred tables when the mmap path is off; what
     // aliases vs copies is decided per tensor at load (dense copies under --no-mmap).
     bool keep_ple_mapping = false;
@@ -6041,6 +6070,9 @@ static bool llm_load_tensors(
     if ((model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
                 llm_arch_is_dflash_family(model.arch)) && extra_output_type != GGML_TYPE_COUNT) {
         llm_requantize_output_tensor(model, extra_output_type);
+    }
+    if (const auto & nt_dim0_tensors = cth->get_nt_dim0_tensors(); !dry_run && !nt_dim0_tensors.empty()) {
+        llm_process_nt_dim0_tensors(model, nt_dim0_tensors);
     }
 
     if (use_mmap_buffer || keep_ple_mapping) {

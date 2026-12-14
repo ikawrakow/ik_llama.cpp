@@ -1167,7 +1167,7 @@ static llama_model::nt_exact llm_nt_exact_cols(ggml_context * ctx, const llama_m
         ggml_set_name(v, t->name);
         return v;
     };
-    return { view(ex->cols), view(ex->vals) };
+    return { view(ex->cols), view(ex->vals), {}, {} };
 }
 
 ggml_tensor * llm_build_context::llm_build_mm(const llama_model & model, ggml_context * ctx0,

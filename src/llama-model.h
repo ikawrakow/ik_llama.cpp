@@ -597,7 +597,12 @@ struct llama_model {
     llama_hparams hparams = {};
     llama_vocab   vocab;
 
-    struct nt_exact { struct ggml_tensor * cols = nullptr; struct ggml_tensor * vals = nullptr; };
+    struct nt_exact {
+        ggml_tensor * cols = nullptr;
+        ggml_tensor * vals = nullptr;
+        llama_split_tensor split_cols;
+        llama_split_tensor split_vals;
+    };
     std::unordered_map<const struct ggml_tensor *, nt_exact> nt_exact_map;
     const nt_exact * nt_exact_cols(const struct ggml_tensor * t) const {
         if (!t || nt_exact_map.empty()) return nullptr;
