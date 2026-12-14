@@ -961,9 +961,7 @@ extern "C" {
         GGML_NUMA_STRATEGY_ISOLATE    = 2,
         GGML_NUMA_STRATEGY_NUMACTL    = 3,
         GGML_NUMA_STRATEGY_MIRROR     = 4,
-#ifdef GGML_NUMA_SHARD
         GGML_NUMA_STRATEGY_SHARD      = 5,
-#endif
         GGML_NUMA_STRATEGY_COUNT
     };
 

@@ -712,12 +712,12 @@ GGML_CALL static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer
     if (data == NULL) {
         fprintf(stderr, "%s: failed to allocate buffer of size %zu\n", __func__, size);
         return NULL;
-#ifdef GGML_NUMA_SHARD
     }
+#ifdef GGML_NUMA_SHARD
     if (size >= (32u << 20)) {
         ggml_numa_advise_huge_pages(data, size, true);   // --numa shard only: weights, KV, checkpoints
-#endif
     }
+#endif
 
     return ggml_backend_buffer_init(buft, cpu_backend_buffer_i, data, size);
 }

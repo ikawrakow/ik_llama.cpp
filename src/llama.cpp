@@ -2596,11 +2596,8 @@ bool  llama_kv_cache::llama_ckpt_mode_equal(llama_ckpt_data ckpt_type, int mode)
     return ckpt.selected_spec_mode == mode;
 }
 
-#ifdef GGML_NUMA_SHARD
 bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, int n_threads) {
-#else
-bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens) {
-#endif
+    GGML_UNUSED(n_threads); // used only by --numa shard placement
     if (ckpt.per_step_max_allocated >= max_tokens) {
 #ifdef GGML_NUMA_SHARD
         // reused: place again if the batch thread count changed (the writer partition depends on it)
@@ -5981,10 +5978,10 @@ static bool llm_load_tensors(
     for (ggml_context * ctx : model.ctxs) {
         for (auto * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
             model.tensors_by_name.emplace_back(ggml_get_name(cur), cur);
-#ifdef GGML_NUMA_SHARD
         }
     }
 
+#ifdef GGML_NUMA_SHARD
     // Plan plain CPU buffers together; other host backends retain their own placement.
     // mlock faults pages in, so shard must establish the policy before locking as well as reading.
     if (!dry_run && ggml_numa_shard_active()) {
@@ -5999,9 +5996,9 @@ static bool llm_load_tensors(
                 lock->init(ggml_backend_buffer_get_base(buf));
                 lock->grow_to(ggml_backend_buffer_get_size(buf));
             }
-#endif
         }
     }
+#endif
 
     // load tensor data
     if (!dry_run) {
@@ -12275,11 +12272,7 @@ static bool alloc_conv_windows(llama_kv_cache & kv, int history, int max_tokens)
     return true;
 }
 
-#ifdef GGML_NUMA_SHARD
 static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, llama_ckpt_data ckpt_type, int max_tokens, int n_threads) {
-#else
-static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, llama_ckpt_data ckpt_type, int max_tokens) {
-#endif
     if (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_LFM2) {
         return ckpt_type.type == LLAMA_CHECKPOINT_SPEC && kv.checkpoint_alloc_shadows(ckpt_type) &&
             alloc_conv_windows(kv, model.hparams.n_shortconv_l_cache - 1, max_tokens);
@@ -12325,11 +12318,7 @@ static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & mode
     }
 
 
-#ifdef GGML_NUMA_SHARD
     if (!kv.per_step_alloc(model, max_tokens, n_threads)) {
-#else
-    if (!kv.per_step_alloc(model, max_tokens)) {
-#endif
         kv.save_per_step_ssm = false;
         return false;
     }
@@ -12453,11 +12442,7 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
     const auto prepare_per_step = [&]() {
         return is_dsv4
             ? llama_dsv4_spec_ckpt_prepare(ctx, ckpt_type, LLAMA_SPEC_CKPT_PER_STEP, max_tokens)
-#ifdef GGML_NUMA_SHARD
             : spec_ckpt_try_per_step(kv, ctx->model, ckpt_type, max_tokens, (int) ctx->cparams.n_threads_batch);
-#else
-            : spec_ckpt_try_per_step(kv, ctx->model, ckpt_type, max_tokens);
-#endif
     };
     const auto prepare_gpu_fallback = [&]() {
         // the standard Mamba-2 layout keeps the conv window in k_l; checkpoint_alloc_shadows
