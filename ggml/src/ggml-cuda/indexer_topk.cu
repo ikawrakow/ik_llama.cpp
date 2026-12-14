@@ -87,6 +87,131 @@ static __global__ void k_fused_relu_mul_sum_rows_3(const kq_t * __restrict__ kq,
     dst[ncols*row + col] = sum;
 }
 
+template <bool k_q8_0>
+static __global__ void __launch_bounds__(8*WARP_SIZE, 2)
+k_indexer_score_bm(const half2 * __restrict__ q, const char * __restrict__ k,
+        const float * __restrict__ w, const uint32_t * __restrict__ bm, float * __restrict__ dst,
+        const size_t nbk1, const size_t nbm, const int nrows, const int nhead, const int rows_per_block,
+        const int ntok, const int nkcol) {
+#ifdef INT8_MMA_AVAILABLE
+    using namespace ggml_cuda_mma;
+    typedef tile<16, 8, half2> tile_A;
+    typedef tile< 8, 8, half2> tile_B;
+    typedef tile<16, 8, float> tile_C;
+
+    constexpr int nwarps   = 8;
+    constexpr int D2       = 64;
+    constexpr int D2_pad   = D2 + 4;
+    constexpr int nc_warp  = WARP_SIZE;
+    constexpr int nc_pad   = nc_warp + 8;
+    constexpr int max_head = 64;
+
+    __shared__ half2 q_s[max_head][D2_pad];
+    __shared__ float kq_s[nwarps][tile_A::I][nc_pad];
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp*WARP_SIZE + lane;
+    const int col0 = (blockIdx.x*nwarps + warp)*nc_warp;
+
+    for (int i = ntok*nhead*D2_pad + tid; i < max_head*D2_pad; i += nwarps*WARP_SIZE) {
+        ((half2 *)q_s)[i] = make_half2(0.0f, 0.0f);
+    }
+
+    tile_B B[nc_warp/tile_B::I][D2/tile_B::J];
+#pragma unroll
+    for (int n = 0; n < nc_warp/tile_B::I; ++n) {
+        const int col = col0 + n*tile_B::I + tile_B::get_i(0);
+        if (col >= nkcol) {
+            continue;
+        }
+        const char * k_row = k + col*nbk1;
+#pragma unroll
+        for (int ks = 0; ks < D2/tile_B::J; ++ks) {
+#pragma unroll
+            for (int l = 0; l < tile_B::ne; ++l) {
+                const int i2 = ks*tile_B::J + tile_B::get_j(l);
+                if constexpr (k_q8_0) {
+                    const block_q8_0 * b = (const block_q8_0 *)k_row + i2/(QK8_0/2);
+                    const char2 qs = ((const char2 *)b->qs)[i2 % (QK8_0/2)];
+                    B[n][ks].x[l] = __hmul2(make_half2(qs.x, qs.y), __half2half2(b->d));
+                } else {
+                    B[n][ks].x[l] = ((const half2 *)k_row)[i2];
+                }
+            }
+        }
+    }
+
+    const int row_end = min(nrows, (blockIdx.y + 1)*rows_per_block);
+    for (int row = blockIdx.y*rows_per_block; row < row_end; row += ntok) {
+        const int nt = min(ntok, row_end - row);
+        __syncthreads();
+        const int4 * q_row = (const int4 *)(q + (size_t)row*nhead*D2);
+        for (int i = tid; i < nt*nhead*D2/4; i += nwarps*WARP_SIZE) {
+            *(int4 *)&q_s[i/(D2/4)][4*(i%(D2/4))] = q_row[i];
+        }
+        __syncthreads();
+
+        float sum = 0.0f;
+        const float * this_w = w + nhead*row;
+        for (int h0 = 0; h0 < nt*nhead; h0 += tile_A::I) {
+            tile_C C[nc_warp/tile_B::I];
+#pragma unroll
+            for (int ks = 0; ks < D2/tile_A::J; ++ks) {
+                tile_A A;
+                load_ldmatrix(A, &q_s[h0][ks*tile_A::J], D2_pad);
+#pragma unroll
+                for (int n = 0; n < nc_warp/tile_B::I; ++n) {
+                    mma(C[n], A, B[n][ks]);
+                }
+            }
+#pragma unroll
+            for (int n = 0; n < nc_warp/tile_B::I; ++n) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; l += 2) {
+                    *(float2 *)&kq_s[warp][tile_C::get_i(l)][n*tile_B::I + tile_C::get_j(l)] = make_float2(C[n].x[l], C[n].x[l + 1]);
+                }
+            }
+            __syncwarp();
+            if (ntok == 1) {
+                const int nh = min(tile_A::I, nhead - h0);
+                for (int h = 0; h < nh; ++h) {
+                    float relu = kq_s[warp][h][lane];
+                    sum += relu > 0.0f ? relu * this_w[h0 + h] : 0.0f;
+                }
+            } else {
+                for (int t = 0; t < nt; ++t) {
+                    float s = 0.0f;
+                    for (int h = 0; h < nhead; ++h) {
+                        float relu = kq_s[warp][t*nhead + h][lane];
+                        s += relu > 0.0f ? relu * this_w[t*nhead + h] : 0.0f;
+                    }
+                    kq_s[warp][t][lane] = s;
+                }
+            }
+            __syncwarp();
+        }
+        if (ntok == 1) {
+            kq_s[warp][0][lane] = sum;
+        }
+        __syncwarp();
+        for (int t = 0; t < nt; ++t) {
+            auto bm_t = (const uint32_t *)((const char *)bm + nbm*(row + t));
+            float * t_dst = dst + (size_t)nkcol*(row + t);
+            const int cell = col0 + lane;
+            if (cell < nkcol) {
+                t_dst[cell] = bm_t[cell >> 5] & (1u << (cell & 31)) ? kq_s[warp][t][lane] : -INFINITY;
+            }
+        }
+    }
+#else
+    GGML_UNUSED(q); GGML_UNUSED(k); GGML_UNUSED(w); GGML_UNUSED(bm); GGML_UNUSED(dst);
+    GGML_UNUSED(nbk1); GGML_UNUSED(nbm); GGML_UNUSED(nkcol); GGML_UNUSED(nrows); GGML_UNUSED(nhead); GGML_UNUSED(rows_per_block);
+    GGML_UNUSED(ntok);
+    NO_DEVICE_CODE;
+#endif // INT8_MMA_AVAILABLE
+}
+
 template <bool k_q8_0, typename mask_t, bool blocks>
 static __global__ void __launch_bounds__(8*WARP_SIZE, 2) k_indexer_score(const half2 * __restrict__ q, const char * __restrict__ k,
         const float * __restrict__ w, const mask_t * __restrict__ m, float * __restrict__ dst,
@@ -111,7 +236,7 @@ static __global__ void __launch_bounds__(8*WARP_SIZE, 2) k_indexer_score(const h
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
     const int tid  = warp*WARP_SIZE + lane;
-    const int col0 = blockIdx.x*nwarps*nc_warp + warp*nc_warp;
+    const int col0 = (blockIdx.x*nwarps + warp)*nc_warp;
     const int ratio = blocks ? ratio_arg : 1;
     const int ntok  = blocks ? ntok_arg  : 1;
     const int nkcol = blocks ? nkcol_arg : ncols;
@@ -251,6 +376,22 @@ static void indexer_score_cuda(const half2 * q, const ggml_tensor * k, const flo
         k_indexer_score<true, mask_t, false><<<grid, block, 0, stream>>>(q, (const char *)k->data, w, m, dst, k->nb[1], nbm, ncols, nrows, nhead, rows_per_block, 1, 1, nkcol);
     } else {
         k_indexer_score<false, mask_t, false><<<grid, block, 0, stream>>>(q, (const char *)k->data, w, m, dst, k->nb[1], nbm, ncols, nrows, nhead, rows_per_block, 1, 1, nkcol);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static void indexer_score_bm_cuda(const half2 * q, const ggml_tensor * k, const float * w, const uint32_t * bm,
+        float * dst, size_t nbm, int nrows, int nhead, cudaStream_t stream) {
+    constexpr int nwarps = 8;
+    constexpr int rows_per_block = indexer_score_rows_per_block;
+    const int nkcol = k->ne[1];
+    const int ntok = 16 % nhead == 0 ? 16/nhead : 1;
+    const dim3 grid((nkcol + nwarps*WARP_SIZE - 1)/(nwarps*WARP_SIZE), (nrows + rows_per_block - 1)/rows_per_block, 1);
+    const dim3 block(WARP_SIZE, nwarps, 1);
+    if (k->type == GGML_TYPE_Q8_0) {
+        k_indexer_score_bm<true><<<grid, block, 0, stream>>>(q, (const char *)k->data, w, bm, dst, k->nb[1], nbm, nrows, nhead, rows_per_block, ntok, nkcol);
+    } else {
+        k_indexer_score_bm<false><<<grid, block, 0, stream>>>(q, (const char *)k->data, w, bm, dst, k->nb[1], nbm, nrows, nhead, rows_per_block, ntok, nkcol);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -494,6 +635,68 @@ static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * 
     CUDA_CHECK(cudaGetLastError());
 }
 
+static __global__ void k_copy_selected_blocks(int n_top_k_blocks, int r, const int * selected, const int * extra, int * dst, size_t nbm, size_t stride_sel) {
+    int row = blockIdx.y;
+    int block = blockIdx.x * blockDim.x + threadIdx.x;
+    if (block > n_top_k_blocks) {
+        return;
+    }
+    selected += row*stride_sel;
+    dst += row*(n_top_k_blocks*r + r - 1);
+    if (block < n_top_k_blocks) {
+        for (int k = 0; k < r; ++k) dst[block*r + k] = selected[block]*r + k;
+    } else {
+        extra = (const int32_t *)((const char *)extra + row*nbm);
+        for (int k = 0; k < r-1; ++k) dst[block*r + k] = extra[k];
+    }
+}
+
+static void indexer_select_top_k_bm(ggml_backend_cuda_context & ctx, const float * score, int * dst, const int32_t * extra,
+        int nkcols, int nrows, int n_top_k_cells, int r, size_t nbm) {
+    constexpr int k_block_size = 256;
+    int n_top_k_blocks = n_top_k_cells/r;
+#if !defined(GGML_USE_MUSA)
+    constexpr int max_sorted = 4096; // P*8 bytes of shared memory
+    int P = 1;
+    while (P < n_top_k_blocks) P *= 2;
+    // a single row is faster on the CUB radix sort when CUB is available;
+    // on HIP (no CUB), argsort_f32_i32_cuda_cub falls back to shared-memory bitonic sort
+    // which fails with hipErrorInvalidConfiguration once ncols > 1024.
+#if defined(GGML_USE_HIPBLAS)
+    const bool use_radix_select = (nrows >= 1 && P <= max_sorted);
+#else
+    const bool use_radix_select = (nrows > 1 && P <= max_sorted);
+#endif
+    if (use_radix_select) {
+        ggml_cuda_pool_alloc<int> selected(ctx.pool(), n_top_k_blocks*nrows);
+        k_topk_select<512><<<nrows, 512, P*sizeof(uint64_t), ctx.stream()>>>(score, selected.get(), nkcols, n_top_k_blocks, P);
+        CUDA_CHECK(cudaGetLastError());
+        int nbl = (n_top_k_blocks + 1 + k_block_size - 1)/k_block_size;
+        dim3 grid = dim3(nbl, nrows, 1);
+        k_copy_selected_blocks<<<grid, k_block_size, 0, ctx.stream()>>>(n_top_k_blocks, r, selected.get(), extra, dst, nbm, n_top_k_blocks);
+        return;
+    }
+#endif
+#ifdef CUB_TOP_K_AVAILABLE
+    if (nrows == 1 && nkcols >= 2*n_top_k_blocks) {
+        ggml_cuda_pool_alloc<int> selected(ctx.pool(), n_top_k_blocks*nrows);
+        cub_topk_select(ctx, nkcols, n_top_k_blocks, score, selected.get());
+        CUDA_CHECK(cudaGetLastError());
+        int nbl = (n_top_k_blocks + 1 + k_block_size - 1)/k_block_size;
+        dim3 grid = dim3(nbl, nrows, 1);
+        k_copy_selected_blocks<<<grid, k_block_size, 0, ctx.stream()>>>(n_top_k_blocks, r, selected.get(), extra, dst, nbm, n_top_k_blocks);
+        return;
+    }
+#endif
+    ggml_cuda_pool_alloc<int> selected(ctx.pool(), nkcols*nrows);
+    argsort_f32_i32_cuda_cub(ctx.pool(), score, selected.get(), nkcols, nrows, GGML_SORT_ORDER_DESC, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+    int nbl = (n_top_k_blocks + 1 + k_block_size - 1)/k_block_size;
+    dim3 grid = dim3(nbl, nrows, 1);
+    k_copy_selected_blocks<<<grid, k_block_size, 0, ctx.stream()>>>(n_top_k_blocks, r, selected.get(), extra, dst, nbm, nkcols);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static __global__ void k_indexer_apply_group_keep(float * __restrict__ score, const int * __restrict__ group_ids,
         int n_kv, int n_b, int group_size, int n_top_groups, int64_t ngi) {
     extern __shared__ unsigned int bits[];
@@ -559,6 +762,16 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int  group_size    = (int) dst->op_params[1];
     const bool select_groups = dst->op_params[2] != 0;
     auto c = select_groups ? nullptr : dst->src[4];
+    auto bm = dst->src[6];
+    if (bm) {
+        GGML_ASSERT(c);
+        int n_blocks = k->ne[1];
+        int nbmask = (n_blocks + 31)/32;
+        //printf("Have bm: k->ne[1] = %ld, bm->ne = %ld x %ld, n_blocks = %d, nbmask = %d, group_size = %d\n", k->ne[1], bm->ne[0], bm->ne[1], n_blocks, nbmask, group_size);
+        GGML_ASSERT(bm->type == GGML_TYPE_I32);
+        GGML_ASSERT(bm->ne[0] == nbmask + group_size);
+    }
+
     const int ratio = select_groups ? 1 : group_size;
     int n_top_k = dst->ne[0];
     int n_kv    = m->type != GGML_TYPE_I32 ? m->ne[0] : c ? c->ne[0] : k->ne[1];
@@ -599,7 +812,12 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     auto finish_rows = [&](const float * score, int * sorted, int nrows, int first_row) {
         int * out = (int *)((char *)dst->data + first_row*dst->nb[1]);
         if (!select_groups) {
-            indexer_select_top_k(ctx, score, sorted, out, n_kv, nrows, dst->ne[0]);
+            if (c && bm) {
+                int nbmask = (k->ne[1] + 31)/32;
+                indexer_select_top_k_bm(ctx, score, out, (const int *)((const char *)bm->data + first_row*bm->nb[1]) + nbmask, k->ne[1], nrows, n_top_k, group_size, bm->nb[1]);
+            } else {
+                indexer_select_top_k(ctx, score, sorted, out, n_kv, nrows, dst->ne[0]);
+            }
             return;
         }
         ggml_cuda_pool_alloc<float> group_score(ctx.pool(), int64_t(n_b)*nrows);
@@ -669,14 +887,19 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             if (use_mma) {
                 auto q_data = (const half2 *)q_f16.get();
                 auto w_data = (const float *)w->data + first_row*q->ne[1];
-                auto m_data = (const char *)m->data + first_row*m->nb[1];
-                const int r = c ? ratio : 1;
-                if (m->type == GGML_TYPE_F32) {
-                    indexer_score_cuda(q_data, k, w_data, (const float *)m_data, score.get(), m->nb[1], n_kv, nrows, q->ne[1], r, ctx.stream());
-                } else if (m->type == GGML_TYPE_I32) {
-                    indexer_score_cuda(q_data, k, w_data, (const int   *)m_data, score.get(), m->nb[1], n_kv, nrows, q->ne[1], r, ctx.stream());
+                if (c && bm) {
+                    auto bm_data = (const uint32_t *)((const char *)bm->data + first_row*bm->nb[1]);
+                    indexer_score_bm_cuda(q_data, k, w_data, bm_data, score.get(), bm->nb[1], nrows, q->ne[1], ctx.stream());
                 } else {
-                    indexer_score_cuda(q_data, k, w_data, (const half  *)m_data, score.get(), m->nb[1], n_kv, nrows, q->ne[1], r, ctx.stream());
+                    const int r = c ? ratio : 1;
+                    auto m_data = (const char *)m->data + first_row*m->nb[1];
+                    if (m->type == GGML_TYPE_F32) {
+                        indexer_score_cuda(q_data, k, w_data, (const float *)m_data, score.get(), m->nb[1], n_kv, nrows, q->ne[1], r, ctx.stream());
+                    } else if (m->type == GGML_TYPE_I32) {
+                        indexer_score_cuda(q_data, k, w_data, (const int   *)m_data, score.get(), m->nb[1], n_kv, nrows, q->ne[1], r, ctx.stream());
+                    } else {
+                        indexer_score_cuda(q_data, k, w_data, (const half  *)m_data, score.get(), m->nb[1], n_kv, nrows, q->ne[1], r, ctx.stream());
+                    }
                 }
                 finish_rows(score.get(), sorted.get(), nrows, first_row);
                 continue;

@@ -364,6 +364,8 @@ static ggml_tensor * qwen4exp_qsa_mask(
             inp->cell_blk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
             inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tokens);
             inp->cut_mask = inp->bias;
+            int nbmask = (n_blocks + 31)/32;
+            inp->blk_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, nbmask + r, n_tokens);
         }
         inp->win_blocks = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_win);
         inp->win_cells  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, r*n_win);
@@ -377,7 +379,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
         cb(inp->win_cells,  "qsa_win_cells",  -1);
         cb(inp->win_pos,    "qsa_win_pos",    -1);
         if (inp->head_w) cb(inp->head_w, "qsa_head_w", -1);
-        for (ggml_tensor * t : {inp->cell_blk, inp->bias, inp->win_blocks, inp->win_cells, inp->win_pos, inp->head_w}) {
+        for (ggml_tensor * t : {inp->cell_blk, inp->bias, inp->win_blocks, inp->win_cells, inp->win_pos, inp->head_w, inp->blk_mask}) {
             if (!t) continue;
             ggml_set_input(t);
             ggml_build_forward_expand(gf, t);
@@ -490,6 +492,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
     if (lctx.cparams.fused_idx_topk) {
         ggml_tensor * fused = ggml_indexer_topk(ctx0, pooled, q, inp->head_w, cut_mask, inp->cell_blk,
                 GGML_UNARY_OP_RELU, width, r, false, nullptr);
+        fused->src[6] = inp->blk_mask;
         cb(fused, "qsa_top_k", il);
         ggml_build_forward_expand(gf, fused);
         ggml_tensor * mask = ggml_indexer_mask(ctx0, KQ_mask, fused);
