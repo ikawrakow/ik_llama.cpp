@@ -6359,27 +6359,12 @@ static void llama_kv_prev_tokens(const llama_kv_cache & kv, const llama_batch & 
 static constexpr llama_token DSV41_IMAGE_TOKEN_ID = 129264;
 
 static void llama_prefetch_rows(const llama_mmaps & mappings, const ggml_tensor * w, const int32_t * ids, int n) {
-#if defined(__linux__) || defined(__APPLE__)
     if (!w || !w->data || !w->buffer || !ggml_backend_buffer_is_host(w->buffer)) {
         return;
     }
-    const auto * mapping = llama_mapping_for_data(mappings, w->data);
-    if (!mapping || mapping->is_anonymous()) {
-        return;
+    if (const auto * mapping = llama_mapping_for_data(mappings, w->data)) {
+        mapping->prefetch_rows(w->data, w->nb[1], w->ne[1], ids, n);
     }
-    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
-    for (int i = 0; i < n; ++i) {
-        const uintptr_t a     = (uintptr_t) w->data + (size_t) ids[i] * w->nb[1];
-        const uintptr_t first = a & ~(uintptr_t) (page - 1);
-        const uintptr_t last  = (a + w->nb[1] + page - 1) & ~(uintptr_t) (page - 1);
-        posix_madvise((void *) first, last - first, POSIX_MADV_WILLNEED);
-    }
-#else
-    GGML_UNUSED(mappings);
-    GGML_UNUSED(w);
-    GGML_UNUSED(ids);
-    GGML_UNUSED(n);
-#endif
 }
 
 // DeepSeek-V4.1 engram row indices for one engram layer: map every token through the

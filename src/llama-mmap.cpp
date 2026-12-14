@@ -473,6 +473,14 @@ struct llama_mmap::impl {
         }
     }
 #elif defined(_WIN32)
+#if _WIN32_WINNT >= 0x602
+    static auto win_prefetch_fn() {
+        static const auto fn = reinterpret_cast<decltype(&PrefetchVirtualMemory)>(
+                GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory"));
+        return fn;
+    }
+#endif
+
     impl(struct llama_file * file, size_t prefetch, bool numa, [[maybe_unused]] bool use_thp) {
         GGML_UNUSED(numa);
 
@@ -497,12 +505,7 @@ struct llama_mmap::impl {
 
         if (prefetch > 0) {
 #if _WIN32_WINNT >= 0x602
-            BOOL (WINAPI *pPrefetchVirtualMemory) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
-            HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-
-            pPrefetchVirtualMemory = (decltype(pPrefetchVirtualMemory))(void *) GetProcAddress(hKernel32, "PrefetchVirtualMemory");
-
-            if (pPrefetchVirtualMemory) {
+            if (auto pPrefetchVirtualMemory = win_prefetch_fn()) {
                 WIN32_MEMORY_RANGE_ENTRY range;
                 range.VirtualAddress = addr;
                 range.NumberOfBytes = (SIZE_T) std::min(size, prefetch);
@@ -557,12 +560,7 @@ struct llama_mmap::impl {
         }
 
 #if _WIN32_WINNT >= 0x602
-        BOOL (WINAPI * pPrefetchVirtualMemory) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
-        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-
-        pPrefetchVirtualMemory = (decltype(pPrefetchVirtualMemory))(void *) GetProcAddress(hKernel32, "PrefetchVirtualMemory");
-
-        if (pPrefetchVirtualMemory) {
+        if (auto pPrefetchVirtualMemory = win_prefetch_fn()) {
             WIN32_MEMORY_RANGE_ENTRY range;
             range.VirtualAddress = (uint8_t *) addr + first;
             range.NumberOfBytes = (SIZE_T) len;
@@ -625,6 +623,44 @@ struct llama_mmap::impl {
     }
 #endif
 
+#if defined(_POSIX_MAPPED_FILES) && (defined(__linux__) || defined(__APPLE__))
+    void prefetch_rows(void * data, size_t stride, int64_t rows, const int32_t * ids, int n) const {
+        if (is_anonymous() || n <= 0) {
+            return;
+        }
+        const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+        for (int i = 0; i < n; ++i) {
+            if (ids[i] < 0 || ids[i] >= rows) {
+                continue;
+            }
+            const uintptr_t a     = (uintptr_t) data + ids[i] * stride;
+            const uintptr_t first = a & ~(uintptr_t) (page - 1);
+            const uintptr_t last  = (a + stride + page - 1) & ~(uintptr_t) (page - 1);
+            posix_madvise((void *) first, last - first, POSIX_MADV_WILLNEED);
+        }
+    }
+#elif defined(_WIN32) && !defined(_POSIX_MAPPED_FILES) && _WIN32_WINNT >= 0x602
+    void prefetch_rows(void * data, size_t stride, int64_t rows, const int32_t * ids, int n) const {
+        auto prefetch = win_prefetch_fn();
+        if (!prefetch || n <= 0) {
+            return;
+        }
+        // Submit all rows together so Windows can issue concurrent reads.
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+        ranges.reserve(n);
+        for (int i = 0; i < n; ++i) {
+            if (ids[i] >= 0 && ids[i] < rows) {
+                ranges.push_back({(uint8_t *) data + ids[i] * stride, stride});
+            }
+        }
+        if (!ranges.empty()) {
+            prefetch(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+        }
+    }
+#else
+    void prefetch_rows(void *, size_t, int64_t, const int32_t *, int) const {}
+#endif
+
     // set only when the huge-page mapping succeeded, which is the anonymous case
     bool is_anonymous() const { return mapped_page_size > 0; }
 
@@ -644,6 +680,9 @@ bool llama_mmap::is_anonymous() const { return pimpl->is_anonymous(); }
 void llama_mmap::dontneed_fragment(size_t first, size_t last) { pimpl->dontneed_fragment(first, last); }
 void llama_mmap::random_fragment(size_t first, size_t last) { pimpl->random_fragment(first, last); }
 void llama_mmap::prefetch_fragment(size_t first, size_t last) { pimpl->prefetch_fragment(first, last); }
+void llama_mmap::prefetch_rows(void * data, size_t stride, int64_t rows, const int32_t * ids, int n) const {
+    pimpl->prefetch_rows(data, stride, rows, ids, n);
+}
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
