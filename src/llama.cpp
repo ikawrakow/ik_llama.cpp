@@ -1041,6 +1041,9 @@ static inline uint32_t llama_kv_v_row_embd(
     if (model.arch == LLM_ARCH_OPENPANGU) {
         return hparams.n_lora_kv;
     }
+    if (model.arch == LLM_ARCH_KIMI_K3) {
+        return hparams.n_lora_kv;
+    }
 
     // qwen3next recurrent state is stored in a dedicated V-cache tail (per sequence),
     // so per-token V rows include only attention values.
@@ -1746,11 +1749,13 @@ static bool llama_kv_cache_init(
                 k = ggml_new_tensor_2d(ctx, this_type_k, n_embd_head_k, n_head_kv*cache.rows(i));
             } else {
                 k = ggml_new_tensor_2d(ctx, this_type_k, n_embd_head_k, n_head_kv*cache.rows(i));
-                if (!cparams.flash_attn && ggml_is_quantized(this_type_v)) {
-                    LLAMA_LOG_ERROR("%s: V cache quantization requires flash_attn (layer %d)\n", __func__, i);
-                    return false;
+                if (model.arch != LLM_ARCH_KIMI_K3) {
+                    if (!cparams.flash_attn && ggml_is_quantized(this_type_v)) {
+                        LLAMA_LOG_ERROR("%s: V cache quantization requires flash_attn (layer %d)\n", __func__, i);
+                        return false;
+                    }
+                    v = ggml_new_tensor_1d(ctx, this_type_v, v_ne);
                 }
-                v = ggml_new_tensor_1d(ctx, this_type_v, v_ne);
             }
 
             if (model.arch == LLM_ARCH_INKLING2_LOOP) {
@@ -1855,10 +1860,12 @@ static bool llama_kv_cache_init(
                 split_v_l.ggml.split_dim = 0;
                 split_v_l.ggml.splits    = split_v_l.tensor_splits.data();
                 k->extra = (void *)&split_k_l.ggml;
-                v->extra = (void *)&split_v_l.ggml;
+                if (v) {
+                    v->extra = (void *)&split_v_l.ggml;
+                }
             }
             cache.k_l.push_back(k);
-            if (!is_dsv4_k_only && model.arch != LLM_ARCH_OPENPANGU) {
+            if (v && !is_dsv4_k_only && model.arch != LLM_ARCH_OPENPANGU) {
                 cache.v_l.push_back(v);
             }
         }
@@ -5060,6 +5067,16 @@ static const llama_mmap * llama_mapping_for_data(const llama_mmaps & mappings, c
     return nullptr;
 }
 
+// Kimi-K3 reads V from the latent MLA cache; MLA=0 and MLA=1 without flash
+// attention would read a V cache that K3 never allocates.
+static int llama_fix_mla_attn(const llama_model & model, int mla_attn, bool flash_attn) {
+    if (model.arch == LLM_ARCH_KIMI_K3 && (mla_attn == 0 || (mla_attn == 1 && !flash_attn))) {
+        LLAMA_LOG_WARN("Kimi-K3: mla_attn=%d without the latent V path is not supported, using 3\n", mla_attn);
+        return 3;
+    }
+    return mla_attn;
+}
+
 // Returns false if canceled by progress_callback
 static bool llm_load_tensors(
         llama_model_loader & ml,
@@ -5095,6 +5112,8 @@ static bool llm_load_tensors(
     constexpr size_t k_default_mem_margin = 1024 * 1024 * 1024;
 
     auto & hparams = model.hparams;
+
+    mla_attn = llama_fix_mla_attn(model, mla_attn, flash_attn);
 
     if (model.arch == LLM_ARCH_GEMMA4_MTP || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         auto & all_models = llama_all_loaded_models();
@@ -10684,6 +10703,11 @@ struct llama_context * llama_init_from_model(
         llama_free(ctx);
         return nullptr;
     }
+    if (model->arch == LLM_ARCH_KIMI_K3 && model->split_mode == LLAMA_SPLIT_MODE_GRAPH) {
+        LLAMA_LOG_ERROR("%s: Kimi-K3 does not support split mode 'graph'; use split mode 'layer'\n", __func__);
+        llama_free(ctx);
+        return nullptr;
+    }
     cparams.prefetch_experts = params.prefetch_experts;
     cparams.k_cache_hadamard = params.k_cache_hadamard;
     cparams.v_cache_hadamard = params.v_cache_hadamard;
@@ -10796,6 +10820,8 @@ struct llama_context * llama_init_from_model(
     if (params.seed == LLAMA_DEFAULT_SEED) {
         params.seed = time(NULL);
     }
+
+    cparams.mla_attn = llama_fix_mla_attn(*model, cparams.mla_attn, cparams.flash_attn);
 
     if (!model->is_mla_model() && cparams.mla_attn != 0) {
         cparams.mla_attn = 0;
@@ -11626,6 +11652,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
         case LLM_ARCH_JAIS:
+        case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_GLM5NEXT:
         case LLM_ARCH_GLM5NEXT_DASHED:
         case LLM_ARCH_RAON1_NANO:

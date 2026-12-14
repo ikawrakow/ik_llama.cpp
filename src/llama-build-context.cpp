@@ -1326,12 +1326,20 @@ ggml_tensor * llm_build_context::build_mla_output_gate(
         int il,
         const llm_build_cb & cb) {
     auto gate = llm_build_lora_mm(lctx, ctx0, gate_w, input);
-    gate = ggml_reshape_3d(ctx0, gate, 1, n_head, output->ne[1]);
     cb(gate, "attn_gate", il);
 
-    output = ggml_reshape_3d(ctx0, output, head_dim, n_head, output->ne[1]);
-    output = ggml_fused_mul_unary(ctx0, gate, output, GGML_UNARY_OP_SIGMOID);
-    output = ggml_reshape_2d(ctx0, output, head_dim * n_head, output->ne[2]);
+    if (gate->ne[0] == n_head) {
+        // one gate scalar per head
+        gate = ggml_reshape_3d(ctx0, gate, 1, n_head, output->ne[1]);
+        output = ggml_reshape_3d(ctx0, output, head_dim, n_head, output->ne[1]);
+        output = ggml_fused_mul_unary(ctx0, gate, output, GGML_UNARY_OP_SIGMOID);
+        output = ggml_reshape_2d(ctx0, output, head_dim * n_head, output->ne[2]);
+    } else {
+        // one gate scalar per attention output element (Kimi-K3)
+        GGML_ASSERT(gate->ne[0] == head_dim * n_head);
+        gate = ggml_sigmoid(ctx0, gate);
+        output = ggml_mul(ctx0, output, gate);
+    }
     cb(output, "attn_gated", il);
     return output;
 }
@@ -4003,6 +4011,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         case LLM_ARCH_BAILINGMOE3:
             {
                 result = llm.build_bailingmoe3();
+            } break;
+        case LLM_ARCH_KIMI_K3:
+            {
+                result = llm.build_kimi_k3();
             } break;
         case LLM_ARCH_GLM5NEXT:
             {
