@@ -27,6 +27,10 @@ struct create_tensors_helper : public create_tensors_helper_interface {
         return ctx_map;
     }
 
+    virtual const std::vector<ggml_tensor *> & get_nt_dim0_tensors() const override {
+        return nt_dim0_tensors;
+    }
+
     virtual size_t get_ctx_size() const override { return ctx_size; }
 
     void unmerge_qkv(const LLM_TN & tn, int i, int bias);
@@ -40,6 +44,8 @@ struct create_tensors_helper : public create_tensors_helper_interface {
     bool create_std_ffn_exps_from_meta(const LLM_TN & tn, int i, int flags = 0, ggml_context * ffn_ctx = nullptr);
 
     bool create_tensors() override;
+
+    void create_nt_companions();
 
     bool create_llama_tensors(const LLM_TN & tn);
 
@@ -252,6 +258,8 @@ struct create_tensors_helper : public create_tensors_helper_interface {
     std::vector<ggml_tensor *> overridden_split_tensors;
 
     std::vector<std::pair<std::regex, ggml_backend_buffer_type_t>> overrides;
+
+    std::vector<ggml_tensor*> nt_dim0_tensors;
 
     inline ggml_context * ctx_for_buft(ggml_backend_buffer_type_t buft) {
         if (auto it = ctx_map.find(buft); it != ctx_map.end()) return it->second;
@@ -3511,7 +3519,7 @@ bool create_tensors_helper::create_gemma4_mtp_tensors(const LLM_TN & tn) {
         model.mtp_pre_proj = create_tensor(ctx_output,  "nextn.pre_projection.weight", {2*n_backbone, n_embd}, 0);
         model.mtp_post_proj = create_tensor(ctx_output, "nextn.post_projection.weight", {n_embd, n_backbone}, 0);
         model.mtp_token_ordering = create_tensor(ctx_output, "mtp.token_ordering.weight", {n_vocab}, llama_model_loader::TENSOR_NOT_REQUIRED);
-        printf("========================== hparams.mtp_num_centroids = %d\n", hparams.mtp_num_centroids);
+        LLAMA_LOG_INFO("========================== hparams.mtp_num_centroids = %d\n", hparams.mtp_num_centroids);
         model.mtp_centroids      = create_tensor(ctx_output, "mtp.centroids.weight", {n_embd, hparams.mtp_num_centroids}, llama_model_loader::TENSOR_NOT_REQUIRED);
     }
 
@@ -8053,7 +8061,169 @@ bool create_tensors_helper::create_tensors() {
             LLAMA_LOG_INFO("    Device %d:  %8.2f MiB\n", i, mem_used[i]/1024./1024.);
         }
     }
+
+    create_nt_companions();
+
     return use_mmap_buffer;
+}
+//static void prepare_split_tensors(int split_dim, ggml_context * ctx, ggml_tensor * tensor, llama_split_tensor & split_tensor,
+//        const std::vector<int> & splits, std::vector<size_t> & mem_used) {
+//    GGML_ASSERT(split_dim <= 2);
+//    GGML_ASSERT(splits.size() > 1);
+//    std::string name{tensor->name};
+//    split_tensor.tensor_splits.resize(splits.size());
+//    if (split_dim < 0) {
+//        for (int i = 0; i < int(splits.size()); ++i) {
+//            if (splits[i] > 0) {
+//                split_tensor.tensor_splits[i] = ggml_new_tensor_3d(ctx, tensor->type, tensor->ne[0], tensor->ne[1], tensor->ne[2]);
+//                auto name_i = name + '.' + std::to_string(i);
+//                ggml_set_name(split_tensor.tensor_splits[i], name_i.c_str());
+//            } else {
+//                split_tensor.tensor_splits[i] = nullptr;
+//            }
+//        }
+//    }
+//    else if (split_dim == 1) {
+//        for (int i = 0; i < int(splits.size()); ++i) {
+//            if (splits[i] > 0) {
+//                split_tensor.tensor_splits[i] = ggml_new_tensor_3d(ctx, tensor->type, tensor->ne[0], splits[i], tensor->ne[2]);
+//                auto name_i = name + '.' + std::to_string(i);
+//                ggml_set_name(split_tensor.tensor_splits[i], name_i.c_str());
+//            } else {
+//                split_tensor.tensor_splits[i] = nullptr;
+//            }
+//        }
+//    }
+//    else if (split_dim == 2) {
+//        for (int i = 0; i < int(splits.size()); ++i) {
+//            if (splits[i] > 0) {
+//                split_tensor.tensor_splits[i] = ggml_new_tensor_3d(ctx, tensor->type, tensor->ne[0], tensor->ne[1], splits[i]);
+//                auto name_i = name + '.' + std::to_string(i);
+//                ggml_set_name(split_tensor.tensor_splits[i], name_i.c_str());
+//            } else {
+//                split_tensor.tensor_splits[i] = nullptr;
+//            }
+//        }
+//    } else {
+//        for (int i = 0; i < int(splits.size()); ++i) {
+//            if (splits[i] > 0) {
+//                split_tensor.tensor_splits[i] = ggml_new_tensor_3d(ctx, tensor->type, splits[i], tensor->ne[1], tensor->ne[2]);
+//                auto name_i = name + '.' + std::to_string(i);
+//                ggml_set_name(split_tensor.tensor_splits[i], name_i.c_str());
+//            } else {
+//                split_tensor.tensor_splits[i] = nullptr;
+//            }
+//        }
+//    }
+//    split_tensor.ggml.n_device  = splits.size();
+//    split_tensor.ggml.split_dim = split_dim;
+//    split_tensor.ggml.splits    = split_tensor.tensor_splits.data();
+//    tensor->extra = (void *)&split_tensor.ggml;
+//    GGML_ASSERT(mem_used.size() >= splits.size());
+//    for (int i = 0; i < split_tensor.ggml.n_device; ++i) {
+//        if (split_tensor.ggml.splits[i]) {
+//            if (tensor->type == GGML_TYPE_F8_E4M3_KS || tensor->type == GGML_TYPE_F8_E4M3_B128) {
+//                ggml_set_input_scale(split_tensor.ggml.splits[i], ggml_get_input_scale(tensor));
+//            }
+//            //auto nbytes = ggml_nbytes(split_tensor.ggml.splits[i]);
+//            //printf("mem_used(%s): %8.2f, total: %8.2f\n", split_tensor.ggml.splits[i]->name, nbytes/1024./1024., (mem_used[i] + nbytes)/1024./1024.);
+//            mem_used[i] += ggml_nbytes(split_tensor.ggml.splits[i]);
+//        }
+//    }
+//}
+
+void create_tensors_helper::create_nt_companions() {
+    std::vector<std::pair<ggml_context *, ggml_tensor *>> nt_weights, nt_views;
+    for (auto & it : ctx_map) {
+        for (ggml_tensor * t = ggml_get_first_tensor(it.second); t; t = ggml_get_next_tensor(it.second, t)) {
+            if (t->type == GGML_TYPE_IQ4_NT || t->type == GGML_TYPE_IQ3_NT) (t->view_src ? nt_views : nt_weights).push_back({it.second, t});
+        }
+    }
+    auto nt_companions = [this](const ggml_tensor * t, std::string & cname, std::string & vname) {
+        std::string base = ggml_get_name(t);
+        if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) base.resize(base.size() - 7);
+        cname = base + ".nt_cols";
+        vname = base + ".nt_vals";
+        return std::make_pair(ml.get_tensor_meta(cname.c_str()), ml.get_tensor_meta(vname.c_str()));
+    };
+    for (auto & [ctx, t] : nt_views) {
+        std::string cname, vname;
+        if (nt_companions(t, cname, vname).first) {
+            throw std::runtime_error(format("%s has NT exact columns but is loaded as a view of a merged tensor", ggml_get_name(t)));
+        }
+    }
+    for (auto & [ctx, t] : nt_weights) {
+        std::string cname, vname;
+        const auto [cm, vm] = nt_companions(t, cname, vname);
+        if (!cm || !vm) continue;
+        if (cm->type != GGML_TYPE_I32 || (vm->type != GGML_TYPE_BF16 && vm->type != GGML_TYPE_F32) || vm->ne[0] != t->ne[1] ||
+                vm->ne[1] != cm->ne[0] || vm->ne[2] != cm->ne[1] || cm->ne[1] != t->ne[2]) {
+            throw std::runtime_error(format("NT companion tensors of %s have unexpected shapes", ggml_get_name(t)));
+        }
+        auto & ex = model.nt_exact_map[t];
+        ex.cols = ml.create_tensor(ctx, cname, {cm->ne[0], cm->ne[1]});
+        ex.vals = ml.create_tensor(ctx, vname, {vm->ne[0], vm->ne[1], vm->ne[2]});
+        if (t->extra) {
+            auto extra = (ggml_split_tensor_t *)t->extra;
+            std::vector<int> splits(extra->n_device);
+            std::vector<size_t> mem_used(extra->n_device, 0);
+            if (extra->split_dim < 0) {
+                for (int id = 0; id < extra->n_device; ++id) splits[id] = extra->splits[id] ? 1 : 0;
+            }
+            else if (extra->split_dim == 0) {
+                for (int id = 0; id < extra->n_device; ++id) splits[id] = extra->splits[id] ? extra->splits[id]->ne[0] : 0;
+            }
+            else if (extra->split_dim == 1) {
+                for (int id = 0; id < extra->n_device; ++id) splits[id] = extra->splits[id] ? extra->splits[id]->ne[1] : 0;
+            }
+            else {
+                throw std::runtime_error(std::string{"Unsupported split dimension "} + std::to_string(extra->split_dim) + " in tensor " + t->name + " that uses exact columns");
+            }
+            // We need to duplicate the exact columns on each device
+            prepare_split_tensors(-1, ctx, ex.cols, ex.split_cols, splits, mem_used);
+            if (extra->split_dim <= 0) {
+                // We need to replicate the values on each GPU
+                prepare_split_tensors(-1, ctx, ex.vals, ex.split_vals, splits, mem_used);
+                // We need to record such tensors so that, after loading the data, we can turn off exact columns that are not
+                // on a given GPU.
+                if (extra->split_dim == 0) nt_dim0_tensors.push_back(t);
+            } else {
+                // We need to split along dim 0 due to the way the extra values are stored
+                prepare_split_tensors( 0, ctx, ex.vals, ex.split_vals, splits, mem_used);
+                std::memcpy(ex.vals->op_params, t->op_params, sizeof(void *));
+            }
+            LLAMA_LOG_DEBUG("==== Created exact column splits for %s with split dim %d and ne = %ld x %ld x %ld\n", t->name, extra->split_dim, t->ne[0], t->ne[1], t->ne[2]);
+            LLAMA_LOG_DEBUG("full values: %ld x %ld x %ld\n", ex.vals->ne[0], ex.vals->ne[1], ex.vals->ne[2]);
+            LLAMA_LOG_DEBUG("cols:");
+            [[maybe_unused]] auto e = (ggml_split_tensor_t *)ex.cols->extra;
+            for (int id = 0; id < extra->n_device; ++id) LLAMA_LOG_DEBUG("    %ld x %ld,", e->splits[id] ? e->splits[id]->ne[0] : 0,  e->splits[id] ? e->splits[id]->ne[1] : 0);
+            LLAMA_LOG_DEBUG("\nvals:");
+            e = (ggml_split_tensor_t *)ex.vals->extra;
+            for (int id = 0; id < extra->n_device; ++id) LLAMA_LOG_DEBUG("    %ld x %ld x %ld,", e->splits[id] ? e->splits[id]->ne[0] : 0,  e->splits[id] ? e->splits[id]->ne[1] : 0, e->splits[id] ? e->splits[id]->ne[2] : 0);
+            LLAMA_LOG_DEBUG("\n");
+            for (int id = 0; id < extra->n_device; ++id) {
+                if (!extra->splits[id]) continue;
+                auto & ex_i = model.nt_exact_map[extra->splits[id]];
+                auto e = (ggml_split_tensor_t *)ex.cols->extra;
+                ex_i.cols = e->splits[id];
+                e = (ggml_split_tensor_t *)ex.vals->extra;
+                ex_i.vals = e->splits[id];
+            }
+        }
+    }
+    std::unordered_set<std::string> attached;
+    for (auto & it : model.nt_exact_map) { attached.insert(ggml_get_name(it.second.cols)); attached.insert(ggml_get_name(it.second.vals)); }
+    std::vector<std::pair<std::string, std::vector<int64_t>>> orphans;
+    for (const auto & w : ml.weights) {
+        const std::string n = ggml_get_name(w.tensor);
+        const bool companion = (n.size() > 8 && (n.compare(n.size() - 8, 8, ".nt_cols") == 0 || n.compare(n.size() - 8, 8, ".nt_vals") == 0));
+        if (companion && !attached.count(n)) orphans.push_back({n, std::vector<int64_t>(w.tensor->ne, w.tensor->ne + ggml_n_dims(w.tensor))});
+    }
+    for (auto & [n, ne] : orphans) ml.create_tensor(nullptr, n, ne, llama_model_loader::TENSOR_SKIP);
+    if (!model.nt_exact_map.empty()) {
+        LLAMA_LOG_INFO("%s: NT exact columns for %zu of %zu IQ4_NT/IQ3_NT tensors (%zu companions of unused weights skipped)\n", __func__,
+                model.nt_exact_map.size(), nt_weights.size(), orphans.size());
+    }
 }
 
 std::unique_ptr<create_tensors_helper_interface> create_tensors_helper_interface::instance(llama_model_loader & ml, llama_model & model) {

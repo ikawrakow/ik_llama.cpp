@@ -1475,10 +1475,47 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
         auto ts = tt.type_size;
         void * extra_ptr;
         memcpy(&extra_ptr, tensor->op_params, sizeof(extra_ptr));
-        if (extra_ptr) {
+        if (tensor->type == GGML_TYPE_IQ4_NT || tensor->type == GGML_TYPE_IQ3_NT) {
+            GGML_ASSERT(!extra_ptr);
+            auto hdr = [](int64_t K) { return (size_t)(((4 + K/128 + 2 + 3)/4)*4); };
+            const int64_t K = tensor->ne[0];
+            int64_t c0 = 0;
+            for (int i = 0; i < extra->n_device; ++i) {
+                auto split = extra->splits[i];
+                if (!split) continue;
+                GGML_ASSERT(split->type == tensor->type);
+                GGML_ASSERT((int)ggml_nrows(split) == nrows);
+                const int64_t Ks = split->ne[0];
+                GGML_ASSERT(c0 % 128 == 0 && Ks % 128 == 0);
+                const size_t srs = ggml_row_size(split->type, Ks);
+                host_buffer.assign(nrows*srs, 0);
+                for (int64_t r = 0; r < nrows; ++r) {
+                    const char * src = (const char *)data + r*tensor->nb[1];
+                    char * dst = host_buffer.data() + r*srs;
+                    memcpy(dst, src, 4);
+                    memcpy(dst + 4, src + 4 + c0/128, Ks/128);
+                    if (tensor->type == GGML_TYPE_IQ4_NT) {
+                        if (c0 > 0) memcpy(dst + hdr(Ks) - 2, src + hdr(K) + c0/2 - 2, 2);
+                        memcpy(dst + hdr(Ks), src + hdr(K) + c0/2, Ks/2);
+                    } else {
+                        const uint8_t * hi = (const uint8_t *)src + hdr(K) + K/4 + c0/8;
+                        memcpy(dst + hdr(Ks), src + hdr(K) + c0/4, Ks/4);
+                        memcpy(dst + hdr(Ks) + Ks/4, hi, Ks/8);
+                        if (c0 > 0) {
+                            dst[hdr(Ks) - 1] = src[hdr(K) + c0/4 - 1];
+                            dst[hdr(Ks) - 2] = (char)(((hi[-9] >> 6) & 3) | (((hi[-1] >> 6) & 3) << 2));
+                        }
+                    }
+                }
+                ggml_cuda_set_device(i);
+                CUDA_CHECK(cudaMemcpyAsync(split->data, host_buffer.data(), nrows*srs, cudaMemcpyHostToDevice, cudaStreamPerThread));
+                c0 += Ks;
+            }
+            GGML_ASSERT(c0 == K);
+        }
+        else if (extra_ptr) {
             auto & ranges = *(const std::vector<std::vector<std::pair<int,int>>> *)extra_ptr;
             GGML_ASSERT(extra->n_device == int(ranges.size()));
-            GGML_ASSERT(tensor->ne[2]*tensor->ne[3] == 1);
             GGML_ASSERT(n_interleave == 1);
             GGML_ASSERT(tt.row_meta_size == 0);
             for (int i = 0; i < extra->n_device; ++i) {
@@ -1492,11 +1529,11 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
                 auto split_row_size = ggml_row_size(split->type, split->ne[0]);
                 if (host_buffer.size() < nrows*split_row_size) host_buffer.resize(nrows*split_row_size);
                 auto dst = host_buffer.data();
-                for (int64_t i01 = 0; i01 < split->ne[1]; i01 += n_interleave) {
+                for (int64_t ir = 0; ir < nrows; ir += n_interleave) {
                     for (auto & p : ranges[i]) {
                         GGML_ASSERT(p.first  % bs == 0);
                         GGML_ASSERT(p.second % bs == 0);
-                        auto src = (const char *)data + i01*tensor->nb[1] + (p.first/bs)*ts;
+                        auto src = (const char *)data + ir*tensor->nb[1] + (p.first/bs)*ts;
                         auto size = (p.second/bs)*ts;
                         memcpy(dst, src, size);
                         dst += size;

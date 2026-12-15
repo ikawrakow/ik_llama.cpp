@@ -274,6 +274,7 @@ struct create_tensors_helper_interface {
     virtual bool create_tensors() = 0;
     virtual std::map<ggml_backend_buffer_type_t, ggml_context *> & get_ctx_map() = 0;
     virtual size_t get_ctx_size() const = 0;
+    virtual const std::vector<ggml_tensor *> & get_nt_dim0_tensors() const = 0;
 
     static std::unique_ptr<create_tensors_helper_interface> instance(llama_model_loader & ml, llama_model & model);
 };
