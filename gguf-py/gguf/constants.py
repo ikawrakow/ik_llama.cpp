@@ -2861,6 +2861,7 @@ class GGMLQuantizationType(IntEnum):
     I2_S      =  36
     MXFP4     =  39
     NVFP4     =  40
+    Q2_0      =  42
     F8_E4M3   =  43
     Q8_0_X4   =  97
     Q8_1_X4   =  98
@@ -2933,6 +2934,8 @@ class GGMLQuantizationType(IntEnum):
     IQ3_KS_R16= 346
     IQ5_KS_R16= 347
     IQ5_KS_R4 = 352
+    MXFP4_R8  = 353
+    Q2_0_R8   = 354
     Q8_KV_R8  = 398
     Q8_K_R8   = 399
 
@@ -3129,6 +3132,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.F8_E4M3     : (   1,    1),
     GGMLQuantizationType.F8_E4M3_KS  : (   1,    1),
     GGMLQuantizationType.MXFP4       : (  32,   17),
+    GGMLQuantizationType.MXFP4_R8    : (  32,   17),
     GGMLQuantizationType.NVFP4       : (  64,   36),
     GGMLQuantizationType.NVFP4_KS    : (  64,   36),
     GGMLQuantizationType.F8_E4M3_B128: ( 128,  132),
@@ -3142,6 +3146,8 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q8_1_X4     : (  32,   36),
     GGMLQuantizationType.Q8_2_X4     : (  32,   36),
     GGMLQuantizationType.Q6_0        : (  32,   26),
+    GGMLQuantizationType.Q2_0        : (  64,   18),
+    GGMLQuantizationType.Q2_0_R8     : (  64,   18),
     GGMLQuantizationType.IQ1_BN      : (  64,   13),
     GGMLQuantizationType.IQ2_BN      : (  64,   16),
     GGMLQuantizationType.Q8_K64      : (  64,   68),

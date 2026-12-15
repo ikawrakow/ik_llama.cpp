@@ -8632,6 +8632,13 @@ class LFM3Model(LFM2Model):
 
     model_arch = gguf.MODEL_ARCH.LFM3
 
+    def set_vocab(self):
+        super().set_vocab()
+        # The LFM3 tokenizer does not prepend BOS to raw prompts, but keep an
+        # explicit value from the source tokenizer configuration if present.
+        if not any(gguf.Keys.Tokenizer.ADD_BOS in kv for kv in self.gguf_writer.kv_data):
+            self.gguf_writer.add_add_bos_token(False)
+
     def _rope_param_for(self, layer_type: str) -> dict:
         rope_parameters = self.hparams.get("rope_parameters")
         if isinstance(rope_parameters, dict):
