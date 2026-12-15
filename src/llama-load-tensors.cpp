@@ -8164,14 +8164,17 @@ void create_tensors_helper::create_nt_companions() {
         ex.cols = ml.create_tensor(ctx, cname, {cm->ne[0], cm->ne[1]});
         ex.vals = ml.create_tensor(ctx, vname, {vm->ne[0], vm->ne[1], vm->ne[2]});
         if (t->extra) {
-            if (t->type == GGML_TYPE_IQ3_NT) {
-                auto err = std::string{"Tensor "} + t->name + " is of type GGML_TYPE_IQ3_NT, which cannot be split aling dimension 0";
-                throw std::runtime_error(err);
-            }
             auto extra = (ggml_split_tensor_t *)t->extra;
             std::vector<int> splits(extra->n_device);
             std::vector<size_t> mem_used(extra->n_device, 0);
-            if (extra->split_dim == 0) {
+            if (extra->split_dim < 0) {
+                for (int id = 0; id < extra->n_device; ++id) splits[id] = extra->splits[id] ? 1 : 0;
+            }
+            else if (extra->split_dim == 0) {
+                if (t->type == GGML_TYPE_IQ3_NT) {
+                    auto err = std::string{"Tensor "} + t->name + " is of type GGML_TYPE_IQ3_NT, which cannot be split aling dimension 0";
+                    throw std::runtime_error(err);
+                }
                 for (int id = 0; id < extra->n_device; ++id) splits[id] = extra->splits[id] ? extra->splits[id]->ne[0] : 0;
             }
             else if (extra->split_dim == 1) {
@@ -8180,17 +8183,18 @@ void create_tensors_helper::create_nt_companions() {
             else {
                 throw std::runtime_error(std::string{"Unsupported split dimension "} + std::to_string(extra->split_dim) + " in tensor " + t->name + " that uses exact columns");
             }
-            // We need to duplicate the exact columns on each devicde
+            // We need to duplicate the exact columns on each device
             prepare_split_tensors(-1, ctx, ex.cols, ex.split_cols, splits, mem_used);
-            if (extra->split_dim == 0) {
+            if (extra->split_dim <= 0) {
                 // We need to replicate the values on each GPU
                 prepare_split_tensors(-1, ctx, ex.vals, ex.split_vals, splits, mem_used);
                 // We need to record such tensors so that, after loading the data, we can turn off exact columns that are not
                 // on a given GPU.
-                nt_dim0_tensors.push_back(t);
+                if (extra->split_dim == 0) nt_dim0_tensors.push_back(t);
             } else {
-                // We need to spli along dim 0 due to the way the extra values are stored
+                // We need to split along dim 0 due to the way the extra values are stored
                 prepare_split_tensors( 0, ctx, ex.vals, ex.split_vals, splits, mem_used);
+                std::memcpy(ex.vals->op_params, t->op_params, sizeof(void *));
             }
             LLAMA_LOG_DEBUG("==== Created exact column splits for %s with split dim %d and ne = %ld x %ld x %ld\n", t->name, extra->split_dim, t->ne[0], t->ne[1], t->ne[2]);
             LLAMA_LOG_DEBUG("full values: %ld x %ld x %ld\n", ex.vals->ne[0], ex.vals->ne[1], ex.vals->ne[2]);

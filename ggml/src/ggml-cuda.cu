@@ -1509,7 +1509,6 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
         else if (extra_ptr) {
             auto & ranges = *(const std::vector<std::vector<std::pair<int,int>>> *)extra_ptr;
             GGML_ASSERT(extra->n_device == int(ranges.size()));
-            GGML_ASSERT(tensor->ne[2]*tensor->ne[3] == 1);
             GGML_ASSERT(n_interleave == 1);
             GGML_ASSERT(tt.row_meta_size == 0);
             for (int i = 0; i < extra->n_device; ++i) {
@@ -1523,11 +1522,11 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
                 auto split_row_size = ggml_row_size(split->type, split->ne[0]);
                 if (host_buffer.size() < nrows*split_row_size) host_buffer.resize(nrows*split_row_size);
                 auto dst = host_buffer.data();
-                for (int64_t i01 = 0; i01 < split->ne[1]; i01 += n_interleave) {
+                for (int64_t ir = 0; ir < nrows; ir += n_interleave) {
                     for (auto & p : ranges[i]) {
                         GGML_ASSERT(p.first  % bs == 0);
                         GGML_ASSERT(p.second % bs == 0);
-                        auto src = (const char *)data + i01*tensor->nb[1] + (p.first/bs)*ts;
+                        auto src = (const char *)data + ir*tensor->nb[1] + (p.first/bs)*ts;
                         auto size = (p.second/bs)*ts;
                         memcpy(dst, src, size);
                         dst += size;

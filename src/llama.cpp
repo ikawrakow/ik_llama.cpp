@@ -5080,8 +5080,8 @@ static int llama_fix_mla_attn(const llama_model & model, int mla_attn, bool flas
 static void llm_process_nt_dim0_tensors(const llama_model & model, const std::vector<ggml_tensor *> & nt_dim0_tensors) {
     if (nt_dim0_tensors.empty()) return;
 
-    std::vector<int32_t> columns_all;
-    std::vector<ggml_bf16_t> values_all;
+    std::vector<int32_t> columns_all, columns;
+    std::vector<char> values_all, values;
     for (auto t : nt_dim0_tensors) {
         if (!t->extra) {
             throw std::runtime_error("Found tensor in the list of exact column tensors that is not split between GPUs");
@@ -5104,17 +5104,21 @@ static void llm_process_nt_dim0_tensors(const llama_model & model, const std::ve
         if (extra->n_device != cols_extra->n_device || extra->n_device != vals_extra->n_device) {
             throw std::runtime_error("Found bad exact columns entry");
         }
+        const int64_t n_cols    = cols->ne[0];
+        const int64_t n_expert  = cols->ne[1];
+        const size_t  vals_row  = ggml_row_size(vals->type, vals->ne[0]);
+        if (cols->type != GGML_TYPE_I32 || vals->ne[1] != n_cols || vals->ne[2] != n_expert) {
+            throw std::runtime_error("Found bad exact columns entry");
+        }
         LLAMA_LOG_DEBUG("%s: processing exact columns for tensor %s with dim0 split\n", __func__, t->name);
         LLAMA_LOG_DEBUG("    cols: %s, %ld x %ld x %ld\n", cols->name, cols->ne[0], cols->ne[1], cols->ne[2]);
         LLAMA_LOG_DEBUG("    vals: %s, %ld x %ld x %ld\n", vals->name, vals->ne[0], vals->ne[1], vals->ne[2]);
-        auto nelem_cols = ggml_nelements(cols);
-        auto nelem_vals = ggml_nelements(vals);
-        columns_all.resize(nelem_cols);
-        values_all.resize(nelem_vals);
+        const size_t nbytes_cols = ggml_nbytes(cols);
+        const size_t nbytes_vals = ggml_nbytes(vals);
+        columns_all.resize(ggml_nelements(cols));
+        values_all.resize(nbytes_vals);
         bool fetched = false;
-        //std::vector<int32_t> columns;
-        //std::vector<ggml_bf16_t> values;
-        int first_col = 0;
+        int64_t first_col = 0;
         for (int id = 0; id < extra->n_device; ++id) {
             if (!extra->splits[id]) {
                 if (cols_extra->splits[id] || vals_extra->splits[id]) {
@@ -5129,27 +5133,27 @@ static void llm_process_nt_dim0_tensors(const llama_model & model, const std::ve
                 throw std::runtime_error("Found exact column data on the host in split mode graph");
             }
             if (!fetched) {
-                ggml_backend_tensor_get(cols_extra->splits[id], columns_all.data(), 0, nelem_cols*sizeof(int32_t));
-                ggml_backend_tensor_get(vals_extra->splits[id], values_all.data(),  0, nelem_vals*sizeof(ggml_bf16_t));
+                ggml_backend_tensor_get(cols_extra->splits[id], columns_all.data(), 0, nbytes_cols);
+                ggml_backend_tensor_get(vals_extra->splits[id], values_all.data(),  0, nbytes_vals);
                 fetched = true;
             }
-            auto columns = columns_all;
-            auto values  = values_all;
-            int last_col = first_col + extra->splits[id]->ne[0];
-            LLAMA_LOG_DEBUG("id = %d, first_col = %d, last_col = %d\n", id, first_col, last_col);
-            for (int i = 0; i < (int)cols_extra->splits[id]->ne[0]; ++i) {
-                int col = columns[i];
-                LLAMA_LOG_DEBUG("col[%d] = %d\n", i, col);
-                if (col >= first_col && col < last_col) {
-                    columns[i] = col - first_col;
-                } else {
-                    columns[i] = 0;
-                    auto v = values.data() + i*vals->ne[0];
-                    std::memset(v, 0, vals->ne[0]*sizeof(ggml_bf16_t));
+            columns = columns_all;
+            values  = values_all;
+            const int64_t last_col = first_col + extra->splits[id]->ne[0];
+            LLAMA_LOG_DEBUG("id = %d, first_col = %ld, last_col = %ld\n", id, first_col, last_col);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                for (int64_t i = 0; i < n_cols; ++i) {
+                    auto & col = columns[e*n_cols + i];
+                    if (col >= first_col && col < last_col) {
+                        col -= first_col;
+                    } else {
+                        col = 0;
+                        std::memset(values.data() + (e*n_cols + i)*vals_row, 0, vals_row);
+                    }
                 }
             }
-            ggml_backend_tensor_set(cols_extra->splits[id], columns.data(), 0, nelem_cols*sizeof(int32_t));
-            ggml_backend_tensor_set(vals_extra->splits[id], values.data(),  0, nelem_vals*sizeof(ggml_bf16_t));
+            ggml_backend_tensor_set(cols_extra->splits[id], columns.data(), 0, nbytes_cols);
+            ggml_backend_tensor_set(vals_extra->splits[id], values.data(),  0, nbytes_vals);
             first_col = last_col;
         }
     }
