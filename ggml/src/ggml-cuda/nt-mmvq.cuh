@@ -25,7 +25,7 @@ static __device__ __forceinline__ float nt_dot64(const char * __restrict__ cx, c
         uint32_t lo[8], hi[8];
         nt3_labels64(cx, ncols, kbx, t4, lo, hi);
 #pragma unroll
-        for (int m = 0; m < 8; ++m) { sa = __dp4a((int)lo[m], qa[m], sa); sb = __dp4a((int)hi[m], qb[m], sb); }
+        for (int m = 0; m < 8; ++m) { sa = ggml_cuda_dp4a((int)lo[m], qa[m], sa); sb = ggml_cuda_dp4a((int)hi[m], qb[m], sb); }
     } else {
     const uint32_t * q32 = (const uint32_t *)(cx + nt4_hdr(ncols) + 64*kbx);
     uint32_t prev = q32[wb - 1];
@@ -34,7 +34,7 @@ static __device__ __forceinline__ float nt_dot64(const char * __restrict__ cx, c
         const uint32_t cur = q32[wb + m];
         uint32_t lo, hi;
         nt4_labels8(prev, cur, lo, hi);
-        sa = __dp4a((int)lo, qa[m], sa); sb = __dp4a((int)hi, qb[m], sb);
+        sa = ggml_cuda_dp4a((int)lo, qa[m], sa); sb = ggml_cuda_dp4a((int)hi, qb[m], sb);
         prev = cur;
     }
     }
@@ -263,7 +263,7 @@ static __device__ __forceinline__ void nt_dot64_n(const char * __restrict__ cx, 
         nt_yload(y, ia, qa); nt_yload(y, ib, qb);
         int sa = 0, sb = 0;
 #pragma unroll
-        for (int m = 0; m < 8; ++m) { sa = __dp4a((int)lo[m], qa[m], sa); sb = __dp4a((int)hi[m], qb[m], sb); }
+        for (int m = 0; m < 8; ++m) { sa = ggml_cuda_dp4a((int)lo[m], qa[m], sa); sb = ggml_cuda_dp4a((int)hi[m], qb[m], sb); }
         s[j] += d * (__half2float(y.d[ia]) * sa + __half2float(y.d[ib]) * sb);
     }
 }
