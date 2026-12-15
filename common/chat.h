@@ -234,6 +234,7 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
 
 bool        common_chat_templates_was_explicit(const struct common_chat_templates * tmpls);
 std::string common_chat_templates_source(const struct common_chat_templates * tmpls, const std::string & variant = "");
+const common_chat_template & common_chat_templates_select(const struct common_chat_templates * tmpls, bool has_tools);
 
 struct common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
                                                       const struct common_chat_templates_inputs & inputs);
