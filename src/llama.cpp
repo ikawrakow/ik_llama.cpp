@@ -9674,6 +9674,8 @@ static bool get_can_shift(const struct llama_context & lctx) {
     no_shift = no_shift || lctx.model.hparams.rope_type == LLAMA_ROPE_TYPE_IMROPE;
     // build_k_shift views n_ctx rows per layer, but a compacted layer holds only its window rows
     no_shift = no_shift || lctx.kv_self.any_compacted();
+    // position-strict recurrent caches cannot be re-positioned by a K-shift
+    no_shift = no_shift || lctx.kv_self.conv_state_position_strict || lctx.kv_self.s_l_position_strict;
     return !no_shift;
 }
 
