@@ -8171,10 +8171,6 @@ void create_tensors_helper::create_nt_companions() {
                 for (int id = 0; id < extra->n_device; ++id) splits[id] = extra->splits[id] ? 1 : 0;
             }
             else if (extra->split_dim == 0) {
-                if (t->type == GGML_TYPE_IQ3_NT) {
-                    auto err = std::string{"Tensor "} + t->name + " is of type GGML_TYPE_IQ3_NT, which cannot be split aling dimension 0";
-                    throw std::runtime_error(err);
-                }
                 for (int id = 0; id < extra->n_device; ++id) splits[id] = extra->splits[id] ? extra->splits[id]->ne[0] : 0;
             }
             else if (extra->split_dim == 1) {

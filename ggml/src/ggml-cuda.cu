@@ -1477,9 +1477,6 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
         memcpy(&extra_ptr, tensor->op_params, sizeof(extra_ptr));
         if (tensor->type == GGML_TYPE_IQ4_NT || tensor->type == GGML_TYPE_IQ3_NT) {
             GGML_ASSERT(!extra_ptr);
-            if (tensor->type == GGML_TYPE_IQ3_NT) {
-                GGML_ABORT("%s: IQ3_NT tensor %s cannot be split along dim 0", __func__, tensor->name);
-            }
             auto hdr = [](int64_t K) { return (size_t)(((4 + K/128 + 2 + 3)/4)*4); };
             const int64_t K = tensor->ne[0];
             int64_t c0 = 0;
@@ -1497,8 +1494,18 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
                     char * dst = host_buffer.data() + r*srs;
                     memcpy(dst, src, 4);
                     memcpy(dst + 4, src + 4 + c0/128, Ks/128);
-                    if (c0 > 0) memcpy(dst + hdr(Ks) - 2, src + hdr(K) + c0/2 - 2, 2);
-                    memcpy(dst + hdr(Ks), src + hdr(K) + c0/2, Ks/2);
+                    if (tensor->type == GGML_TYPE_IQ4_NT) {
+                        if (c0 > 0) memcpy(dst + hdr(Ks) - 2, src + hdr(K) + c0/2 - 2, 2);
+                        memcpy(dst + hdr(Ks), src + hdr(K) + c0/2, Ks/2);
+                    } else {
+                        const uint8_t * hi = (const uint8_t *)src + hdr(K) + K/4 + c0/8;
+                        memcpy(dst + hdr(Ks), src + hdr(K) + c0/4, Ks/4);
+                        memcpy(dst + hdr(Ks) + Ks/4, hi, Ks/8);
+                        if (c0 > 0) {
+                            dst[hdr(Ks) - 1] = src[hdr(K) + c0/4 - 1];
+                            dst[hdr(Ks) - 2] = (char)(((hi[-9] >> 6) & 3) | (((hi[-1] >> 6) & 3) << 2));
+                        }
+                    }
                 }
                 ggml_cuda_set_device(i);
                 CUDA_CHECK(cudaMemcpyAsync(split->data, host_buffer.data(), nrows*srs, cudaMemcpyHostToDevice, cudaStreamPerThread));
