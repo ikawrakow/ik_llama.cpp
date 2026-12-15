@@ -363,16 +363,24 @@ void ggml_numa_tensor_clear_copies(struct ggml_tensor * tensor) {
 // Copy node 0's data to the other nodes' copies of a fully copied tensor after a write that bypassed the graph
 // copy replication (state restore, K-shift, cache clear). No-op for a tensor without copies.
 void ggml_numa_tensor_resync(struct ggml_tensor * tensor) {
-    if (!tensor || !tensor->data_numa) {
+    if (!tensor) {
+        return;
+    }
+    ggml_numa_tensor_resync_range(tensor, 0, ggml_nbytes(tensor));
+}
+
+void ggml_numa_tensor_resync_range(struct ggml_tensor * tensor, size_t offset, size_t size) {
+    if (!tensor || !tensor->data_numa || size == 0) {
         return;
     }
     struct ggml_numa_copies * m = (struct ggml_numa_copies *) tensor->data_numa;
     if (m->shard_unit) GGML_ABORT("NUMA shard: resync of sharded weight %s", tensor->name);   // whole-tensor copy
-    const int    nodes  = ggml_numa_node_count();
     const size_t nbytes = ggml_nbytes(tensor);
+    GGML_ASSERT(offset <= nbytes && size <= nbytes - offset);
+    const int nodes = ggml_numa_node_count();
     for (int n = 1; n < nodes; ++n) { // node 0 aliases tensor->data
         if (m->data[n] && m->data[n] != tensor->data) {
-            memcpy(m->data[n], tensor->data, nbytes);
+            memcpy((char *) m->data[n] + offset, (const char *) tensor->data + offset, size);
         }
     }
 }

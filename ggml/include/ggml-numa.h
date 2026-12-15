@@ -57,6 +57,8 @@ GGML_API int64_t  ggml_numa_tensor_shard_unit(const struct ggml_tensor * tensor)
 GGML_API int64_t  ggml_numa_owner_boundary(int64_t rows);
 // copy node 0's data to the other nodes' copies after a write outside the graph (state restore, K-shift, clear)
 GGML_API void     ggml_numa_tensor_resync(struct ggml_tensor * tensor);
+// the same for bytes [offset, offset + size) only (SWA compaction)
+GGML_API void     ggml_numa_tensor_resync_range(struct ggml_tensor * tensor, size_t offset, size_t size);
 
 #ifdef __cplusplus
 }

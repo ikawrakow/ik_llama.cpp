@@ -2117,7 +2117,7 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
     const uint32_t src_row = cache.sink_rows + live - W;
     const uint32_t dst_row = cache.sink_rows;
 
-    auto copy_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
+    auto move_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
         // The nbytes % sizeof(float) condition is just laziness. It should be true for any cache type.
         if (!tensor->view_src && dst_offset < src_offset && nbytes % sizeof(float) == 0) {
             auto max_bytes = sizeof(float)*((src_offset - dst_offset)/sizeof(float));
@@ -2147,6 +2147,13 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
         }
         ggml_backend_tensor_get(tensor, scratch.data(), src_offset, nbytes);
         ggml_backend_tensor_set(tensor, scratch.data(), dst_offset, nbytes);
+    };
+    auto copy_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
+        move_bytes(tensor, src_offset, dst_offset, nbytes);
+#ifdef GGML_NUMA_SHARD
+        // the move writes node 0's copy only
+        ggml_numa_tensor_resync_range(tensor, dst_offset, nbytes);
+#endif
     };
 
     for (size_t il = 0; il < cache.k_l.size(); ++il) {
@@ -2225,6 +2232,9 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
                 memmove(row + (size_t) dst_row*v_size_el, row + (size_t) src_row*v_size_el, (size_t) W*v_size_el);
             }
             ggml_backend_tensor_set(vl, scratch.data(), 0, nbytes);
+#ifdef GGML_NUMA_SHARD
+            ggml_numa_tensor_resync(vl);
+#endif
         }
     }
 
