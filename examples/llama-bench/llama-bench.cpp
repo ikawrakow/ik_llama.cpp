@@ -232,6 +232,12 @@ static std::string pair_str(const std::pair<int, int> & p) {
 // Ser = Smart Expert Reduction
 using Ser = std::pair<int,float>;
 
+static std::string ser_to_string(const Ser & ser) {
+    std::ostringstream str;
+    str << ser.first << ',' << ser.second;
+    return str.str();
+}
+
 struct cmd_params {
     std::vector<std::string> model;
     std::vector<int> n_prompt;
@@ -375,7 +381,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -no-fa, --no-flash-attn             (same as -fa 0)\n");
     printf("  -mla, --mla-use <0|1|2>             (default: %s)\n", join(cmd_params_defaults.mla_attn, ",").c_str());
     printf("  -amb, --attention-max-batch <i>     (default: %s)\n", join(cmd_params_defaults.attn_max_batch, ",").c_str());
-    printf("  -ser, --smart-expert-reduction <i,f>(default: %s)\n", join(cmd_params_defaults.attn_max_batch, ",").c_str());
+    printf("  -ser, --smart-expert-reduction <i,f>(default: %s)\n", join(transform_to_str(cmd_params_defaults.ser, ser_to_string), ",").c_str());
     printf("  -gr, --graph-reuse <0|1>            (default: %s)\n", join(cmd_params_defaults.reuse, ",").c_str());
     printf("  -no-gr, --no-graph-reuse            (same as -gr 0)\n");
     printf("  -mmp, --mmap <0|1>                  (default: %s)\n", join(cmd_params_defaults.use_mmap, ",").c_str());
@@ -1072,6 +1078,11 @@ struct cmd_params_instance {
         mparams.fit_margin = fit_margin;
         mparams.type_k = type_k;
         mparams.type_v = type_v;
+        if (fit) {
+            mparams.max_ctx_size = n_prompt + n_gen;
+            mparams.n_ubatch = n_ubatch;
+            mparams.amb = attn_max_batch;
+        }
 
         return mparams;
     }
@@ -1088,9 +1099,15 @@ struct cmd_params_instance {
                muge == other.muge &&
                defer_experts == other.defer_experts &&
                use_thp == other.use_thp &&
+               mla_attn == other.mla_attn &&
+               type_k == other.type_k &&
+               type_v == other.type_v &&
                sas == other.sas &&
                fit == other.fit &&
                fit_margin == other.fit_margin &&
+               (!fit || (n_prompt + n_gen == other.n_prompt + other.n_gen &&
+                         n_ubatch == other.n_ubatch &&
+                         attn_max_batch == other.attn_max_batch)) &&
                max_gpu == other.max_gpu &&
                n_cpu_moe == other.n_cpu_moe &&
                tensor_split == other.tensor_split;
@@ -1394,7 +1411,7 @@ struct test {
     bool defer_experts = false;
     bool rcache = false;
     bool sas = false;
-    bool max_gpu = 0;
+    int  max_gpu = 0;
     int  n_cpu_moe = 0;
     bool fit = false;
     int  fit_margin = 0;
@@ -1422,6 +1439,9 @@ struct test {
         has_rpc = !inst.rpc_servers.empty();
         type_k = inst.type_k;
         type_v = inst.type_v;
+        if (llama_model_is_deepseek4(lmodel) && type_v != GGML_TYPE_F16) {
+            type_v = GGML_TYPE_F16;
+        }
         n_gpu_layers = inst.n_gpu_layers;
         split_mode = inst.split_mode;
         main_gpu = inst.main_gpu;
@@ -1581,11 +1601,6 @@ struct test {
                 tensor_split_str += "/";
             }
         }
-        auto ser_to_string = [] (const Ser& ser) {
-            std::ostringstream str;
-            str << ser.first << ',' << ser.second;
-            return str.str();
-        };
         auto mib_str = [] (double mib) {
             char buf[32];
             snprintf(buf, sizeof(buf), "%.1f", mib);
