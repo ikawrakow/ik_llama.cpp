@@ -79,8 +79,9 @@ struct LabelsAvx512 {
         m3 = _mm512_set1_epi8(3); four = _mm512_set1_epi8(4); m0f = _mm512_set1_epi16(0x0f0f);
     }
     inline __m512i lab(__m512i s0, __m512i s1, __m512i s2, __m512i s3, __m512i s4) const {
-        const __m512i a = _mm512_add_epi8(s0, s4);
-        const __m512i i1 = _mm512_add_epi8(a, s3), i2 = _mm512_add_epi8(i1, s1), i3 = _mm512_add_epi8(i2, s2), i0 = _mm512_sub_epi8(i3, s3);
+        const __m512i a = _mm512_add_epi8(s0, s4), b = _mm512_add_epi8(s1, s2);
+        const __m512i i1 = _mm512_add_epi8(a, s3), i0 = _mm512_add_epi8(a, b);
+        const __m512i i2 = _mm512_add_epi8(i1, s1), i3 = _mm512_add_epi8(i1, b);
         return _mm512_add_epi8(_mm512_add_epi8(_mm512_shuffle_epi8(t[0], i0), _mm512_shuffle_epi8(t[1], i1)),
                                _mm512_add_epi8(_mm512_shuffle_epi8(t[2], i2), _mm512_shuffle_epi8(t[3], i3)));
     }
@@ -103,19 +104,20 @@ struct LabelsAvx512 {
 #ifdef __AVX2__
 struct LabelsAvx2 {
     __m256i t[4], m3, four, m0f, bsel, bshuf;
-    LabelsAvx2() {
-        for (int k = 0; k < 4; ++k) t[k] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)tables16(k)));
+    explicit LabelsAvx2(int off) {
+        for (int k = 0; k < 4; ++k) {
+            int8_t tb[16];
+            for (int i = 0; i < 16; ++i) tb[i] = (int8_t)(kTables[k][i & 7] + off);
+            t[k] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)tb));
+        }
         m3 = _mm256_set1_epi8(3); four = _mm256_set1_epi8(4); m0f = _mm256_set1_epi16(0x0f0f);
         bsel  = _mm256_set1_epi64x((long long)0x8040201008040201ULL);
         bshuf = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
     }
-    static const int8_t * tables16(int k) {
-        static const struct T16 { int8_t v[4][16]; T16() { for (int k = 0; k < 4; ++k) for (int i = 0; i < 16; ++i) v[k][i] = kTables[k][i & 7]; } } tb;
-        return tb.v[k];
-    }
     inline __m256i lab(__m256i s0, __m256i s1, __m256i s2, __m256i s3, __m256i s4) const {
-        const __m256i a = _mm256_add_epi8(s0, s4);
-        const __m256i i1 = _mm256_add_epi8(a, s3), i2 = _mm256_add_epi8(i1, s1), i3 = _mm256_add_epi8(i2, s2), i0 = _mm256_sub_epi8(i3, s3);
+        const __m256i a = _mm256_add_epi8(s0, s4), b = _mm256_add_epi8(s1, s2);
+        const __m256i i1 = _mm256_add_epi8(a, s3), i0 = _mm256_add_epi8(a, b);
+        const __m256i i2 = _mm256_add_epi8(i1, s1), i3 = _mm256_add_epi8(i1, b);
         return _mm256_add_epi8(_mm256_add_epi8(_mm256_shuffle_epi8(t[0], i0), _mm256_shuffle_epi8(t[1], i1)),
                                _mm256_add_epi8(_mm256_shuffle_epi8(t[2], i2), _mm256_shuffle_epi8(t[3], i3)));
     }
