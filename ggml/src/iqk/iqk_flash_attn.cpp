@@ -455,29 +455,40 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             auto work_k = (char *)work_buffer_in + ith*work_size;
             auto work_v = work_k + row_size_k*indexer->ne[0];
             auto work_m = (ggml_fp16_t *)(work_v + row_size_v*indexer->ne[0]);
+            thread_local std::vector<int> last_idx;
+            if (int(last_idx.size()) < nkv) last_idx.resize(nkv);
+            for (int j = 0; j < nkv; ++j) last_idx[j] = -2;
             for (int iq = first; iq < first + neq1_this_thread; ++iq) {
                 auto idx = (const int *)((const char *)indexer->data + iq*indexer->nb[1]);
                 auto M = mask ? (const ggml_fp16_t *)((const char *)mask + iq*size_t(stride_m)) : nullptr;
-                int last_found = -1;
+                int non = 0;
                 for (int j = 0; j < nkv; ++j) {
-                    if (idx[j] >= 0) {
-                        std::memcpy(work_k + row_size_k*j, ((const char *)k + idx[j]*stride_k), row_size_k);
-                        if (k != v) {
-                            std::memcpy(work_v + row_size_v*j, ((const char *)v + idx[j]*stride_v), row_size_v);
+                    work_m[non] = M ? M[idx[j]] : h_zero;
+                    if (idx[j] >= 0 && work_m[non] == h_zero) {
+                        if (idx[j] != last_idx[non]) {
+                            std::memcpy(work_k + row_size_k*non, ((const char *)k + idx[j]*stride_k), row_size_k);
+                            if (k != v) {
+                                std::memcpy(work_v + row_size_v*non, ((const char *)v + idx[j]*stride_v), row_size_v);
+                            }
+                            last_idx[non] = idx[j];
                         }
-                        work_m[j] = M ? M[idx[j]] : h_zero;
-                        last_found = j;
-                    } else {
-                        std::memset(work_k + row_size_k*j, 0, row_size_k);
-                        if (k != v) {
-                            std::memset(work_v + row_size_v*j, 0, row_size_v);
-                        }
-                        work_m[j] = h_inf;
+                        ++non;
                     }
                 }
-                if (last_found < 0) continue;
-                ++last_found;
-                int this_nkv = 32*((last_found + 31)/32);
+                if (non == 0) continue;
+                int this_nkv = 32*((non + 31)/32);
+                if (this_nkv > non) {
+                    for (int j = non; j < nkv; ++j) {
+                        work_m[j] = h_inf;
+                        if (last_idx[j] != -1) {
+                            last_idx[j] = -1;
+                            std::memset(work_k + row_size_k*j, 0, row_size_k);
+                            if (k != v) {
+                                std::memset(work_v + row_size_v*j, 0, row_size_v);
+                            }
+                        }
+                    }
+                }
                 auto this_q = (const char *)q + iq*stride_q;
                 auto this_qkv = qkv + iq*ne1*nb1/sizeof(float);
                 for (int ik2 = 0; ik2 < nek2; ++ik2) {
@@ -485,7 +496,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                                 Dk, Dv, neq2/nek2, this_nkv, nbq2, row_size_k, row_size_v, 0, Dv,
                                 (const float *)(this_q + ik2*(neq2/nek2)*nbq2),
                                 work_k + ik2*row_size_k/nek2,
-                                k == v ? work_k + ik2*row_size_k/nek2: work_v + ik2*row_size_v/nek2,
+                                k == v ? work_k + ik2*row_size_k/nek2 : work_v + ik2*row_size_v/nek2,
                                 work_m, (const float *)sinks, 1, scale, softcap,
                                 this_qkv + ik2*(neq2/nek2)*nb1/sizeof(float), nullptr, nullptr)) return false;
                 }
