@@ -2036,6 +2036,11 @@ static bool llama_kv_cache_find_slot(
         }
     }
 
+    if (cache.used > 0 && cache.head + n_tokens < cache.used_max) {
+        // the batch fills a hole below cells that are still in use: cell order no longer matches position order
+        cache.cells_disordered = true;
+    }
+
     for (uint32_t i = 0; i < n_tokens; i++) {
         cache.cells[cache.head + i].pos = batch.pos[i];
         cache.cells[cache.head + i].tok = batch.token ? batch.token[i] : -1;
