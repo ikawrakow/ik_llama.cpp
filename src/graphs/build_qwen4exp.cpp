@@ -364,8 +364,10 @@ static ggml_tensor * qwen4exp_qsa_mask(
             inp->cell_blk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
             inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tokens);
             inp->cut_mask = inp->bias;
-            int nbmask = (n_blocks + 31)/32;
-            inp->blk_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, nbmask + r, n_tokens);
+            if (n_tokens >= r) {
+                int nbmask = (n_blocks + 31)/32;
+                inp->blk_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, nbmask + r, n_tokens);
+            }
         }
         inp->win_blocks = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_win);
         inp->win_cells  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, r*n_win);
