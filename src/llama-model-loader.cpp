@@ -1930,12 +1930,12 @@ bool llama_model_loader::load_all_data(
                 lock.lock();
             }
 #endif
-            // Owned buffers streamed from the file: repackables under -rtr, everything
-            // not deferred under explicit --no-mmap; deferred tables stay aliased.
+            // Owned buffers streamed from the file: repackables under -rtr, and other weights per
+            // defer_copy_dense outside huge-page files; deferred tables, locked mappings and weights with views stay aliased.
             if (defer_ple && !ple_tensor_index.empty() && lmlocks == nullptr &&
                     cur->buffer == nullptr && cur->view_src == nullptr && n_size > 0 &&
                     !ple_range_overlaps(weight->idx, weight->offs, weight->offs + n_size) &&
-                    (defer_copy_dense || (repack_tensors && (ggml_type) iqk_repacked_type(cur) != cur->type))) {
+                    ((defer_copy_dense && !mappings.at(weight->idx)->is_anonymous()) || (repack_tensors && (ggml_type) iqk_repacked_type(cur) != cur->type))) {
                 bool has_views = false;
                 for (auto * v = ggml_get_first_tensor(ctx); v != NULL; v = ggml_get_next_tensor(ctx, v)) {
                     if (v->view_src == cur) {

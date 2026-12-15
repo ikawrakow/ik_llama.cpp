@@ -5684,16 +5684,17 @@ static bool llm_load_tensors(
 
     use_mmap_buffer = cth->create_tensors();
 
-    // Keep file mappings for deferred tables when the mmap path is off; what
-    // aliases vs copies is decided per tensor at load (dense copies under --no-mmap).
+    // Keep file mappings for deferred tables when the mmap path is off; the loader
+    // decides per tensor whether a weight is copied or aliased.
     bool keep_ple_mapping = false;
     const bool mmap_disabled = !ml.use_mmap; // --no-mmap / -rtr
     if (ml.defer_ple && !ml.ple_tensor_index.empty() && (!use_mmap_buffer || mmap_disabled)) {
         keep_ple_mapping = true;
         ml.use_mmap = true;
-        ml.defer_copy_dense = mmap_disabled && !ml.repack_tensors;
+        ml.defer_copy_dense = !ml.repack_tensors;
+        model.defer_ple_copies = !mmap_disabled;
         if (mmap_disabled && !ml.repack_tensors) {
-            LLAMA_LOG_WARN("%s: mmap is disabled (--no-mmap): file mappings are kept for %.2f GiB of deferred tables, dense weights are copied, not aliased\n",
+            LLAMA_LOG_WARN("%s: mmap is disabled: file mappings are kept for %.2f GiB of deferred tables\n",
                     __func__, ml.ple_tensor_index.deferred_bytes / 1024.0 / 1024.0 / 1024.0);
         } else {
             LLAMA_LOG_INFO("%s: keeping file mappings for %.2f GiB of deferred tables although the mmap buffer path is off\n",
@@ -5769,6 +5770,10 @@ static bool llm_load_tensors(
             LLAMA_LOG_WARN("%s: deferred per-layer token embedding disabled because the model is mapped on huge pages\n", __func__);
             defer_ple_mmap = false;
         }
+    }
+    // Deferred experts already decide where these bytes live; keep them aliased.
+    if (defer_expert_mmap) {
+        ml.defer_copy_dense = false;
     }
     if (defer_ple_mmap && !dry_run) {
         LLAMA_LOG_INFO("%s: deferring %.2f GiB of sparse tables to the file\n", __func__,
@@ -6016,7 +6021,7 @@ static bool llm_load_tensors(
 #if defined(_WIN32)
         // Bulk prefetch was skipped: warm file-aliased host ranges, deferred stay
         // cold, as does everything under explicit --no-mmap (fault on demand).
-        if (ml.use_mmap && !use_mlock && !ml.defer_copy_dense && win_skip_bulk_prefetch) {
+        if (ml.use_mmap && !use_mlock && (!mmap_disabled || ml.repack_tensors) && win_skip_bulk_prefetch) {
             struct host_range { uint32_t idx; size_t first; size_t last; };
             std::vector<host_range> host_ranges;
             for (auto & it : ctx_bufs) {
@@ -6063,7 +6068,7 @@ static bool llm_load_tensors(
         llm_prepare_openpangu_param_sinks(model);
     }
     if (model.arch == LLM_ARCH_GEMMA4) {
-        llm_scale_gate_inp_s(model, use_mmap_buffer);
+        llm_scale_gate_inp_s(model, use_mmap_buffer || keep_ple_mapping);
     }
     if (!dry_run && model.arch == LLM_ARCH_DORY) {
         llm_fold_dory_scales(model);
@@ -6245,9 +6250,8 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             if (ml.ple_tensor_index.empty()) {
                 LLAMA_LOG_WARN("%s: --defer-ple had no effect: no per-layer token embedding or engram tables\n", __func__);
             } else if (!params.use_mmap) {
-                // Mappings are kept for deferred tables; dense handling depends
-                // on -rtr (see llm_load_tensors): copied under --no-mmap, aliased otherwise.
-                LLAMA_LOG_INFO("%s: mmap is disabled, file mappings will be kept for the deferred tables only\n", __func__);
+                // Mappings are kept for deferred tables; llm_load_tensors decides how dense weights load.
+                LLAMA_LOG_INFO("%s: mmap is disabled, file mappings will be kept for the deferred tables\n", __func__);
             }
 #else
             LLAMA_LOG_WARN("%s: deferred per-layer token embedding is only supported on Linux and Windows; ignoring defer_ple\n", __func__);

@@ -56,7 +56,7 @@ struct llama_model_loader {
     bool merge_up_gate_exps = false;
     bool defer_experts = false;
     bool defer_ple = false;
-    // Explicit --no-mmap with deferred tables: copy dense weights out, alias deferred only.
+    // Deferred tables keep their mappings while the mmap buffer is off: copy dense weights out.
     bool defer_copy_dense = false;
     std::vector<ggml_backend_buffer_type_t> integrated_bufts;
     // Lazy-loader bookkeeping: mutable so const load_data_for can skip a
