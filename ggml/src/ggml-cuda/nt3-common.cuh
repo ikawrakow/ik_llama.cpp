@@ -38,6 +38,7 @@ static __device__ __forceinline__ void nt3_labels_w(const char * __restrict__ cx
     uint32_t hp0 = 0, hp1 = 0;
     if (w0) { hp0 = m0[w0 - 1]; hp1 = m1[w0 - 1]; }
     else if (kbx) { hp0 = m0[-9]; hp1 = m0[-1]; }
+    else { const uint8_t h = ((const uint8_t *)lo32)[-2]; hp0 = (h & 3) << 6; hp1 = (h & 0xc) << 4; }
     const uint32_t wp = lo32[wb - 1];
     uint32_t p0 = nt3_sym0(wp, hp0), p1 = nt3_sym1(wp, hp1);
 #pragma unroll
