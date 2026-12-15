@@ -935,7 +935,7 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
                 const auto & schema   = function.at("parameters");
 
                 tool_choice |=
-                    p.rule("tool-" + name, p.tool_open(p.tool_name(p.literal(name)) + "[ARGS]") +
+                    p.rule("tool-fn-" + name, p.tool_open(p.tool_name(p.literal(name)) + "[ARGS]") +
                                                p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema)));
             });
 
@@ -1076,7 +1076,7 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
                 //   <|channel|>(commentary|analysis) to=functions.NAME[constraint]<|message|>ARGS
                 auto tool_in_channel = p.tool(p.tool_open(channel + func_name + constraint + p.literal("<|message|>")) + args);
 
-                tool_choice |= p.rule("tool-" + name, tool_in_role | tool_in_channel);
+                tool_choice |= p.rule("tool-fn-" + name, tool_in_role | tool_in_channel);
             });
 
             auto tool_call  = p.trigger_rule("tool-call", tool_choice);
@@ -1212,7 +1212,7 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
                 // TODO @aldehir : need to extend json-schema-to-grammar to produce more than JSON rules
                 // const auto & params   = function.at("parameters");
 
-                tool_choice |= p.rule("tool-" + name, p.tool(p.sequence({
+                tool_choice |= p.rule("tool-fn-" + name, p.tool(p.sequence({
                     p.tool_open(p.tool_name(p.literal(name)) + p.peek(p.literal("{"))),
                     p.tool_args(p.ref("gemma4-dict")),
                 })));
@@ -1309,7 +1309,7 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
                 p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema))
             );
 
-            tool_choice |= p.rule("tool-" + name, tool_parser);
+            tool_choice |= p.rule("tool-fn-" + name, tool_parser);
         });
 
         auto content_only = content_until_end;
@@ -1436,7 +1436,7 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
                 p.tool_close(p.optional((p.literal(CALL_END))))
             );
 
-            tool_choice |= p.rule("tool-" + name, tool_parser);
+            tool_choice |= p.rule("tool-fn-" + name, tool_parser);
         });
 
         // Tool calls section: <|tool_calls_section_begin|> tool_calls <|tool_calls_section_end|>
@@ -1672,7 +1672,7 @@ static common_chat_params common_chat_params_init_mirothinker(const common_chat_
                 p.space() + p.tool_close(p.literal(CALL_END))
             );
 
-            tool_choice |= p.rule("tool-" + name, tool_parser);
+            tool_choice |= p.rule("tool-fn-" + name, tool_parser);
             });
 
         // Tool calls section: <use_mcp_tool> tool_calls </use_mcp_tool>
@@ -1912,7 +1912,7 @@ static common_chat_params common_chat_params_init_gigachat_v3(
 
                 auto tool_open = p.tool_open(p.literal("{") << tool_name);
 
-                tool_choice |= p.rule("tool-" + name, tool_open << "," << tool_args << "}");
+                tool_choice |= p.rule("tool-fn-" + name, tool_open << "," << tool_args << "}");
             }
 
             // Define the tool call structure
@@ -2149,7 +2149,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
                 invoke_body + p.space() +
                 p.tool_close(p.literal(INVOKE_END)));
 
-            tool_choice |= p.rule("tool-" + name, func_parser);
+            tool_choice |= p.rule("tool-fn-" + name, func_parser);
         });
 
         auto require_tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
@@ -2339,7 +2339,7 @@ static common_chat_params common_chat_params_init_minimax_m3(const common_chat_t
                 p.space() + args_seq + p.space() +
                 p.tool_close(p.literal(INVOKE_END)));
 
-            tool_choice |= p.rule("tool-" + name, func_parser);
+            tool_choice |= p.rule("tool-fn-" + name, func_parser);
         });
 
         auto require_tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
@@ -2612,7 +2612,7 @@ static common_chat_params common_chat_params_init_k2_horizon(const common_chat_t
                 p.tool_args(args) +
                 p.tool_close(p.literal(TOOL_CALL_END)));
 
-            tool_choice |= p.rule("tool-" + name, func_parser);
+            tool_choice |= p.rule("tool-fn-" + name, func_parser);
         });
 
         auto min_calls  = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
@@ -2952,7 +2952,7 @@ static common_chat_params common_chat_params_init_minicpm5(const common_chat_tem
                 p.tool_args(args) +
                 p.tool_close(p.literal("</function>")));
 
-            tool_choice |= p.rule("tool-" + name, tool_parser);
+            tool_choice |= p.rule("tool-fn-" + name, tool_parser);
         });
 
         auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
@@ -3053,7 +3053,7 @@ static common_chat_params common_chat_params_init_inkling2(const common_chat_tem
                 params["properties"] = props;
             }
             auto args = p.tool_args(p.schema(p.json_object(), "tool-" + name + "-schema", params));
-            tool_choice |= p.rule("tool-" + name, p.tool(
+            tool_choice |= p.rule("tool-fn-" + name, p.tool(
                 p.tool_open(header + p.tool_name(p.literal(name)) + p.literal("<|content_invoke_tool_json|>")) +
                 p.literal("{") + p.space() + p.json_member("name", p.literal(json(name).dump())) + p.space() + p.literal(",") +
                 p.space() + p.json_member("args", args) + p.space() + p.literal("}") + end));
