@@ -832,6 +832,11 @@ json oaicompat_chat_params_parse(
     // merge the template args provided from command line with the args provided in the user request
     auto chat_template_kwargs_object = json_value(body, "chat_template_kwargs", json::object());
     inputs.chat_template_kwargs = opt.chat_template_kwargs;
+    // "Conflicting thinking settings" is the Qwen4 template's error for enable_thinking=false with a level other than off
+    if (json_value(chat_template_kwargs_object, "enable_thinking", json()) == false &&
+        common_chat_templates_select(opt.tmpls.get(), !inputs.tools.empty()).source().find("Conflicting thinking settings") != std::string::npos) {
+        inputs.chat_template_kwargs.erase("reasoning_effort");
+    }
     for (const auto& item : chat_template_kwargs_object.items()) {
         // "default" is a llama.cpp sentinel, not a template level.
         if (item.key() == "reasoning_effort" && item.value() == "default") {
