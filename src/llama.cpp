@@ -5926,11 +5926,7 @@ static bool llm_load_tensors(
                     throw std::runtime_error("unable to allocate backend buffer");
                 }
                 model.bufs.push_back(buf);
-#ifdef GGML_NUMA_SHARD
-                if (use_mlock && !ggml_numa_shard_active() && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
-#else
                 if (use_mlock && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
-#endif
                     model.mlock_bufs.emplace_back(new llama_mlock);
                     auto & mlock_buf = model.mlock_bufs.back();
                     mlock_buf->init   (ggml_backend_buffer_get_base(buf));
@@ -6055,19 +6051,10 @@ static bool llm_load_tensors(
 
 #ifdef GGML_NUMA_SHARD
     // Plan plain CPU buffers together; other host backends retain their own placement.
-    // mlock faults pages in, so shard must establish the policy before locking as well as reading.
+    // Reading faults pages in, so shard must establish the policy before loading.
     if (!dry_run && ggml_numa_shard_active()) {
         if (!llama_numa_prepare_weight_load(model)) {
             throw std::runtime_error("NUMA shard: weight placement before loading failed");
-        }
-        if (use_mlock) {
-            for (auto buf : model.bufs) {
-                if (!ggml_backend_buffer_is_host(buf) || ggml_backend_buffer_is_multi_buffer(buf)) continue;
-                model.mlock_bufs.emplace_back(new llama_mlock);
-                auto & lock = model.mlock_bufs.back();
-                lock->init(ggml_backend_buffer_get_base(buf));
-                lock->grow_to(ggml_backend_buffer_get_size(buf));
-            }
         }
     }
 #endif
@@ -6299,6 +6286,11 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         if (params.use_mmap && ggml_numa_shard_active()) {
             LLAMA_LOG_INFO("%s: NUMA shard: using --no-mmap\n", __func__);
             params.use_mmap = false;
+        }
+        // the node copies that replace the sharded weights are not locked
+        if (params.use_mlock && ggml_numa_shard_active()) {
+            LLAMA_LOG_ERROR("%s: NUMA shard: --mlock is not supported\n", __func__);
+            return -1;
         }
 #endif
         llama_model_loader ml(fname, params.ncmoe, params.use_mmap, params.check_tensors,

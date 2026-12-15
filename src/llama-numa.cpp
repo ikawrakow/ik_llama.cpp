@@ -1032,7 +1032,6 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
                 if (rlo < rhi) {
                     // a fresh PROT_NONE mapping frees the pages, keeps the range reserved, faults on access and
                     // drops the commit charge (mprotect(PROT_NONE) would keep it)
-                    munlock((void *) rlo, rhi - rlo);
                     if (mmap((void *) rlo, rhi - rlo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
                              -1, 0) == MAP_FAILED) {
                         GGML_ABORT("NUMA shard: discarding original weight pages failed (%s); cannot complete storage sharding",
