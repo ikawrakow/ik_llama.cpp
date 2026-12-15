@@ -484,6 +484,12 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         if (thinking_type == "enabled") {
             int budget_tokens = json_value(thinking, "budget_tokens", 10000);
             oai_body["thinking_budget_tokens"] = budget_tokens;
+            oai_body["chat_template_kwargs"]["enable_thinking"] = true;
+        } else if (thinking_type == "adaptive") {
+            // Let the model decide its own thinking budget.
+            oai_body["chat_template_kwargs"]["enable_thinking"] = true;
+        } else if (thinking_type == "disabled") {
+            oai_body["chat_template_kwargs"]["enable_thinking"] = false;
         }
     }
 

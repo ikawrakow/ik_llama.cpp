@@ -1981,9 +1981,9 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
         }
     }
     {
+        slot.params.antiprompt.clear();
         const auto& stop = data.find("stop");
         if (stop != data.end() && stop->is_array()) {
-            slot.params.antiprompt.clear();
             for (const auto& word : *stop) {
                 if (!word.empty()) {
                     slot.params.antiprompt.push_back(word);
@@ -3769,11 +3769,38 @@ void server_context::context_shift() {
         if (slot.ga_n == 1) {
             if (slot.is_processing() && (int)system_tokens.size() + slot.n_past >= slot.n_ctx - 1) {
                 if (!params_base.ctx_shift) {
-                    // this check is redundant (for good)
-                    // we should never get here, because generation should already stopped in process_token()
-                    slot.print_timings();
-                    slot.release();
-                    send_error(slot, "context_length_exceeded: the request exceeds the available context size; context shift is disabled", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                    // The context is full and cannot be shifted. Finish the request as a
+                    // length stop so already generated text is kept and streaming clients
+                    // receive a final response (finish_reason) followed by [DONE].
+                    // Flush tokens held back by the banned_strings buffer before finishing.
+                    if (!slot.token_buffer.empty()) {
+                        send_token_results(slot.token_buffer, slot);
+                        if (!slot.is_processing()) {
+                            continue;
+                        }
+                    }
+                    slot.truncated = true;
+                    slot.stopped_limit = true;
+                    slot.has_next_token = false;
+                    // Release text held back as a possible stop string, like the limit stop in process_token().
+                    size_t n_end = validate_utf8(slot.generated_text);
+                    if (n_end < slot.generated_text.size() && slot.n_sent_text < n_end) {
+                        const std::string str_test = slot.generated_text.substr(slot.n_sent_text, n_end - slot.n_sent_text);
+                        const size_t stop_pos = slot.find_stopping_strings(str_test, str_test.size(), true);
+                        if (stop_pos != std::string::npos) {
+                            n_end = slot.n_sent_text + stop_pos;
+                            slot.generated_text.erase(n_end);
+                        }
+                    }
+                    if (slot.params.stream && slot.n_sent_text < n_end) {
+                        completion_token_output tkn{};
+                        tkn.tok = -1;
+                        tkn.text_to_send = slot.generated_text.substr(slot.n_sent_text, n_end - slot.n_sent_text);
+                        slot.n_sent_text = n_end;
+                        send_partial_response(slot, tkn);
+                    }
+                    send_final_response(slot);
+                    release_slot_after_final_response(slot);
                     continue;
                 }
                 // Shift context
