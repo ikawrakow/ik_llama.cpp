@@ -74,6 +74,10 @@ void llama_numa_free_model_copies(llama_model & model) {
             ggml_numa_tensor_clear_copies(t);
         }
     }
+    // the requantized output head (-mtprot) is created outside model.ctxs
+    if (model.output_mtp_ptr) {
+        ggml_numa_tensor_clear_copies(model.output_mtp_ptr.get());
+    }
     for (auto & mb : model.numa_copy_bufs) {
         for (size_t n = 1; n < mb.node_base.size(); ++n) { // node_base[0] is the original buffer
             ggml_numa_free(mb.node_base[n], mb.size);
@@ -542,6 +546,8 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
 
     for (auto buf : model.bufs) {
         if (!buf || !ggml_backend_buffer_is_host(buf)) continue;
+        // the requantized output head (-mtprot) has no tensor in model.ctxs: it is copied on its own below
+        if (model.output_mtp_ptr && buf == model.output_mtp_ptr->buffer) continue;
         if (before_load && ggml_backend_buffer_get_type(buf) != ggml_backend_cpu_buffer_type()) {
             skipped_host += ggml_backend_buffer_get_size(buf);
             LLAMA_LOG_WARN("%s: NUMA shard: skipping pre-load binding for %s (%.2f GiB); "
