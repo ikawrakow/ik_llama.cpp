@@ -4922,12 +4922,14 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             continue;
         }
         result[il] += size;
-        if (auto pos = name.rfind(".bias"); pos < name.size() && name.size() - pos == 5) {
-            // bias, we don't need to account for those
-            continue;
+        static const std::vector<std::string> ignored_tensors{".bias", ".scale", ".nt_cols", ".nt_vals"};
+        bool ignore = false;
+        for (auto & ignored : ignored_tensors) {
+            if (auto pos = name.rfind(ignored); pos < name.size() && name.size() - pos == ignored.size()) {
+                ignore = true; break;
+            }
         }
-        if (auto pos = name.rfind(".scale"); pos < name.size() && name.size() - pos == 6) {
-            // bias, we don't need to account for those
+        if (ignore) {
             continue;
         }
         bool is_mla = false;
@@ -4956,16 +4958,14 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             if (ttype == LLM_TENSOR_FFN_GATE_UP_EXPS || ttype == LLM_TENSOR_FFN_GATE_EXPS || ttype == LLM_TENSOR_FFN_UP_EXPS || ttype == LLM_TENSOR_FFN_DOWN_EXPS) {
                 auto size = t->ne[1] * n_ubatch * model.hparams.n_expert_used * sizeof(float);
                 ffn_exps[il] += size;
-                if (name.find(".bias") == std::string::npos) {
-                    if (ttype == LLM_TENSOR_FFN_GATE_UP_EXPS || ttype == LLM_TENSOR_FFN_UP_EXPS) {
-                        experts[il].up = t;
-                    }
-                    else if (ttype == LLM_TENSOR_FFN_GATE_EXPS) {
-                        experts[il].gate = t;
-                    }
-                    else if (ttype == LLM_TENSOR_FFN_DOWN_EXPS) {
-                        experts[il].down = t;
-                    }
+                if (ttype == LLM_TENSOR_FFN_GATE_UP_EXPS || ttype == LLM_TENSOR_FFN_UP_EXPS) {
+                    experts[il].up = t;
+                }
+                else if (ttype == LLM_TENSOR_FFN_GATE_EXPS) {
+                    experts[il].gate = t;
+                }
+                else if (ttype == LLM_TENSOR_FFN_DOWN_EXPS) {
+                    experts[il].down = t;
                 }
             }
             else if (ttype == LLM_TENSOR_FFN_UP_SHEXP || ttype == LLM_TENSOR_FFN_GATE_SHEXP || ttype == LLM_TENSOR_FFN_DOWN_SHEXP) {

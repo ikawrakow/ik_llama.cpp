@@ -3413,6 +3413,9 @@ llm_tensor llm_tensor_type(llm_arch arch, const std::string & tensor_name, int i
         if (tensor_name == this_name) {
             return entry.first;
         }
+        if (tensor_name == base_name + ".nt_cols" || tensor_name == base_name + ".nt_vals") {
+            return entry.first;
+        }
         if (tensor_name == base_name) {
             return entry.first;
         }
