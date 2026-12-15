@@ -61,9 +61,11 @@ static inline void ggml_numa_expert_rows(bool owned, int node, int64_t rows, int
     *nrows = !owned ? rows : node == 0 ? B : rows - B;
 }
 
-// hierarchical barrier for small batches under --numa shard; true when it handled the barrier
-bool ggml_numa_barrier(int n_threads, int n_batch);
-void ggml_numa_barrier_setup(int n_threads);
+// Acquire once for the actual graph team. Only the owner may wait or release,
+// and release must follow the last worker's exit.
+bool ggml_numa_barrier_try_acquire(int n_threads, int n_batch);
+void ggml_numa_barrier_wait(void);
+void ggml_numa_barrier_release(void);
 void ggml_numa_set_thread_node(int node);
 
 #ifdef __cplusplus
@@ -108,8 +110,8 @@ static inline void ggml_numa_shard_check_graph(const struct ggml_cgraph * cgraph
 static inline void ggml_numa_no_fallback(const struct ggml_tensor * dst, const char * reason) { (void) dst; (void) reason; }
 static inline bool ggml_numa_needs_kv_replication(const struct ggml_tensor * dst) { (void) dst; return false; }
 static inline void ggml_numa_replicate_kv_write(struct ggml_tensor * dst, int ith, int nth) { (void) dst; (void) ith; (void) nth; }
-static inline bool ggml_numa_barrier(int n_threads, int n_batch) { (void) n_threads; (void) n_batch; return false; }
-static inline void ggml_numa_barrier_setup(int n_threads) { (void) n_threads; }
+static inline bool ggml_numa_barrier_try_acquire(int n_threads, int n_batch) { (void) n_threads; (void) n_batch; return false; }
+static inline void ggml_numa_barrier_release(void) {}
 static inline void ggml_numa_set_thread_node(int node) { (void) node; }
 static inline bool ggml_numa_shard_active(void) { return false; }
 static inline int  ggml_numa_node_count(void) { return 1; }

@@ -3275,6 +3275,7 @@ struct ggml_compute_state_shared {
     atomic_int current_chunk; // currently processing chunk during mul_mat, shared between all the threads
 
     enum ggml_status ec;
+    bool owns_numa_barrier;
 
 #ifdef GGML_NUMA_SHARD
     // per-node chunk counters for node-owned expert rows (--numa shard), one cache line each
@@ -5203,28 +5204,26 @@ static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared) 
     }
 }
 
-#ifdef GGML_USE_OPENMP
 static void ggml_barrier(struct ggml_compute_state_shared * shared) {
+#ifdef GGML_NUMA_SHARD
+    if (shared->owns_numa_barrier) {
+        ggml_numa_barrier_wait();
+        return;
+    }
+#endif
+#ifdef GGML_USE_OPENMP
     if (shared->n_threads == 1) {
         return;
     }
-    if (shared && shared->n_batch > 32) {
+    if (shared->n_batch > 32) {
         ggml_barrier_impl(shared);
         return;
     }
-    if (ggml_numa_barrier(shared->n_threads, shared->n_batch)) {
-        return;
-    }
     #pragma omp barrier
-}
 #else
-static void ggml_barrier(struct ggml_compute_state_shared * shared) {
-    if (ggml_numa_barrier(shared->n_threads, shared->n_batch)) {
-        return;
-    }
     ggml_barrier_impl(shared);
-}
 #endif
+}
 
 // TODO: make this somehow automatically executed
 //       some sort of "sentry" mechanism
@@ -31239,7 +31238,6 @@ static void set_numa_thread_affinity(int thread_n, int n_threads) {
         case GGML_NUMA_STRATEGY_SHARD:
             // block split, as ggml_numa_node_for_thread() for data access
             node_num = ggml_numa_node_for_thread(thread_n, n_threads);
-            ggml_numa_set_thread_node(node_num);
             break;
         case GGML_NUMA_STRATEGY_NUMACTL:
             // use the cpuset that numactl gave us
@@ -31844,6 +31842,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
     set_numa_thread_affinity(state->ith, state->shared->n_threads);
     set_cpu_thread_affinity(cplan, state->ith); // explicit affinity takes precedence over NUMA
+    if (state->shared->owns_numa_barrier) {
+        ggml_numa_set_thread_node(ggml_numa_node_for_thread(state->ith, state->shared->n_threads));
+    }
 
     struct ggml_compute_params params = {
         /*.ith   =*/ state->ith,
@@ -31923,6 +31924,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
         /*.ec                      =*/ GGML_STATUS_SUCCESS,
+        /*.owns_numa_barrier       =*/ false,
 #ifdef GGML_NUMA_SHARD
         /*.node_chunk              =*/ {{ 0 }},
 #endif
@@ -31946,7 +31948,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
                 n_threads = omp_get_num_threads();
                 state_shared.n_threads = n_threads;
                 // the implicit barrier at the end of this 'single' publishes the NUMA barrier setup to all workers
-                ggml_numa_barrier_setup(n_threads);
+                state_shared.owns_numa_barrier = ggml_numa_barrier_try_acquire(n_threads, state_shared.n_batch);
             }
 
             struct ggml_compute_state worker = {
@@ -31979,7 +31981,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             .shared = &state_shared,
         };
     }
-    ggml_numa_barrier_setup(n_threads);
+    state_shared.owns_numa_barrier = ggml_numa_barrier_try_acquire(n_threads, state_shared.n_batch);
 
     // create thread pool
     for (int j = 1; j < n_threads; ++j) {
@@ -32000,6 +32002,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         }
     }
 #endif
+
+    if (state_shared.owns_numa_barrier) {
+        ggml_numa_barrier_release();
+    }
 
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();

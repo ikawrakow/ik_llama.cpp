@@ -571,9 +571,9 @@ static struct {
     atomic_int global_release;
     int node_nth[GGML_NUMA_MAX_NODES];
     int n_leaders;
-    int active;
 } g_numa_barrier;
 
+static atomic_flag g_numa_barrier_in_use = ATOMIC_FLAG_INIT;
 static __thread int tl_numa_node = 0; // this thread's NUMA node (ggml_numa_set_thread_node)
 
 static inline void ggml_numa_spin_pause(void) {
@@ -584,7 +584,7 @@ static inline void ggml_numa_spin_pause(void) {
 #endif
 }
 
-static void ggml_numa_hier_barrier(void) {
+void ggml_numa_barrier_wait(void) {
     const int node     = tl_numa_node;
     const int node_nth = g_numa_barrier.node_nth[node];
 
@@ -624,11 +624,17 @@ void ggml_numa_set_thread_node(int node) {
     tl_numa_node = node;
 }
 
-// Configure the barrier for a graph's team before the workers start.
-void ggml_numa_barrier_setup(int n_threads) {
-    if (!ggml_numa_shard_active() || n_threads <= 1) {
-        g_numa_barrier.active = 0;
-        return;
+void ggml_numa_barrier_release(void) {
+    atomic_flag_clear_explicit(&g_numa_barrier_in_use, memory_order_release);
+}
+
+bool ggml_numa_barrier_try_acquire(int n_threads, int n_batch) {
+    if (n_threads <= 1 || n_batch > 32 || !ggml_numa_shard_active()) {
+        return false;
+    }
+    // Reuse the node-local allocations exclusively. Overlapping graphs use their own flat barrier.
+    if (atomic_flag_test_and_set_explicit(&g_numa_barrier_in_use, memory_order_acquire)) {
+        return false;
     }
     const int n = ggml_numa_node_count();
     if (g_numa_barrier.node[0] == NULL) {
@@ -641,8 +647,8 @@ void ggml_numa_barrier_setup(int n_threads) {
                     ggml_numa_free(g_numa_barrier.node[j], sizeof(struct ggml_numa_barrier_node));
                     g_numa_barrier.node[j] = NULL;
                 }
-                g_numa_barrier.active = 0;
-                return;
+                ggml_numa_barrier_release();
+                return false;
             }
         }
         atomic_store(&g_numa_barrier.global_arrive, 0);
@@ -659,21 +665,14 @@ void ggml_numa_barrier_setup(int n_threads) {
         }
     }
     g_numa_barrier.n_leaders = leaders;
-    g_numa_barrier.active = 1;
-}
-
-bool ggml_numa_barrier(int n_threads, int n_batch) {
-    if (!g_numa_barrier.active || n_threads <= 1 || n_batch > 32) {
-        return false;
-    }
-    ggml_numa_hier_barrier();
     return true;
 }
 
 #else
 
-bool ggml_numa_barrier(int n_threads, int n_batch) { UNUSED(n_threads); UNUSED(n_batch); return false; }
-void ggml_numa_barrier_setup(int n_threads) { UNUSED(n_threads); }
+bool ggml_numa_barrier_try_acquire(int n_threads, int n_batch) { UNUSED(n_threads); UNUSED(n_batch); return false; }
+void ggml_numa_barrier_wait(void) {}
+void ggml_numa_barrier_release(void) {}
 void ggml_numa_set_thread_node(int node) { UNUSED(node); }
 
 #endif // __gnu_linux__
