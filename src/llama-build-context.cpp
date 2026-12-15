@@ -1183,7 +1183,8 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
         struct llama_context & lctx,
          struct ggml_context * ctx0,
           struct ggml_tensor * w,
-          struct ggml_tensor * cur) {
+          struct ggml_tensor * cur,
+                ggml_prec prec) {
     struct ggml_tensor * cur_mm = cur;
     if (auto rot = lctx.model.hadamard_rotation(w); rot != nullptr) {
         // several folded weights consume the same input activation; rotate it once per graph.
@@ -1198,7 +1199,13 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
             lctx.hadamard_memo[memo_key] = cur_mm;
         }
     }
-    struct ggml_tensor * res = llm_build_mm(lctx.model, ctx0, w, cur_mm);
+    struct ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+    if (prec != GGML_PREC_DEFAULT) {
+        ggml_mul_mat_set_prec(res, prec);
+    }
+    if (auto ex = llm_nt_exact_cols(ctx0, lctx.model, w); ex.cols) {
+        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex.cols, ex.vals, nullptr);
+    }
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
         if (lora == nullptr) {
@@ -1523,6 +1530,11 @@ static ggml_tensor * build_situ_activation(
 }
 }
 
+// GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators.
+static inline ggml_prec llm_build_ffn_prec(const llama_model & model) {
+    return model.arch == LLM_ARCH_GLM4 || model.arch == LLM_ARCH_GLM4_MOE ? GGML_PREC_F32 : GGML_PREC_DEFAULT;
+}
+
 ggml_tensor * llm_build_context::llm_build_ffn(
         ggml_context * ctx,
        llama_context & lctx,
@@ -1592,12 +1604,8 @@ ggml_tensor * llm_build_context::llm_build_ffn(
                 cur = ggml_swiglu_oai(ctx, gate_cur, up_cur, 1.702f, 7.0f);
                 cb(cur, "ffn_swiglu_oai", il_cb);
             }
-            cur = llm_build_lora_mm(lctx, ctx, split_d, cur);
+            cur = llm_build_lora_mm(lctx, ctx, split_d, cur, llm_build_ffn_prec(lctx.model));
             cb(cur, "ffn_down", il_cb);
-            if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-                // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-                ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-            }
             if (cur->ne[1] > 32 && lctx.cparams.reduce_type != GGML_TYPE_F32) {
                 cur = ggml_cast(ctx, cur, lctx.cparams.reduce_type);
             }
@@ -1644,8 +1652,8 @@ ggml_tensor * llm_build_context::llm_build_ffn(
         cur = ggml_cast(ctx, cur, GGML_TYPE_F32);
     }
 
-    // the fused up/gate op consumes the activation as-is; Hadamard-folded (Prism) weights need
-    // their activation transform, which is only applied by llm_build_lora_mm -> keep them separate
+    // the fused up/gate op consumes the activation as-is, so apply the Hadamard transform for
+    // Hadamard-folded (Prism) up/gate weights before it
     if (lctx.cparams.fused_up_gate && !lctx.model.nt_exact_cols(up) && !lctx.model.nt_exact_cols(gate) &&
         up && gate && can_fuse_up_gate(up, gate) && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
         up->type != GGML_TYPE_PTQ1_0 && up->type != GGML_TYPE_PTQ1_0_R8 &&
@@ -1671,15 +1679,8 @@ ggml_tensor * llm_build_context::llm_build_ffn(
             *(float *)(cur->op_params + 2) = lctx.model.hparams.situ_beta;
             *(float *)(cur->op_params + 3) = lctx.model.hparams.situ_linear_beta;
             if (down) {
-                if (auto hadamard_d = lctx.model.hadamard_rotation(down); hadamard_d != nullptr) {
-                    cur = llm_build_hadamard_rotate(ctx, cur, *hadamard_d, false, true);
-                }
-                cur = llm_build_lora_mm(lctx, ctx, down, cur);
+                cur = llm_build_lora_mm(lctx, ctx, down, cur, llm_build_ffn_prec(lctx.model));
                 cb(cur, "ffn_down", il);
-                if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-                    // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-                    ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-                }
             }
             if (down_b) {
                 cur = ggml_add(ctx, cur, down_b);
@@ -1831,11 +1832,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
     }
 
     if (down) {
-        cur = llm_build_lora_mm(lctx, ctx, down, cur);
-        if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-            // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-            ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-        }
+        cur = llm_build_lora_mm(lctx, ctx, down, cur, llm_build_ffn_prec(lctx.model));
     }
 
     if (down_b) {
@@ -3146,11 +3143,7 @@ static ggml_tensor * llm_build_kqv(
     ggml_build_forward_expand(graph, cur);
 
     if (wo) {
-        cur = llm_build_context::llm_build_lora_mm(lctx, ctx, wo, cur);
-        if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-            // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-            ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-        }
+        cur = llm_build_context::llm_build_lora_mm(lctx, ctx, wo, cur, llm_build_ffn_prec(lctx.model));
     }
 
     if (wo_b) {
@@ -4411,11 +4404,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                     }
                 }
 
-                cur = llm_build_lora_mm(lctx, ctx0, split_wo, cur);
-                if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-                    // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-                    ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-                }
+                cur = llm_build_lora_mm(lctx, ctx0, split_wo, cur, llm_build_ffn_prec(lctx.model));
                 cb(cur, "kqv_wo", il_cb);
                 if (!output_bias_added && bo) {
                     cur = ggml_add(ctx0, cur, bo->splits[id]);

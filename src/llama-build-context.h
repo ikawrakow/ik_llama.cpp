@@ -581,7 +581,7 @@ struct llm_build_context {
 
     //
     static ggml_tensor * llm_build_lora_mm(llama_context & lctx, ggml_context * ctx0,
-            ggml_tensor * w, ggml_tensor * cur);
+            ggml_tensor * w, ggml_tensor * cur, ggml_prec prec = GGML_PREC_DEFAULT);
 
     static ggml_tensor * llm_build_mm(const llama_model & model, ggml_context * ctx0,
             ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids = nullptr);
