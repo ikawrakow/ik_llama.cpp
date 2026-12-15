@@ -44,3 +44,8 @@ struct common_grammar_options {
 std::string gbnf_format_literal(const std::string & literal);
 
 std::string build_grammar(const std::function<void(const common_grammar_builder&)>& cb, const common_grammar_options& options = {});
+
+// Returns a standalone copy of `schema` whose local $refs resolve against `root`,
+// embedding `root` under a private key so the schema can be converted on its own.
+nlohmann::ordered_json common_schema_with_root(const nlohmann::ordered_json & schema,
+                                               const nlohmann::ordered_json & root);
