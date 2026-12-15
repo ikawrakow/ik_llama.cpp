@@ -32026,8 +32026,7 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
         return false;
     }
     // --numa shard: each node's threads copy that node's share of every range
-    const bool shard   = ggml_numa_shard_active();
-    const int  n_nodes = shard ? ggml_numa_node_count() : 1;
+    const bool shard = ggml_numa_shard_active();
 #if defined(__gnu_linux__)
     cpu_set_t saved_affinity;
     const bool restore_affinity = pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
@@ -32036,6 +32035,10 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
     {
         const int ith = omp_get_thread_num();
         const int nth = omp_get_num_threads();
+        // OpenMP may give fewer workers than asked (one in a serialized nested region): split by node only
+        // when the actual team covers both nodes, else the team copies every range itself
+        const bool split   = shard && nth > 1;
+        const int  n_nodes = split ? ggml_numa_node_count() : 1;
         set_numa_thread_affinity(ith, nth);
 #if defined(__gnu_linux__)
         if (g_hc_n_aff > 0) {
@@ -32049,10 +32052,10 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
         }
 #endif
         // this thread's node and its rank among that node's threads (block split, as in compute)
-        const int node = shard ? ggml_numa_node_for_thread(ith, nth) : 0;
+        const int node = split ? ggml_numa_node_for_thread(ith, nth) : 0;
         int first = 0, cnt = 0;
         for (int t = 0; t < nth; ++t) {
-            const int tn = shard ? ggml_numa_node_for_thread(t, nth) : 0;
+            const int tn = split ? ggml_numa_node_for_thread(t, nth) : 0;
             if (tn == node) { if (cnt == 0) first = t; ++cnt; }
         }
         const int r = ith - first;
