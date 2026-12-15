@@ -13,6 +13,19 @@
 #include <fstream>
 #include <sstream>
 
+#ifdef __linux__
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+
+// pre-5.14 kernels reject it with EINVAL and fall back to WILLNEED
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+#endif
+
 #ifdef __has_include
     #if __has_include(<unistd.h>)
         #include <unistd.h>
@@ -623,44 +636,6 @@ struct llama_mmap::impl {
     }
 #endif
 
-#if defined(_POSIX_MAPPED_FILES) && (defined(__linux__) || defined(__APPLE__))
-    void prefetch_rows(void * data, size_t stride, int64_t rows, const int32_t * ids, int n) const {
-        if (is_anonymous() || n <= 0) {
-            return;
-        }
-        const size_t page = (size_t) sysconf(_SC_PAGESIZE);
-        for (int i = 0; i < n; ++i) {
-            if (ids[i] < 0 || ids[i] >= rows) {
-                continue;
-            }
-            const uintptr_t a     = (uintptr_t) data + ids[i] * stride;
-            const uintptr_t first = a & ~(uintptr_t) (page - 1);
-            const uintptr_t last  = (a + stride + page - 1) & ~(uintptr_t) (page - 1);
-            posix_madvise((void *) first, last - first, POSIX_MADV_WILLNEED);
-        }
-    }
-#elif defined(_WIN32) && !defined(_POSIX_MAPPED_FILES) && _WIN32_WINNT >= 0x602
-    void prefetch_rows(void * data, size_t stride, int64_t rows, const int32_t * ids, int n) const {
-        auto prefetch = win_prefetch_fn();
-        if (!prefetch || n <= 0) {
-            return;
-        }
-        // Submit all rows together so Windows can issue concurrent reads.
-        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
-        ranges.reserve(n);
-        for (int i = 0; i < n; ++i) {
-            if (ids[i] >= 0 && ids[i] < rows) {
-                ranges.push_back({(uint8_t *) data + ids[i] * stride, stride});
-            }
-        }
-        if (!ranges.empty()) {
-            prefetch(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
-        }
-    }
-#else
-    void prefetch_rows(void *, size_t, int64_t, const int32_t *, int) const {}
-#endif
-
     // set only when the huge-page mapping succeeded, which is the anonymous case
     bool is_anonymous() const { return mapped_page_size > 0; }
 
@@ -680,10 +655,178 @@ bool llama_mmap::is_anonymous() const { return pimpl->is_anonymous(); }
 void llama_mmap::dontneed_fragment(size_t first, size_t last) { pimpl->dontneed_fragment(first, last); }
 void llama_mmap::random_fragment(size_t first, size_t last) { pimpl->random_fragment(first, last); }
 void llama_mmap::prefetch_fragment(size_t first, size_t last) { pimpl->prefetch_fragment(first, last); }
-void llama_mmap::prefetch_rows(void * data, size_t stride, int64_t rows, const int32_t * ids, int n) const {
-    pimpl->prefetch_rows(data, stride, rows, ids, n);
-}
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+
+// llama_row_prefetch
+
+#ifdef __linux__
+struct llama_row_prefetch::impl {
+    using row_range = std::pair<uintptr_t, uintptr_t>;
+
+    mutable std::mutex                     mtx;
+    mutable std::condition_variable        cv;
+    mutable std::deque<std::vector<row_range>> queue;
+    mutable std::thread                    thread;
+    mutable std::atomic<bool>              stop{false};
+    mutable std::atomic<uint64_t>          gen{0};
+
+    void worker() const {
+        bool try_populate = true;
+        for (;;) {
+            std::vector<row_range> ranges;
+            uint64_t job_gen = 0;
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                cv.wait(lock, [this] {
+                    return stop.load(std::memory_order_relaxed) || !queue.empty();
+                });
+                if (stop.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                job_gen = gen.load(std::memory_order_relaxed);
+                ranges = std::move(queue.front());
+                queue.pop_front();
+            }
+            auto cancelled = [this, job_gen]() {
+                return stop.load(std::memory_order_relaxed) ||
+                       gen.load(std::memory_order_relaxed) != job_gen;
+            };
+            // queue async readahead first so NVMe reads overlap
+            bool aborted = false;
+            for (const auto & r : ranges) {
+                if (cancelled()) {
+                    aborted = true;
+                    break;
+                }
+                posix_madvise((void *) r.first, r.second - r.first, POSIX_MADV_WILLNEED);
+            }
+            if (aborted || !try_populate) {
+                continue;
+            }
+            for (const auto & r : ranges) {
+                if (cancelled()) {
+                    break;
+                }
+                if (madvise((void *) r.first, r.second - r.first, MADV_POPULATE_READ) != 0) {
+                    const int err = errno;
+                    if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+                        try_populate = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+};
+#else
+struct llama_row_prefetch::impl {};
+#endif
+
+llama_row_prefetch::llama_row_prefetch() : pimpl(std::make_unique<impl>()) {}
+llama_row_prefetch::~llama_row_prefetch() {
+#ifdef __linux__
+    {
+        std::lock_guard<std::mutex> lock(pimpl->mtx);
+        pimpl->stop.store(true, std::memory_order_relaxed);
+        pimpl->queue.clear();
+    }
+    pimpl->cv.notify_all();
+    if (pimpl->thread.joinable()) {
+        pimpl->thread.join();
+    }
+#endif
+}
+
+void llama_row_prefetch::prefetch_rows(const llama_mmap & mapping, void * data, size_t stride,
+        int64_t rows, const int32_t * ids, int n) {
+    if (mapping.is_anonymous() || n <= 0) {
+        return;
+    }
+#if defined(_POSIX_MAPPED_FILES) && (defined(__linux__) || defined(__APPLE__))
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t map_first = (uintptr_t) mapping.addr();
+    const uintptr_t map_end   = map_first + ((mapping.size() + page - 1) & ~(uintptr_t) (page - 1));
+
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+    ranges.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        if (ids[i] < 0 || ids[i] >= rows) {
+            continue;
+        }
+        const uintptr_t a     = (uintptr_t) data + (size_t) ids[i] * stride;
+        uintptr_t       first = a & ~(uintptr_t) (page - 1);
+        uintptr_t       last  = (a + stride + page - 1) & ~(uintptr_t) (page - 1);
+        first = std::max(first, map_first);
+        last  = std::min(last, map_end);
+        if (last > first) {
+            ranges.emplace_back(first, last);
+        }
+    }
+    if (ranges.empty()) {
+        return;
+    }
+    std::sort(ranges.begin(), ranges.end());
+    size_t out = 0;
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first <= ranges[out].second) {
+            ranges[out].second = std::max(ranges[out].second, ranges[i].second);
+        } else {
+            ranges[++out] = ranges[i];
+        }
+    }
+    ranges.resize(out + 1);
+
+#ifdef __linux__
+    {
+        std::lock_guard<std::mutex> lock(pimpl->mtx);
+        if (pimpl->stop.load(std::memory_order_relaxed)) {
+            return;
+        }
+        if (!pimpl->thread.joinable()) {
+            pimpl->thread = std::thread([impl = pimpl.get()] { impl->worker(); });
+        }
+        pimpl->queue.emplace_back(std::move(ranges));
+    }
+    pimpl->cv.notify_one();
+#else
+    for (const auto & r : ranges) {
+        posix_madvise((void *) r.first, r.second - r.first, POSIX_MADV_WILLNEED);
+    }
+#endif
+#elif defined(_WIN32) && !defined(_POSIX_MAPPED_FILES) && _WIN32_WINNT >= 0x602
+    static const auto prefetch = reinterpret_cast<decltype(&PrefetchVirtualMemory)>(
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory"));
+    if (!prefetch) {
+        return;
+    }
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+    ranges.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        if (ids[i] >= 0 && ids[i] < rows) {
+            ranges.push_back({(uint8_t *) data + (size_t) ids[i] * stride, stride});
+        }
+    }
+    if (!ranges.empty()) {
+        prefetch(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+    }
+#else
+    GGML_UNUSED(mapping);
+    GGML_UNUSED(data);
+    GGML_UNUSED(stride);
+    GGML_UNUSED(rows);
+    GGML_UNUSED(ids);
+#endif
+}
+
+void llama_row_prefetch::cancel() {
+#ifdef __linux__
+    {
+        std::lock_guard<std::mutex> lock(pimpl->mtx);
+        pimpl->gen.fetch_add(1, std::memory_order_relaxed);
+        pimpl->queue.clear();
+    }
+#endif
+}
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;

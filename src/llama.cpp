@@ -5737,6 +5737,7 @@ static bool llm_load_tensors(
             defer_ple_mmap = false;
         }
     }
+    model.defer_ple = defer_ple_mmap;
     if (defer_ple_mmap && !dry_run) {
         LLAMA_LOG_INFO("%s: deferring %.2f GiB of sparse tables to the file\n", __func__,
                 ml.ple_tensor_index.deferred_bytes / 1024.0 / 1024.0 / 1024.0);
@@ -6377,22 +6378,25 @@ static void llama_kv_prev_tokens(const llama_kv_cache & kv, const llama_batch & 
 
 static constexpr llama_token DSV41_IMAGE_TOKEN_ID = 129264;
 
-static void llama_prefetch_rows(const llama_mmaps & mappings, const ggml_tensor * w, const int32_t * ids, int n) {
+static void llama_prefetch_rows(llama_context & lctx, const ggml_tensor * w, const int32_t * ids, int n) {
+    const auto & model = lctx.model;
+    if (!model.defer_ple) {
+        return;
+    }
     if (!w || !w->data || !w->buffer || !ggml_backend_buffer_is_host(w->buffer)) {
         return;
     }
-    if (const auto * mapping = llama_mapping_for_data(mappings, w->data)) {
-        mapping->prefetch_rows(w->data, w->nb[1], w->ne[1], ids, n);
+    if (const auto * mapping = llama_mapping_for_data(model.mappings, w->data)) {
+        lctx.sparse_prefetch.prefetch_rows(*mapping, w->data, w->nb[1], w->ne[1], ids, n);
     }
 }
 
 // DeepSeek-V4.1 engram row indices for one engram layer: map every token through the
 // compressed vocabulary, fold the n-gram with the per-layer multipliers into a rolling
 // hash, and place each (n-gram size, head) bucket at offset + hash % prime.
-static void llama_set_engram_rows(llama_context & lctx, const llama_batch & batch, int eg, ggml_tensor * rows,
-        const std::vector<llama_token> & prev) {
-    const auto & hp = lctx.model.hparams;
-    const auto & model = lctx.model;
+static void llama_engram_row_ids(const llama_model & model, const llama_batch & batch, int eg,
+        const llama_token * prev, std::vector<int32_t> & idx) {
+    const auto & hp = model.hparams;
     const int64_t n_tokens = batch.n_tokens;
     const int64_t n_gram   = hp.engram_max_ngram_size;
     const int64_t n_heads  = hp.engram_n_head;
@@ -6406,7 +6410,7 @@ static void llama_set_engram_rows(llama_context & lctx, const llama_batch & batc
         if (t < 0 || (size_t) t >= model.engram_token_map.size()) return pad;
         return model.engram_token_map[t];
     };
-    std::vector<int32_t> idx((size_t) n_cols * n_tokens);
+    idx.assign((size_t) n_cols * n_tokens, 0);
     std::vector<uint64_t> ctx(n_gram);
     for (int64_t i = 0; i < n_tokens; ++i) {
         const bool cur_image = (batch.token == nullptr) || (batch.token[i] == DSV41_IMAGE_TOKEN_ID);
@@ -6426,11 +6430,104 @@ static void llama_set_engram_rows(llama_context & lctx, const llama_batch & batc
             }
         }
     }
+}
+
+static void llama_set_engram_rows(llama_context & lctx, const llama_batch & batch, int eg, ggml_tensor * rows,
+        const std::vector<llama_token> & prev, bool prefetch) {
+    const auto & hp = lctx.model.hparams;
+    const auto & model = lctx.model;
+    std::vector<int32_t> idx;
+    llama_engram_row_ids(model, batch, eg, prev.data(), idx);
     // the table is read lazily by get_rows, so an untouched row is a synchronous major fault
     // inside the graph; the ids are known here, before it runs, so start the reads now
-    const uint32_t il = hp.engram_layer_ids[eg];
-    llama_prefetch_rows(model.mappings, il < model.layers.size() ? model.layers[il].engram_embd : nullptr, idx.data(), (int) idx.size());
+    if (prefetch) {
+        const uint32_t il = hp.engram_layer_ids[eg];
+        llama_prefetch_rows(lctx, il < model.layers.size() ? model.layers[il].engram_embd : nullptr, idx.data(), (int) idx.size());
+    }
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*sizeof(int32_t));
+}
+
+struct llama_sparse_prefetch_scope {
+    llama_context & lctx;
+    bool active;
+
+    ~llama_sparse_prefetch_scope() {
+        if (active) {
+            lctx.sparse_prefetch.cancel();
+        }
+    }
+};
+
+// Prefetch the batch's sparse rows; false lets set_inputs prefetch per ubatch.
+static bool llama_prefetch_batch_sparse_rows(llama_context & lctx, const llama_batch & batch) {
+    const auto & model = lctx.model;
+    const auto & hp = model.hparams;
+    if (!model.defer_ple) {
+        return true;
+    }
+    // qwen4exp hashes its n-gram rows from ple_hist, which set_inputs() updates per ubatch.
+    if (hp.ple_n_heads > 0) {
+        return false;
+    }
+    const bool has_direct_ple = model.tok_embd_per_layer && hp.n_embd_per_layer > 0;
+    const bool has_engram     = hp.engram_n_layer > 0;
+    if (!batch.token) {
+        return !has_engram;
+    }
+    llama_batch bp = batch;
+    std::vector<llama_pos> fallback_pos;
+    if (has_engram) {
+        if (!bp.seq_id || !bp.n_seq_id) {
+            return false;
+        }
+        for (int64_t i = 0; i < bp.n_tokens; ++i) {
+            if (bp.n_seq_id[i] != 1) {
+                return false;
+            }
+        }
+        if (!bp.pos) {
+            fallback_pos.resize(bp.n_tokens);
+            for (int64_t i = 0; i < bp.n_tokens; ++i) {
+                fallback_pos[i] = bp.all_pos_0 + (llama_pos) i*bp.all_pos_1;
+            }
+            bp.pos = fallback_pos.data();
+        }
+    }
+    const int64_t n_prev = hp.engram_max_ngram_size - 1;
+    std::vector<llama_token> prev;
+    if (has_engram) {
+        llama_kv_prev_tokens(lctx.kv_self, bp, hp.engram_max_ngram_size - 1, prev);
+    }
+
+    // one FIFO job per ubatch
+    const int64_t n_ubatch = std::max<int64_t>(1, (int64_t) lctx.cparams.n_ubatch);
+    std::vector<int32_t> idx;
+    for (int64_t start = 0; start < bp.n_tokens; start += n_ubatch) {
+        const int64_t count = std::min<int64_t>(n_ubatch, bp.n_tokens - start);
+        if (has_direct_ple) {
+            llama_prefetch_rows(lctx, model.tok_embd_per_layer, batch.token + start, (int) count);
+        }
+        if (!has_engram) {
+            continue;
+        }
+        llama_batch cb = bp;
+        cb.n_tokens = (int32_t) count;
+        cb.token    = bp.token + start;
+        cb.pos      = bp.pos + start;
+        cb.n_seq_id = bp.n_seq_id + start;
+        cb.seq_id   = bp.seq_id + start;
+        cb.logits   = bp.logits ? bp.logits + start : nullptr;
+
+        for (uint32_t eg = 0; eg < hp.engram_n_layer; ++eg) {
+            const uint32_t il = hp.engram_layer_ids[eg];
+            if (il >= model.layers.size() || !model.layers[il].engram_embd) {
+                continue;
+            }
+            llama_engram_row_ids(model, cb, (int) eg, prev.data() + (size_t) start*n_prev, idx);
+            llama_prefetch_rows(lctx, model.layers[il].engram_embd, idx.data(), (int) idx.size());
+        }
+    }
+    return true;
 }
 
 
@@ -6610,7 +6707,7 @@ static void llama_set_qsa_multi(llama_context & lctx, const llama_batch & batch,
     lctx.qsa_pooled_stale = false;
 }
 
-static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
+static void llama_set_inputs(llama_context & lctx, const llama_batch & batch, bool prefetch_sparse_rows = true) {
     //
     // set input data
     //
@@ -7010,6 +7107,11 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
 
         ggml_backend_tensor_set(lctx.inp_tokens, batch.token, 0, n_tokens*ggml_element_size(lctx.inp_tokens));
 
+        if (prefetch_sparse_rows && hparams.ple_n_heads == 0 &&
+                lctx.model.tok_embd_per_layer && hparams.n_embd_per_layer > 0) {
+            llama_prefetch_rows(lctx, lctx.model.tok_embd_per_layer, batch.token, (int) n_tokens);
+        }
+
         if (!lctx.inp_engram_rows.empty()) {
             const auto & hp = lctx.model.hparams;
             for (int64_t i = 0; i < n_tokens; ++i) {
@@ -7025,7 +7127,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             llama_kv_prev_tokens(lctx.kv_self, batch, hp.engram_max_ngram_size - 1, prev);
             for (size_t eg = 0; eg < lctx.inp_engram_rows.size(); ++eg) {
                 if (lctx.inp_engram_rows[eg]) {
-                    llama_set_engram_rows(lctx, batch, (int) eg, lctx.inp_engram_rows[eg], prev);
+                    llama_set_engram_rows(lctx, batch, (int) eg, lctx.inp_engram_rows[eg], prev, prefetch_sparse_rows);
                 }
             }
         }
@@ -7069,7 +7171,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             llama_kv_prev_tokens(lctx.kv_self, batch, hparams.engram_max_ngram_size - 1, prev);
             for (size_t eg = 0; eg < lctx.inp_engram_rows.size(); ++eg) {
                 if (lctx.inp_engram_rows[eg]) {
-                    llama_set_engram_rows(lctx, batch, (int) eg, lctx.inp_engram_rows[eg], prev);
+                    llama_set_engram_rows(lctx, batch, (int) eg, lctx.inp_engram_rows[eg], prev, prefetch_sparse_rows);
                 }
             }
         }
@@ -8059,7 +8161,9 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             hist[pos] = tok_of(i);
         }
 
-        llama_prefetch_rows(lctx.model.mappings, lctx.model.tok_embd_per_layer, data, n_tokens * n_heads);
+        if (prefetch_sparse_rows) {
+            llama_prefetch_rows(lctx, lctx.model.tok_embd_per_layer, data, (int) (n_tokens * n_heads));
+        }
     }
 
     if (lctx.inp_pos_bucket) {
@@ -8587,6 +8691,9 @@ static int llama_decode_internal(
         }
     }
 
+    const llama_sparse_prefetch_scope sparse_prefetch_scope{ lctx, lctx.model.defer_ple };
+    const bool sparse_rows_prefetched = llama_prefetch_batch_sparse_rows(lctx, batch_all);
+
     bool warned_hybrid_mixed_repeat = false;
     bool replayed = false;
     for (uint32_t cur_token = 0; cur_token < n_tokens_all; ) {
@@ -8951,7 +9058,7 @@ static int llama_decode_internal(
                     ? (int32_t) lctx.dsv41_replay.keep : (int32_t) n_tokens, false);
         }
         //fprintf(stderr, "%s: setting inputs\n", __func__);
-        llama_set_inputs(lctx, u_batch);
+        llama_set_inputs(lctx, u_batch, !sparse_rows_prefetched);
 #if IK_PRINT_TIMING == 1
         tim2 = ggml_time_us();
         printf("set_inputs(...): %d us\n", int(tim2-tim1));

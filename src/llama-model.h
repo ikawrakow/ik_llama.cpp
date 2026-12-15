@@ -706,6 +706,7 @@ struct llama_model {
 
     bool mtp; // use mtp if is supported by the Model
     bool dsa = false; // load the MiniMax-M3 indexer
+    bool defer_ple = false; // sparse tables kept on file
     bool swa_compress = false; // value the cache-size fit was computed with
     bool fit = false;
 
