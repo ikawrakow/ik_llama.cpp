@@ -463,8 +463,8 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                 auto M = mask ? (const ggml_fp16_t *)((const char *)mask + iq*size_t(stride_m)) : nullptr;
                 int non = 0;
                 for (int j = 0; j < nkv; ++j) {
-                    work_m[non] = M ? M[idx[j]] : h_zero;
-                    if (idx[j] >= 0 && work_m[non] == h_zero) {
+                    if (idx[j] >= 0 && (!M || M[idx[j]] == h_zero)) {
+                        work_m[non] = h_zero;
                         if (idx[j] != last_idx[non]) {
                             std::memcpy(work_k + row_size_k*non, ((const char *)k + idx[j]*stride_k), row_size_k);
                             if (k != v) {
