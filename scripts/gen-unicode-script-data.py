@@ -63,6 +63,7 @@ def out(line=""):
 out("""\
 // generated with scripts/gen-unicode-script-data.py
 
+#include <algorithm>
 #include "unicode.h"
 #include "unicode-data.h"
 """)

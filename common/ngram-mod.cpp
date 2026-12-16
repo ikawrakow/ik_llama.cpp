@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "ngram-mod.h"
 
 //
