@@ -130,6 +130,29 @@ std::pair<ggml_type, int> interleaved_properties(ggml_type type) {
     return {type, 1};
 }
 
+// RMA gates, scales and norms stay in F32.
+static bool llama_rma_is_fp32_tensor(const std::string & name) {
+    if (name.find(".memory.") == std::string::npos) {
+        return false;
+    }
+    static const char * suffixes[] = {
+        ".memory.input_norm.weight",
+        ".memory.q_norm.weight",
+        ".memory.k_norm.weight",
+        ".memory.admission_down.weight",
+        ".memory.admission_up.weight",
+        ".memory.read_scale",
+        ".memory.read_gate_weight",
+        ".memory.read_gate_bias",
+    };
+    for (const char * suffix : suffixes) {
+        if (name.find(suffix) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The halves of a qwen4exp merged weight pair are loaded as row views, so they must not split an interleaved row group
 static bool splits_merged_pair(const llama_model & model, const std::string & name, ggml_type type) {
     if (model.arch != LLM_ARCH_QWEN4EXP) return false;
@@ -366,6 +389,11 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
 
     // Reasoning-effort steering vectors stay F32 (they are added to the MoE output as-is).
     if (name.find("ffn_effort_steer.weight") != std::string::npos) {
+        return GGML_TYPE_F32;
+    }
+
+    // RMA gates/scales/norms stay F32.
+    if (qs.model.hparams.has_rma() && llama_rma_is_fp32_tensor(name)) {
         return GGML_TYPE_F32;
     }
 
@@ -1797,6 +1825,14 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
     auto get_new_type = [&](quantize_state_internal & qs, ggml_tensor * tensor) {
         const std::string name = ggml_get_name(tensor);
 
+        // RMA gates/scales/norms are always stored in F32.
+        if (model.hparams.has_rma() && llama_rma_is_fp32_tensor(name)) {
+            if (params->only_copy) {
+                return std::make_pair(false, tensor->type);
+            }
+            return std::make_pair(tensor->type != GGML_TYPE_F32, GGML_TYPE_F32);
+        }
+
         bool quantize = tensor->type != GGML_TYPE_I32 &&
                         tensor->type != GGML_TYPE_I64 &&
                         tensor->type != GGML_TYPE_I16 &&
@@ -2462,6 +2498,9 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
         if (is_repack_forbidden(name)) {
             // We do not want to spend time estimating an imatrix for token embeddings,
             // per layer embeddings, engrams, etc.
+            continue;
+        }
+        if (model.hparams.has_rma() && llama_rma_is_fp32_tensor(name)) {
             continue;
         }
 

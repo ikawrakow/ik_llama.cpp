@@ -121,11 +121,22 @@ ggml_cgraph * llm_build_context::build_qwen35() {
         ggml_tensor * inpL = llm_build_inp_embd(ctx0, lctx, hparams, batch, model.tok_embd, cb);
         ggml_tensor * inp_out_ids = (n_tokens > 1 && n_outputs < n_tokens &&
                 (!lctx.cparams.mtp || n_outputs > 0)) ? build_inp_out_ids() : nullptr;
-        ggml_tensor * KQ_mask = build_inp_KQ_mask();
+        ggml_tensor * KQ_mask = hparams.has_rma()
+            ? (kv_self.any_compacted() ? build_swa_mask_for_graph(hparams.n_swa, true) : build_inp_KQ_mask_swa())
+            : build_inp_KQ_mask();
 
         lctx.inp_s_seq_qnext = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens);
         cb(lctx.inp_s_seq_qnext, "inp_s_seq_qnext", -1);
         ggml_set_input(lctx.inp_s_seq_qnext);
+
+        // RMA metadata: [position, n_seq_id, seq_ids...] per token.
+        ggml_tensor * rma_meta = nullptr;
+        if (hparams.has_rma()) {
+            lctx.inp_rma_metadata = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, int64_t(cparams.n_seq_max) + 2, n_tokens);
+            cb(lctx.inp_rma_metadata, "inp_rma_metadata", -1);
+            ggml_set_input(lctx.inp_rma_metadata);
+            rma_meta = lctx.inp_rma_metadata;
+        }
 
         float KQ_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
@@ -197,9 +208,16 @@ ggml_cgraph * llm_build_context::build_qwen35() {
                 if (hparams.is_recurrent(il)) {
                     cur = delta.build_layer_attn_linear(ctx0, gf, inpL, out_ids, il, cb);
                 } else {
+                    const int n_swa_l = hparams.has_rma() ? int(hparams.n_swa) : 0;
                     cur = build_std_attention(gf, model.layers[il].attn_norm, inpL, inp_pos,
                             out_ids, nullptr,
-                            KQ_mask, nullptr, nullptr, KQ_scale, 0.0f, 0, il, true, false, true, false, true);
+                            KQ_mask, nullptr, nullptr, KQ_scale, 0.0f, n_swa_l, il, true, false, true, false, true);
+                    if (hparams.has_rma()) {
+                        // RMA reads the un-normalized residual.
+                        ggml_tensor * rma = build_rma_layer(inpL, inp_pos, il, rma_meta, out_ids);
+                        cur = ggml_add(ctx0, cur, rma);
+                        cb(cur, "attn_rma", il);
+                    }
                 }
 
                 cur = llm_build_ffn(ctx0, lctx, model.layers[il].ffn_norm, cur,

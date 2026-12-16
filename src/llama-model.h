@@ -153,8 +153,27 @@ struct llama_layer_nextn {
     struct ggml_tensor * hc_head_up        = nullptr;
 };
 
+struct llama_layer_rma {
+    struct ggml_tensor * input_norm      = nullptr;
+    struct ggml_tensor * q_norm          = nullptr;
+    struct ggml_tensor * k_norm          = nullptr;
+    struct ggml_tensor * q_proj          = nullptr;
+    struct ggml_tensor * k_proj          = nullptr;
+    struct ggml_tensor * v_proj          = nullptr;
+    struct ggml_tensor * o_proj          = nullptr;
+    struct ggml_tensor * write_gate_proj = nullptr;
+    struct ggml_tensor * write_up_proj   = nullptr;
+    struct ggml_tensor * write_down_proj = nullptr;
+    struct ggml_tensor * admission_down  = nullptr;
+    struct ggml_tensor * admission_up    = nullptr;
+    struct ggml_tensor * read_scale      = nullptr;
+    struct ggml_tensor * read_gate_weight = nullptr;
+    struct ggml_tensor * read_gate_bias  = nullptr;
+};
+
 // TODO: separate into "llama_layer_enc" and "llama_layer_dec"
 struct llama_layer {
+    struct llama_layer_rma rma;
     // normalization
     struct ggml_tensor * attn_norm = nullptr;
     struct ggml_tensor * attn_norm_b = nullptr;
@@ -788,7 +807,7 @@ struct llama_model {
         if (arch == LLM_ARCH_KIMI_K3) {
             return std::max<size_t>(n_tokens * 160, 64u * n_tensors);
         }
-        if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5NEXT) {
+        if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_EDGEROCK || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5NEXT) {
             return std::max<size_t>(n_tokens * 40, 32u * n_tensors);
         }
         if (arch == LLM_ARCH_XING4_0 || arch == LLM_ARCH_RAON1 || arch == LLM_ARCH_RAON1_NANO) {
@@ -850,6 +869,7 @@ struct llama_model {
 
     bool supports_swa_compress() const {
         return arch == LLM_ARCH_OPENPANGU || llm_arch_is_dsv4(arch)
+            || arch == LLM_ARCH_EDGEROCK
             || arch == LLM_ARCH_LAGUNA    || arch == LLM_ARCH_GEMMA4
             || arch == LLM_ARCH_MAPLE
             || arch == LLM_ARCH_SPARK2_5
