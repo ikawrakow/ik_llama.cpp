@@ -367,4 +367,171 @@ void test_gbnf_generation(testing &t) {
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )""", gbnf_lazy);
     });
+
+    t.test("schema refs are isolated per schema", [](testing &t) {
+        auto schema_a = nlohmann::ordered_json::parse(R"({
+            "type": "object",
+            "properties": { "item": { "$ref": "#/$defs/Item" } },
+            "$defs": { "Item": { "type": "string" } }
+        })");
+        auto schema_b = nlohmann::ordered_json::parse(R"({
+            "type": "object",
+            "properties": { "item": { "$ref": "#/$defs/Item" } },
+            "$defs": { "Item": { "type": "integer" } }
+        })");
+        auto parser = build_peg_parser([&](common_peg_parser_builder & p) {
+            return p.schema(p.json(), "schema-a", schema_a) + p.literal(" ") +
+                   p.schema(p.json(), "schema-b", schema_b);
+        });
+        auto gbnf = build_grammar([&](const common_grammar_builder & builder) {
+            parser.build_grammar(builder);
+        });
+        t.log("Grammar:\n" + gbnf);
+        t.assert_true("schema-a Item is string", gbnf.find("schema-a-item ::= string") != std::string::npos);
+        t.assert_true("schema-b Item is integer", gbnf.find("schema-b-item ::= integer") != std::string::npos);
+    });
+
+    t.test("schema refs defined only in later schema", [](testing &t) {
+        auto schema_a = nlohmann::ordered_json::parse(R"({
+            "type": "object",
+            "properties": { "a": { "$ref": "#/$defs/A" } },
+            "$defs": { "A": { "type": "string" } }
+        })");
+        auto schema_b = nlohmann::ordered_json::parse(R"({
+            "type": "object",
+            "properties": { "b": { "$ref": "#/$defs/B" } },
+            "$defs": { "B": { "type": "integer" } }
+        })");
+        auto parser = build_peg_parser([&](common_peg_parser_builder & p) {
+            return p.schema(p.json(), "schema-a", schema_a) + p.literal(" ") +
+                   p.schema(p.json(), "schema-b", schema_b);
+        });
+        auto gbnf = build_grammar([&](const common_grammar_builder & builder) {
+            parser.build_grammar(builder);
+        });
+        t.log("Grammar:\n" + gbnf);
+        t.assert_true("schema-a A is string", gbnf.find("schema-a-a ::= string") != std::string::npos);
+        t.assert_true("schema-b B is integer", gbnf.find("schema-b-b ::= integer") != std::string::npos);
+    });
+
+    t.test("sub-schema refs resolve against embedded root", [](testing &t) {
+        auto root = nlohmann::ordered_json::parse(R"({
+            "type": "object",
+            "properties": { "item": { "$ref": "#/$defs/Item" } },
+            "$defs": { "Item": { "type": "string" } }
+        })");
+        auto standalone = common_schema_with_root(root.at("properties").at("item"), root);
+        // Schemas without local refs are returned as-is and do not embed the root.
+        auto plain = nlohmann::ordered_json::parse(R"({ "type": "integer" })");
+        auto standalone_plain = common_schema_with_root(plain, root);
+        auto parser = build_peg_parser([&](common_peg_parser_builder & p) {
+            return p.schema(p.json(), "arg-schema", standalone) + p.literal(" ") +
+                   p.schema(p.json(), "plain-schema", standalone_plain);
+        });
+        auto gbnf = build_grammar([&](const common_grammar_builder & builder) {
+            parser.build_grammar(builder);
+        });
+        t.log("Grammar:\n" + gbnf);
+        t.assert_true("item resolves to string", gbnf.find("arg-schema ::= string") != std::string::npos);
+        t.assert_true("plain schema is unchanged", standalone_plain == plain);
+    });
+
+    t.test("nested refs in embedded root", [](testing &t) {
+        auto root = nlohmann::ordered_json::parse(R"({
+            "type": "object",
+            "properties": { "shape": { "$ref": "#/$defs/Shape" } },
+            "$defs": {
+                "Shape": {
+                    "type": "object",
+                    "properties": { "color": { "$ref": "#/$defs/Color" } },
+                    "required": [ "color" ]
+                },
+                "Color": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "enum": [ "red", "green", "blue" ] }
+                    },
+                    "required": [ "name" ]
+                }
+            }
+        })");
+        auto standalone = common_schema_with_root(root.at("properties").at("shape"), root);
+        auto parser = build_peg_parser([&](common_peg_parser_builder & p) {
+            return p.schema(p.json(), "shape-schema", standalone);
+        });
+        auto gbnf = build_grammar([&](const common_grammar_builder & builder) {
+            parser.build_grammar(builder);
+        });
+        t.log("Grammar:\n" + gbnf);
+        t.assert_true("Color enum keeps red", gbnf.find("\\\"red\\\"") != std::string::npos);
+        t.assert_true("Color enum keeps green", gbnf.find("\\\"green\\\"") != std::string::npos);
+        t.assert_true("Color enum keeps blue", gbnf.find("\\\"blue\\\"") != std::string::npos);
+    });
+
+    t.test("recursive schema refs resolve once", [](testing &t) {
+        auto schema = nlohmann::ordered_json::parse(R"({
+            "type": "object",
+            "properties": { "head": { "$ref": "#/$defs/Node" } },
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "value": { "type": "string" },
+                        "next": { "$ref": "#/$defs/Node" }
+                    },
+                    "required": [ "value" ]
+                }
+            }
+        })");
+        auto parser = build_peg_parser([&](common_peg_parser_builder & p) {
+            return p.schema(p.json(), "recursive-schema", schema);
+        });
+        auto gbnf = build_grammar([&](const common_grammar_builder & builder) {
+            parser.build_grammar(builder);
+        });
+        t.log("Grammar:\n" + gbnf);
+        t.assert_true("recursive Node rule exists",
+            gbnf.find("ref-recursive-schema-defs-Node ::=") != std::string::npos);
+        t.assert_true("recursive next ref points to Node rule",
+            gbnf.find("ref-recursive-schema-defs-Node-next ::= ref-recursive-schema-defs-Node") != std::string::npos);
+        t.assert_true("no double namespace prefix",
+            gbnf.find("recursive-schema-recursive-schema") == std::string::npos);
+    });
+
+    t.test("sanitized schema names do not collide", [](testing &t) {
+        auto schema_underscore = nlohmann::ordered_json::parse(R"({
+            "type": "object",
+            "properties": { "item": { "$ref": "#/$defs/Item" } },
+            "$defs": {
+                "Item": {
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } },
+                    "required": [ "text" ]
+                }
+            }
+        })");
+        auto schema_hyphen = nlohmann::ordered_json::parse(R"({
+            "type": "object",
+            "properties": { "item": { "$ref": "#/$defs/Item" } },
+            "$defs": {
+                "Item": {
+                    "type": "object",
+                    "properties": { "count": { "type": "integer" } },
+                    "required": [ "count" ]
+                }
+            }
+        })");
+        auto parser = build_peg_parser([&](common_peg_parser_builder & p) {
+            return p.schema(p.json(), "tool-foo_bar-schema", schema_underscore) + p.literal(" ") +
+                   p.schema(p.json(), "tool-foo-bar-schema", schema_hyphen);
+        });
+        auto gbnf = build_grammar([&](const common_grammar_builder & builder) {
+            parser.build_grammar(builder);
+        });
+        t.log("Grammar:\n" + gbnf);
+        t.assert_true("first Item has text field",
+            gbnf.find("ref-tool-foo-bar-schema-defs-Item-text-kv ::= \"\\\"text\\\"\"") != std::string::npos);
+        t.assert_true("second Item has count field",
+            gbnf.find("ref-tool-foo-bar-schema-1-defs-Item-count-kv ::= \"\\\"count\\\"\"") != std::string::npos);
+    });
 }
