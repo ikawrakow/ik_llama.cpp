@@ -7095,7 +7095,6 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 const int32_t *    ord_of_cell = seq_ord_tables[seq].data();
                 const int32_t      qc          = (int32_t) kv_self.head + i;
                 const int32_t      tail_start  = ((qc + 1) / r) * r;
-                //printf("---------------- Token %d: q = %d, qc = %d, seq = %d, tail_start = %d\n", i, q, qc, seq, tail_start);
 
                 const llama_pos * pos_j  = cell_pos.data();
                 const ggml_half * base_j = base_bias.data();
@@ -7104,7 +7103,6 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     const int32_t j_ord = ord_of_cell[j];
                     const bool vis = (j_ord >= 0) && (pos_j[j] >= 0) && (pos_j[j] <= q);
                     cur_bias[j] = !vis ? h_inf : j >= tail_start && j <= qc ? h_boost : base_j[j];
-                    //printf("%3d  %3d  %3d 0x%04x  0x%04x\n", j, j_ord, pos_j[j], cur_bias[j], base_j[j]);
                 }
 
                 int32_t n_spare = (r - 1) - (qc + 1 - tail_start);
