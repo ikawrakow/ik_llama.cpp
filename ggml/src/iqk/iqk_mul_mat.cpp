@@ -1734,7 +1734,7 @@ bool iqk_flash_attn_impl_nomask(int int_type_k, int int_type_v,
         const float * q, const void * k, const void * v,
         const float * sinksf, int sink_stride,
         float scale, float softcap, float * qkv,
-        float * M, float * S, const IQKRelBias & bias) {
+        float * M, float * S, IQKRelBias * bias) {
     static thread_local std::vector<ggml_fp16_t> zero_mask;
     static thread_local std::vector<ggml_fp16_t> mask_pad;
     static thread_local std::vector<char> kv_pad;
@@ -1817,12 +1817,12 @@ bool iqk_flash_attn_impl(int int_type_k,         // type of k
                          float         scale,    // scale applied before softmax
                          float         softcap,  // if > 0, a "soft-cap" operation is applied before softmax
                          float       * qkv,      // v*softmax(scale*(k*q))
-                         float * M, float * S, const IQKRelBias & bias) {
+                         float * M, float * S, IQKRelBias * bias) {
 
     if (nk1 <= 0) return false;
     if (!iqk_fa_shape_supported(Dk, Dv)) return false;
 
-    if (bias.rs) {
+    if (bias && bias->rs) {
         if (!mask || nk1%32 != 0 || Dk != 128 || Dv != 128) return false;
         return iqk_fa_128_128_bias(int_type_k, int_type_v, nq1, nk1, stride_q, stride_k, stride_v, stride_m, stride_qkv,
                 q, k, v, mask, scale, softcap, qkv, sinksf, sink_stride, M, S, bias);
