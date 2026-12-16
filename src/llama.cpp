@@ -2117,7 +2117,7 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
     const uint32_t src_row = cache.sink_rows + live - W;
     const uint32_t dst_row = cache.sink_rows;
 
-    auto copy_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
+    auto move_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
         // The nbytes % sizeof(float) condition is just laziness. It should be true for any cache type.
         if (!tensor->view_src && dst_offset < src_offset && nbytes % sizeof(float) == 0) {
             auto max_bytes = sizeof(float)*((src_offset - dst_offset)/sizeof(float));
@@ -2147,6 +2147,13 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
         }
         ggml_backend_tensor_get(tensor, scratch.data(), src_offset, nbytes);
         ggml_backend_tensor_set(tensor, scratch.data(), dst_offset, nbytes);
+    };
+    auto copy_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
+        move_bytes(tensor, src_offset, dst_offset, nbytes);
+#ifdef GGML_NUMA_SHARD
+        // the move writes node 0's copy only
+        ggml_numa_tensor_resync_range(tensor, dst_offset, nbytes);
+#endif
     };
 
     for (size_t il = 0; il < cache.k_l.size(); ++il) {
@@ -2225,6 +2232,9 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
                 memmove(row + (size_t) dst_row*v_size_el, row + (size_t) src_row*v_size_el, (size_t) W*v_size_el);
             }
             ggml_backend_tensor_set(vl, scratch.data(), 0, nbytes);
+#ifdef GGML_NUMA_SHARD
+            ggml_numa_tensor_resync(vl);
+#endif
         }
     }
 
@@ -5916,11 +5926,7 @@ static bool llm_load_tensors(
                     throw std::runtime_error("unable to allocate backend buffer");
                 }
                 model.bufs.push_back(buf);
-#ifdef GGML_NUMA_SHARD
-                if (use_mlock && !ggml_numa_shard_active() && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
-#else
                 if (use_mlock && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
-#endif
                     model.mlock_bufs.emplace_back(new llama_mlock);
                     auto & mlock_buf = model.mlock_bufs.back();
                     mlock_buf->init   (ggml_backend_buffer_get_base(buf));
@@ -6045,19 +6051,10 @@ static bool llm_load_tensors(
 
 #ifdef GGML_NUMA_SHARD
     // Plan plain CPU buffers together; other host backends retain their own placement.
-    // mlock faults pages in, so shard must establish the policy before locking as well as reading.
+    // Reading faults pages in, so shard must establish the policy before loading.
     if (!dry_run && ggml_numa_shard_active()) {
         if (!llama_numa_prepare_weight_load(model)) {
             throw std::runtime_error("NUMA shard: weight placement before loading failed");
-        }
-        if (use_mlock) {
-            for (auto buf : model.bufs) {
-                if (!ggml_backend_buffer_is_host(buf) || ggml_backend_buffer_is_multi_buffer(buf)) continue;
-                model.mlock_bufs.emplace_back(new llama_mlock);
-                auto & lock = model.mlock_bufs.back();
-                lock->init(ggml_backend_buffer_get_base(buf));
-                lock->grow_to(ggml_backend_buffer_get_size(buf));
-            }
         }
     }
 #endif
@@ -6289,6 +6286,11 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         if (params.use_mmap && ggml_numa_shard_active()) {
             LLAMA_LOG_INFO("%s: NUMA shard: using --no-mmap\n", __func__);
             params.use_mmap = false;
+        }
+        // the node copies that replace the sharded weights are not locked
+        if (params.use_mlock && ggml_numa_shard_active()) {
+            LLAMA_LOG_ERROR("%s: NUMA shard: --mlock is not supported\n", __func__);
+            return -1;
         }
 #endif
         llama_model_loader ml(fname, params.ncmoe, params.use_mmap, params.check_tensors,

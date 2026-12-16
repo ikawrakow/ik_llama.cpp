@@ -10,7 +10,7 @@
 
 #include "ggml-numa.h"
 
-// Implementation details shared by ggml.c and ggml-numa.c. Not part of the installed API.
+// Internal NUMA implementation details. Not part of the installed API.
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -31,6 +31,13 @@ static inline void * ggml_numa_tensor_data(const struct ggml_tensor * t, int nod
     }
     return t->data;
 }
+
+// --numa shard huge-page policy for CPU buffers: huge = true asks for huge pages on the whole 2 MiB blocks of
+// [ptr, ptr + size) (MADV_HUGEPAGE), false refuses them on its whole pages (MADV_NOHUGEPAGE). Call before the
+// range is populated. No-op without --numa shard or outside Linux.
+void ggml_numa_advise_huge_pages(void * ptr, size_t size, bool huge);
+// Rows per ownership unit, inherited through views. Zero for unsharded tensors.
+int64_t ggml_numa_tensor_shard_unit(const struct ggml_tensor * tensor);
 
 // Raw topology count (zero before initialization); unlike the extension API count, no fallback to one.
 int ggml_numa_detected_node_count(void);
@@ -61,10 +68,19 @@ static inline void ggml_numa_expert_rows(bool owned, int node, int64_t rows, int
     *nrows = !owned ? rows : node == 0 ? B : rows - B;
 }
 
-// hierarchical barrier for small batches under --numa shard; true when it handled the barrier
-bool ggml_numa_barrier(int n_threads, int n_batch);
-void ggml_numa_barrier_setup(int n_threads);
+// Acquire once for the actual graph team. Only the owner may wait or release,
+// and release must follow the last worker's exit.
+bool ggml_numa_barrier_try_acquire(int n_threads, int n_batch);
+void ggml_numa_barrier_wait(void);
+void ggml_numa_barrier_release(void);
 void ggml_numa_set_thread_node(int node);
+
+struct ggml_backend;
+// True when any tensor (or the parent of a view) is a sharded weight.
+bool ggml_numa_any_sharded(struct ggml_tensor * const * tensors, int n);
+// Upload a weight range from its owners. Return false for ordinary sources.
+bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor * dst,
+        const struct ggml_tensor * src, size_t offset, size_t size);
 
 #ifdef __cplusplus
 }
@@ -108,8 +124,8 @@ static inline void ggml_numa_shard_check_graph(const struct ggml_cgraph * cgraph
 static inline void ggml_numa_no_fallback(const struct ggml_tensor * dst, const char * reason) { (void) dst; (void) reason; }
 static inline bool ggml_numa_needs_kv_replication(const struct ggml_tensor * dst) { (void) dst; return false; }
 static inline void ggml_numa_replicate_kv_write(struct ggml_tensor * dst, int ith, int nth) { (void) dst; (void) ith; (void) nth; }
-static inline bool ggml_numa_barrier(int n_threads, int n_batch) { (void) n_threads; (void) n_batch; return false; }
-static inline void ggml_numa_barrier_setup(int n_threads) { (void) n_threads; }
+static inline bool ggml_numa_barrier_try_acquire(int n_threads, int n_batch) { (void) n_threads; (void) n_batch; return false; }
+static inline void ggml_numa_barrier_release(void) {}
 static inline void ggml_numa_set_thread_node(int node) { (void) node; }
 static inline bool ggml_numa_shard_active(void) { return false; }
 static inline int  ggml_numa_node_count(void) { return 1; }

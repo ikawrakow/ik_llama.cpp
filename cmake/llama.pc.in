@@ -7,4 +7,4 @@ Name: llama
 Description: Port of Facebook's LLaMA model in C/C++
 Version: @PROJECT_VERSION@
 Libs: -L${libdir} -lllama
-Cflags: -I${includedir}
+Cflags: -I${includedir}@LLAMA_PC_CFLAGS@

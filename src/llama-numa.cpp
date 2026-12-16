@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -73,6 +74,10 @@ void llama_numa_free_model_copies(llama_model & model) {
         for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
             ggml_numa_tensor_clear_copies(t);
         }
+    }
+    // the requantized output head (-mtprot) is created outside model.ctxs
+    if (model.output_mtp_ptr) {
+        ggml_numa_tensor_clear_copies(model.output_mtp_ptr.get());
     }
     for (auto & mb : model.numa_copy_bufs) {
         for (size_t n = 1; n < mb.node_base.size(); ++n) { // node_base[0] is the original buffer
@@ -306,11 +311,47 @@ static void * llama_numa_copy_to_node(const void * src, size_t size, int node) {
     return p;
 }
 
-// Migrate [ptr, ptr + size) onto `node` in parallel (best effort)
-static void llama_numa_bind_parallel(void * ptr, size_t size, int node) {
-    llama_numa_parallel_range(node, size, [ptr, node](size_t b, size_t e) {
-        ggml_numa_bind((char *) ptr + b, e - b, node);
+// Outcome of the best-effort moves of one buffer, per destination node.
+struct llama_numa_move_report {
+    size_t requested[2]    = { 0, 0 };   // bytes asked to move
+    size_t failed[2]       = { 0, 0 };   // bytes of the requests that failed
+    int    failed_calls[2] = { 0, 0 };
+    int    first_err[2]    = { 0, 0 };
+};
+
+// Migrate [ptr, ptr + size) onto `node` in parallel (best effort) and add the outcome to `rep`.
+static void llama_numa_bind_parallel(void * ptr, size_t size, int node, llama_numa_move_report & rep) {
+    GGML_ASSERT(node == 0 || node == 1);
+    std::atomic<size_t> failed{0};
+    std::atomic<int>    calls{0};
+    std::atomic<int>    first_err{0};
+    llama_numa_parallel_range(node, size, [&failed, &calls, &first_err, ptr, node](size_t b, size_t e) {
+        if (!ggml_numa_bind((char *) ptr + b, e - b, node)) {
+            int expected = 0;
+            first_err.compare_exchange_strong(expected, errno ? errno : EIO);
+            failed += e - b;
+            calls++;
+        }
     });
+    rep.requested[node]    += size;
+    rep.failed[node]       += failed;
+    rep.failed_calls[node] += calls;
+    if (rep.first_err[node] == 0) {
+        rep.first_err[node] = first_err;
+    }
+}
+
+// At most one warning per buffer and node. This reports failed requests, not page residency: a failed request may
+// leave pages behind, and a successful one without MPOL_MF_STRICT does not prove that every page moved either.
+static void llama_numa_report_moves(const char * func, const char * what, const llama_numa_move_report & rep) {
+    for (int n = 0; n < 2; ++n) {
+        if (rep.failed_calls[n] == 0) {
+            continue;
+        }
+        LLAMA_LOG_WARN("%s: NUMA shard: moving %s to node %d: %d request(s) for %.1f of %.1f MiB failed (first error: %s); "
+                "those pages may be read across sockets\n", func, what, n, rep.failed_calls[n],
+                rep.failed[n]/1048576.0, rep.requested[n]/1048576.0, strerror(rep.first_err[n]));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -542,6 +583,8 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
 
     for (auto buf : model.bufs) {
         if (!buf || !ggml_backend_buffer_is_host(buf)) continue;
+        // the requantized output head (-mtprot) has no tensor in model.ctxs: it is copied on its own below
+        if (model.output_mtp_ptr && buf == model.output_mtp_ptr->buffer) continue;
         if (before_load && ggml_backend_buffer_get_type(buf) != ggml_backend_cpu_buffer_type()) {
             skipped_host += ggml_backend_buffer_get_size(buf);
             LLAMA_LOG_WARN("%s: NUMA shard: skipping pre-load binding for %s (%.2f GiB); "
@@ -989,7 +1032,6 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
                 if (rlo < rhi) {
                     // a fresh PROT_NONE mapping frees the pages, keeps the range reserved, faults on access and
                     // drops the commit charge (mprotect(PROT_NONE) would keep it)
-                    munlock((void *) rlo, rhi - rlo);
                     if (mmap((void *) rlo, rhi - rlo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
                              -1, 0) == MAP_FAILED) {
                         GGML_ABORT("NUMA shard: discarding original weight pages failed (%s); cannot complete storage sharding",
@@ -1011,8 +1053,9 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
         // what remains of the original goes to node 0, except the second half of each single-copy table (node 1),
         // node 0 first (that also frees node 1). Node 1's half is taken in whole 2 MiB pages: mbind may move a huge
         // page as a whole, which would also move the tensors that share it.
+        llama_numa_move_report moves;
         if (p.single.empty()) {
-            llama_numa_bind_parallel(p.base, p.size, 0);
+            llama_numa_bind_parallel(p.base, p.size, 0, moves);
         } else {
             std::vector<llama_byte_range> to1;
             for (const auto & r : p.single) {
@@ -1021,12 +1064,13 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
                 if (mid < hi) to1.push_back({mid, hi});
             }
             for (const auto & r : llama_byte_ranges_complement(to1, 0, p.size)) {
-                llama_numa_bind_parallel(p.base + r.first, r.second - r.first, 0);
+                llama_numa_bind_parallel(p.base + r.first, r.second - r.first, 0, moves);
             }
             for (const auto & r : to1) {
-                llama_numa_bind_parallel(p.base + r.first, r.second - r.first, 1);
+                llama_numa_bind_parallel(p.base + r.first, r.second - r.first, 1, moves);
             }
         }
+        llama_numa_report_moves(__func__, "a weight buffer", moves);
         for (const auto & r : rel) {
             model.numa_shard_protected.push_back(r);
         }
@@ -1072,7 +1116,9 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
         mb.size = ggml_backend_buffer_get_size(extra_out->buffer);
         void * base = ggml_backend_buffer_get_base(extra_out->buffer);
         mb.node_base[0] = base;
-        llama_numa_bind_parallel(base, mb.size, 0);
+        llama_numa_move_report moves;
+        llama_numa_bind_parallel(base, mb.size, 0, moves);
+        llama_numa_report_moves(__func__, "the output head", moves);
         void * p1 = llama_numa_copy_to_node(base, mb.size, 1);
         if (p1) {
             mb.node_base[1] = p1;
@@ -1260,7 +1306,9 @@ bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache, const llama_hparams
             void * base = ggml_backend_buffer_get_base(buf);
             mb.node_base[0] = base;            // node 0's copy is the original (cleared) buffer
             if (std::find(cache.numa_preplaced_bufs.begin(), cache.numa_preplaced_bufs.end(), buf) == cache.numa_preplaced_bufs.end()) {
-                llama_numa_bind_parallel(base, mb.size, 0);  // best effort
+                llama_numa_move_report moves;
+                llama_numa_bind_parallel(base, mb.size, 0, moves);
+                llama_numa_report_moves(__func__, "a KV buffer", moves);
             }
             // whole pages inside the recurrent-state tensors of this buffer: never writable or populated in the copies
             std::vector<std::pair<size_t, size_t>> holes;
