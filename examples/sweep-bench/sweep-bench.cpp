@@ -125,6 +125,20 @@ int main(int argc, char ** argv) {
     llama_context_params ctx_params = common_context_params_to_llama(params);
 
     llama_context * ctx = llama_init_from_model(model, ctx_params);
+    if (ctx == NULL) {
+        // Retry with smaller batch sizes so the compute buffers need less GPU memory.
+        for (int attempt = 0; attempt < 4 && ctx == NULL; ++attempt) {
+            if (params.n_batch <= 1 && params.n_ubatch <= 1) {
+                break;
+            }
+            params.n_batch  = std::max(1, params.n_batch  / 2);
+            params.n_ubatch = std::max(1, params.n_ubatch / 2);
+            fprintf(stderr, "%s: context creation failed, retrying with n_batch=%d n_ubatch=%d\n",
+                    __func__, params.n_batch, params.n_ubatch);
+            ctx_params = common_context_params_to_llama(params);
+            ctx = llama_init_from_model(model, ctx_params);
+        }
+    }
 
     if (ctx == NULL) {
         fprintf(stderr , "%s: error: failed to create the llama_context\n" , __func__);
@@ -144,8 +158,8 @@ int main(int argc, char ** argv) {
 
     // decode in batches of ctx_params.n_batch tokens
     auto decode_helper = [](llama_context * ctx, llama_batch & batch, int32_t n_batch) {
-        for (int32_t i = 0; i < (int32_t) batch.n_tokens; i += n_batch) {
-            const int32_t n_tokens = std::min(n_batch, (int32_t) (batch.n_tokens - i));
+        for (int32_t i = 0; i < (int32_t) batch.n_tokens; ) {
+            int32_t n_tokens = std::min(n_batch, (int32_t) (batch.n_tokens - i));
 
             llama_batch batch_view = {
                 n_tokens,
@@ -157,13 +171,21 @@ int main(int argc, char ** argv) {
                 batch.logits   + i,
             };
 
-            const int ret = llama_decode(ctx, batch_view);
+            int ret = llama_decode(ctx, batch_view);
+            for (int attempt = 0; ret != 0 && attempt < 4; ++attempt) {
+                LOG_TEE("failed to decode the batch, n_batch = %d, ret = %d; retrying with smaller batch\n", n_batch, ret);
+                n_batch = std::max(1, n_batch / 2);
+                n_tokens = std::min(n_batch, (int32_t) (batch.n_tokens - i));
+                batch_view.n_tokens = n_tokens;
+                ret = llama_decode(ctx, batch_view);
+            }
             if (ret != 0) {
                 LOG_TEE("failed to decode the batch, n_batch = %d, ret = %d\n", n_batch, ret);
                 return false;
             }
 
             llama_synchronize(ctx);
+            i += n_tokens;
         }
 
         return true;
@@ -206,10 +228,12 @@ int main(int argc, char ** argv) {
     auto pp_helper = [&](unsigned int n_kv) {
         common_batch_clear(batch);
 
-        for (unsigned int i = 0; i < pp; ++i) {
+        for (unsigned int i = 0; i < pp && n_kv + i < n_kv_max; ++i) {
             common_batch_add(batch, use_text ? text[(n_kv + i) % text.size()] : std::rand() % n_vocab, n_kv + i, { 0 }, false);
         }
-        batch.logits[batch.n_tokens - 1] = true;
+        if (batch.n_tokens > 0) {
+            batch.logits[batch.n_tokens - 1] = true;
+        }
 
         return decode_helper(ctx, batch, ctx_params.n_batch);
     };
@@ -287,7 +311,7 @@ int main(int argc, char ** argv) {
                     llama_kv_cache_seq_rm(ctx, 0, n_kv, -1);
                 }
 
-                for (unsigned int i = 0; i < tg; ++i) {
+                for (unsigned int i = 0; i < tg && n_kv + i < n_kv_max; ++i) {
                     common_batch_clear(batch);
                     common_batch_add(batch, use_text ? text[(n_kv + i) % text.size()] : std::rand() % n_vocab, n_kv + i, { 0 }, true);
 
