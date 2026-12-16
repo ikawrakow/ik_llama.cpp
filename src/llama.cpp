@@ -3525,7 +3525,7 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
     }
     auto nbytes_orig = ggml_nbytes(model.output);
     auto row_size    = ggml_row_size(new_type, model.output->ne[0]);
-    const size_t nbytes_new = row_size * (size_t) ggml_nrows(model.output);
+    auto nbytes_new  = row_size*ggml_nrows(model.output);
     if (nbytes_new >= nbytes_orig) {
         LLAMA_LOG_WARN("%s: if requantized to %s the output tensor size would be %zu, which is >= the current size %zu => not requantizing\n", __func__, ggml_type_name(new_type), nbytes_new, nbytes_orig);
         return;
@@ -3552,9 +3552,6 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
     new_output->nb[2] = new_output->nb[1] * new_output->ne[1];
     new_output->nb[3] = new_output->nb[2] * new_output->ne[2];
     GGML_ASSERT(ggml_nbytes(new_output.get()) == nbytes_new);
-    // Owned through model.bufs like the other weight buffers, so ~llama_model frees it once.
-    // Reserve first so that registering the new buffer cannot throw.
-    model.bufs.reserve(model.bufs.size() + 1);
     new_output->buffer = ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(model.output->buffer), nbytes_new);
     if (new_output->buffer == nullptr) {
         LLAMA_LOG_WARN("%s: failed to allocate %zu bytes for the extra output tensor => not requantizing\n", __func__, nbytes_new);
