@@ -68,6 +68,13 @@ void ggml_numa_barrier_wait(void);
 void ggml_numa_barrier_release(void);
 void ggml_numa_set_thread_node(int node);
 
+struct ggml_backend;
+// True when any tensor (or the parent of a view) is a sharded weight.
+bool ggml_numa_any_sharded(struct ggml_tensor * const * tensors, int n);
+// Upload a weight range from its owners. Return false for ordinary sources.
+bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor * dst,
+        const struct ggml_tensor * src, size_t offset, size_t size);
+
 #ifdef __cplusplus
 }
 #endif

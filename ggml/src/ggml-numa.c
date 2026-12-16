@@ -8,6 +8,7 @@
 #ifdef GGML_NUMA_SHARD
 #include "ggml-numa-impl.h"
 #include "ggml-impl.h"
+#include "ggml-backend.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -351,6 +352,48 @@ void * ggml_numa_tensor_node_data(const struct ggml_tensor * tensor, int node) {
 void ggml_numa_tensor_set_shard_unit(struct ggml_tensor * tensor, int64_t unit) {
     GGML_ASSERT(tensor && !tensor->view_src && tensor->data_numa && unit >= 0);
     ((struct ggml_numa_copies *) tensor->data_numa)->shard_unit = unit;
+}
+
+bool ggml_numa_any_sharded(struct ggml_tensor * const * tensors, int n) {
+    for (int i = 0; i < n; ++i) {
+        if (ggml_numa_tensor_shard_unit(tensors[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Sharded originals have inaccessible pages. Upload directly from the persistent node
+// copies, using the contiguous parent's ownership units even for strided gate/up views.
+bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor * dst,
+        const struct ggml_tensor * src, size_t offset, size_t size) {
+    const struct ggml_tensor * base = src;
+    size_t view = 0;
+    while (!base->data_numa && base->view_src) {
+        view += base->view_offs;
+        base = base->view_src;
+    }
+    const struct ggml_numa_copies * copies = (const struct ggml_numa_copies *) base->data_numa;
+    if (!copies || !copies->shard_unit) {
+        return false;
+    }
+    GGML_ASSERT(copies->data[0] && copies->data[1]);
+    const size_t unit = (size_t) copies->shard_unit * base->nb[1];
+    const size_t boundary = (size_t) ggml_numa_owner_boundary(copies->shard_unit) * base->nb[1];
+    // The final expert stride can extend beyond the end of a gate/up view.
+    const size_t bytes = ggml_nbytes(src);
+    GGML_ASSERT(offset <= bytes);
+    size = MIN(size, bytes - offset);
+    while (size) {
+        const size_t pos = (view + offset) % unit;
+        const int node = pos < boundary ? 0 : 1;
+        const size_t chunk = MIN(size, (node == 0 ? boundary : unit) - pos);
+        const char * data = (const char *) copies->data[node] + view + offset;
+        ggml_backend_tensor_set_async(backend, dst, data, offset, chunk);
+        offset += chunk;
+        size -= chunk;
+    }
+    return true;
 }
 
 void ggml_numa_tensor_clear_copies(struct ggml_tensor * tensor) {

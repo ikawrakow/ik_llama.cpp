@@ -2,7 +2,7 @@
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 #ifdef GGML_NUMA_SHARD
-#include "ggml-numa.h"
+#include "ggml-numa-impl.h"
 #endif
 #include "ggml-rpc.h"
 #include "ggml-moe-prefetch.h"
@@ -2122,6 +2122,9 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
     constexpr bool k_set_sync = false;
     int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
+#ifdef GGML_NUMA_SHARD
+    if (!ggml_numa_any_sharded(split->inputs, split->n_inputs))
+#endif
     if (split_backend->iface.cpy_all_inputs) {
         ggml_tensor * copies[GGML_SCHED_MAX_SPLIT_INPUTS];
         for (int j = 0; j < split->n_inputs; ++j) copies[j] = tensor_copy(split->inputs[j], split_backend_id, sched->cur_copy);
@@ -2240,6 +2243,12 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
                         const size_t padding = 512;
                         const size_t padding_end = last_id < n_expert - 1 ? std::min<size_t>(expert_size, padding) : 0;
 
+#ifdef GGML_NUMA_SHARD
+                        // The MoE cache is disabled with shard. Upload from the owners.
+                        if (ggml_numa_upload_sharded(split_backend, input_cpy, input, expert_offset, expert_size_copy + padding_end)) {
+                            return;
+                        }
+#endif
                         const ggml_tensor * token_input = node->op == GGML_OP_MUL_MAT_ID ? node->src[1] : node->src[2];
                         const int64_t n_tokens = token_input ? token_input->ne[2] : 0;
                         const bool valid_token_geometry = token_input && ids_tensor &&
@@ -2316,9 +2325,18 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
 
                 } else {
                     auto copy_size = ggml_nbytes(input);
+#ifdef GGML_NUMA_SHARD
+                    if (ggml_numa_upload_sharded(split_backend, input_cpy, input, 0, copy_size)) {
+                        continue;
+                    }
+#endif
                     ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, copy_size);
                 }
 
+#ifdef GGML_NUMA_SHARD
+            } else if (ggml_numa_upload_sharded(split_backend, input_cpy, input, 0, ggml_nbytes(input))) {
+                continue;
+#endif
             } else
                 // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
                 // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
