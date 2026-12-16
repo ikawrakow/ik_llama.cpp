@@ -5784,8 +5784,9 @@ static bool llm_load_tensors(
 
     bool defer_ple_mmap = ml.should_defer_ple_mmaps();
     if (defer_ple_mmap && use_mlock) {
-        LLAMA_LOG_WARN("%s: deferred per-layer token embedding disabled because mlock keeps mmap ranges resident\n", __func__);
-        defer_ple_mmap = false;
+        // Dense weights are mlocked; deferred sparse tables stay file-backed and unlocked
+        // so they can be shared through the page cache between instances.
+        LLAMA_LOG_INFO("%s: deferred sparse tables stay file-backed and are not mlocked\n", __func__);
     }
     if (ml.defer_ple && !ml.use_mmap && !ml.ple_tensor_index.empty()) {
         LLAMA_LOG_WARN("%s: --defer-ple had no effect: creating the tensors disabled mmap\n", __func__);
@@ -5819,7 +5820,7 @@ static bool llm_load_tensors(
 #endif
 
     // --dry-run skips MAP_POPULATE/WILLNEED — tensor data is never read.
-    ml.init_mappings(!defer_expert_mmap && !defer_ple_mmap && !dry_run
+    ml.init_mappings(!defer_expert_mmap && !dry_run
 #if defined(_WIN32)
         && !win_skip_bulk_prefetch
 #elif defined(GGML_USE_CUDA)

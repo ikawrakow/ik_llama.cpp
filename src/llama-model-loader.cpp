@@ -889,7 +889,8 @@ void llama_model_loader::apply_ple_mmap_policy() const {
         for (const auto & range : ple_tensor_index.file_ranges[idx]) {
             // sparse row lookups through get_rows: readahead would evict more than it fetches
             mappings[idx]->random_fragment(range.first, range.last);
-            mappings[idx]->dontneed_fragment(range.first, range.last);
+            // Do not MADV_DONTNEED here: on a MAP_SHARED file mapping it drops the
+            // page-cache pages, evicting tables another instance may already have warm.
         }
     }
 }
@@ -2021,7 +2022,7 @@ bool llama_model_loader::load_all_data(
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
-                if (lmlocks) {
+                if (lmlocks && !(defer_ple && ple_range_overlaps(weight->idx, weight->offs, weight->offs + n_size))) {
                     const auto & lmlock = lmlocks->at(weight->idx);
                     lmlock->grow_to(weight->offs + n_size);
                 }
