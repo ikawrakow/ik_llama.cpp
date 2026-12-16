@@ -2303,25 +2303,6 @@ bool iqk_fused_delta_net(int head_dim, int n_heads, int gqa_ratio, int repeat_ty
     return true;
 }
 
-#ifdef GGML_NUMA_SHARD
-bool iqk_fused_delta_net_thread_heads(int head_dim, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1) {
-    if (nth <= 0 || ith0 < 0 || ith1 < ith0 || ith1 > nth || n_heads <= 0 || !h0 || !h1) {
-        return false;
-    }
-#ifdef __ARM_NEON
-    if (head_dim == 64 || head_dim == 128) return false;   // the NEON split is not modelled here
-#else
-    (void) head_dim;
-#endif
-    // whole-head split (iqk_fused_delta_net_impl and the ggml fallback). The AVX2 (head, 32-row block) prompt
-    // path runs only without saved steps, so it never writes the per-step checkpoints placed by this split.
-    const int hpt = (n_heads + nth - 1) / nth;
-    *h0 = std::min(ith0 * hpt, n_heads);
-    *h1 = std::min(ith1 * hpt, n_heads);
-    return true;
-}
-
-#endif
 namespace {
 constexpr int k_indexer_chunks = 64;
 constexpr int k_n_bucket = 64;
@@ -3184,19 +3165,6 @@ bool iqk_fused_delta_net(int, int, int, int, int, int,
     return false;
 }
 
-#ifdef GGML_NUMA_SHARD
-bool iqk_fused_delta_net_thread_heads(int, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1) {
-    // ggml fallback: whole-head split
-    if (nth <= 0 || ith0 < 0 || ith1 < ith0 || ith1 > nth || n_heads <= 0 || !h0 || !h1) {
-        return false;
-    }
-    const int hpt = (n_heads + nth - 1) / nth;
-    *h0 = ith0 * hpt < n_heads ? ith0 * hpt : n_heads;
-    *h1 = ith1 * hpt < n_heads ? ith1 * hpt : n_heads;
-    return true;
-}
-
-#endif
 bool iqk_indexer_topk(struct ggml_tensor *, void *, barrier_t, void *, int, int) {
     return false;
 }

@@ -44,9 +44,6 @@ GGML_API size_t   ggml_numa_page_size(void);                   // base page size
 // Docker's default seccomp profile; ENOSYS), falls back to mincore and get_mempolicy for resident pages and
 // returns 1 (best effort: a page reclaimed between the two calls is faulted back in). -1 (errno set) on failure.
 GGML_API int      ggml_numa_query_pages(void * const * pages, size_t n, int * status);
-// heads whose state the fused delta-net op writes from threads [ith0, ith1) of nth (one sequence);
-// false when that range does not start and end on head boundaries or the split is not known
-GGML_API bool     ggml_delta_net_thread_heads(int head_dim, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1);
 // attach/detach per-node copies of a tensor's data; node_data has ggml_numa_node_count() entries
 GGML_API void     ggml_numa_tensor_set_copies(struct ggml_tensor * tensor, void * const * node_data);
 GGML_API void     ggml_numa_tensor_clear_copies(struct ggml_tensor * tensor);

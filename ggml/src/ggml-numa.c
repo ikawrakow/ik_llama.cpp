@@ -326,22 +326,6 @@ int ggml_numa_query_pages(void * const * pages, size_t n, int * status) {
 #endif
 }
 
-bool ggml_delta_net_thread_heads(int head_dim, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1) {
-#if GGML_USE_IQK_MULMAT
-    return iqk_fused_delta_net_thread_heads(head_dim, n_heads, ith0, ith1, nth, h0, h1);
-#else
-    // ggml_compute_forward_delta_net_f32 fallback: whole-head split
-    UNUSED(head_dim);
-    if (nth <= 0 || ith0 < 0 || ith1 < ith0 || ith1 > nth || n_heads <= 0 || !h0 || !h1) {
-        return false;
-    }
-    const int hpt = (n_heads + nth - 1) / nth;
-    *h0 = MIN(ith0 * hpt, n_heads);
-    *h1 = MIN(ith1 * hpt, n_heads);
-    return true;
-#endif
-}
-
 void ggml_numa_tensor_set_copies(struct ggml_tensor * tensor, void * const * node_data) {
     int n = ggml_numa_node_count();
     struct ggml_numa_copies * m = (struct ggml_numa_copies *) tensor->data_numa;

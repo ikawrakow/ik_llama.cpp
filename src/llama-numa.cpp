@@ -125,10 +125,17 @@ llama_ckpt_numa_plan llama_per_step_numa_bind(llama_kv_cache::gpu_checkpoint & c
         for (int t = 0; t < n_threads; ++t) {
             if (ggml_numa_node_for_thread(t, n_threads) == n) { if (first < 0) first = t; ++cnt; }
         }
-        int h0 = 0, h1 = 0;
-        if (cnt == 0 || !ggml_delta_net_thread_heads(head_v_dim, num_v_heads, first, first + cnt, n_threads, &h0, &h1)) {
-            skip = "writer partition splits a head or is not known";
-        } else if (h0 != num_v_heads * n / n_nodes || h1 != num_v_heads * (n + 1) / n_nodes) {
+        if (cnt == 0) {
+            skip = "node has no writer threads";
+            break;
+        }
+        // Match the single-sequence whole-head split of every checkpoint writer:
+        // iqk_fused_delta_net and iqk_kda (NEON included) and their ggml fallbacks.
+        // The AVX2 row-split path runs only when no checkpoint steps are saved.
+        const int heads_per_thread = (num_v_heads + n_threads - 1) / n_threads;
+        const int h0 = std::min(first * heads_per_thread, num_v_heads);
+        const int h1 = std::min((first + cnt) * heads_per_thread, num_v_heads);
+        if (h0 != num_v_heads * n / n_nodes || h1 != num_v_heads * (n + 1) / n_nodes) {
             skip = "writer head ranges differ from the equal split used by restore";
         }
     }
