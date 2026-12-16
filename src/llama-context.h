@@ -788,6 +788,7 @@ struct llama_context {
         struct ggml_tensor * pool_mask  = nullptr; // F16 [n_blocks, n_tokens], complete blocks visible to each query
         struct ggml_tensor * tail_cells = nullptr; // I32 bits in F32 [ratio-1, n_tokens], tail or empty sentinel; concat preserves the bits
         struct ggml_tensor * cell_bias  = nullptr; // F16 [ratio*n_blocks, n_tokens], plain scoring of repeated positions
+        struct ggml_tensor * blk_mask   = nullptr;
     };
     std::vector<qsa_input> inp_qsa;
     // the multi-sequence block plan of one ubatch, made before the graph is built.

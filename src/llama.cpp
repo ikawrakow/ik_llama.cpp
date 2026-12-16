@@ -6994,6 +6994,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         }
 
         auto fill_bias = [&](int32_t i0, int32_t i1) {
+            std::vector<int> tmp(n_blocks, 0);
             for (int32_t i = i0; i < i1; ++i) {
                 ggml_half * cur_bias = dst_bias + (size_t) i * n_kv;
 
@@ -7019,6 +7020,32 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     if (!vis) {
                         cur_bias[j] = h_boost;
                         --n_spare;
+                    }
+                }
+
+                if (qsa.blk_mask) {
+                    int nbmask = (n_blocks + 31)/32;
+                    int nbstride = nbmask + r;
+                    GGML_ASSERT(qsa.blk_mask->ne[0] == nbstride && qsa.blk_mask->ne[1] == n_tokens && qsa.blk_mask->type == GGML_TYPE_I32);
+                    GGML_ASSERT(qsa.blk_mask->buffer && ggml_backend_buffer_is_host(qsa.blk_mask->buffer));
+                    auto mask = (uint32_t *)qsa.blk_mask->data + size_t(i)*nbstride;
+                    for (int k = 0; k < nbmask; ++k) mask[k] = 0;
+                    int iex = 0;
+                    for (int j = 0; j < n_kv; ++j) {
+                        int b = blk_of[j];
+                        if (cur_bias[j] == h_boost) {
+                            GGML_ASSERT(iex < r - 1);
+                            mask[nbmask + iex++] = j;
+                        }
+                        else if (cur_bias[j] == h_zero && b >= 0) ++tmp[b];
+                    }
+                    // Should not be needed, but just in case
+                    int last = n_kv - 1;
+                    for (; iex < r-1; ++iex) mask[nbmask + iex] = last--;
+                    for (int b = 0; b < n_blocks; ++b) {
+                        GGML_ASSERT(tmp[b] == 0 || tmp[b] == r);
+                        if (tmp[b] == r) mask[b >> 5] |= (1u << (b & 31));
+                        tmp[b] = 0;
                     }
                 }
             }
