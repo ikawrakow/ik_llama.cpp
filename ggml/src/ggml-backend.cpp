@@ -1049,6 +1049,14 @@ void ggml_backend_cpu_set_cpu_affinity(ggml_backend_t backend_cpu, const int32_t
     }
 }
 
+bool ggml_backend_cpu_parallel_host_copy(ggml_backend_t backend_cpu, const struct ggml_host_copy_range * items, int n_items) {
+    if (backend_cpu == NULL || !ggml_backend_is_cpu(backend_cpu)) {
+        return false;
+    }
+    const struct ggml_backend_cpu_context * ctx = (const struct ggml_backend_cpu_context *)backend_cpu->context;
+    return ggml_parallel_host_copy_n(items, n_items, ctx->n_threads, ctx->cpu_affinity, ctx->n_cpu_affinity);
+}
+
 void ggml_backend_cpu_set_abort_callback(ggml_backend_t backend_cpu, ggml_abort_callback abort_callback, void * abort_callback_data) {
     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
 
