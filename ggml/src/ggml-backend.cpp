@@ -1,6 +1,9 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#ifdef GGML_NUMA_SHARD
+#include "ggml-numa.h"
+#endif
 #include "ggml-rpc.h"
 #include "ggml-moe-prefetch.h"
 
@@ -710,6 +713,11 @@ GGML_CALL static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer
         fprintf(stderr, "%s: failed to allocate buffer of size %zu\n", __func__, size);
         return NULL;
     }
+#ifdef GGML_NUMA_SHARD
+    if (size >= (32u << 20)) {
+        ggml_numa_advise_huge_pages(data, size, true);   // --numa shard only: weights, KV, checkpoints
+    }
+#endif
 
     return ggml_backend_buffer_init(buft, cpu_backend_buffer_i, data, size);
 }

@@ -1,0 +1,117 @@
+//
+// Copyright (C) 2023-2024 The ggml authors
+// Copyright (C) 2024 Iwan Kawrakow
+// MIT license
+// SPDX-License-Identifier: MIT
+//
+#pragma once
+
+#ifdef GGML_NUMA_SHARD
+
+#include "ggml-numa.h"
+
+// Implementation details shared by ggml.c and ggml-numa.c. Not part of the installed API.
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Per-node tensor storage; sharded copies contain only the rows their node owns.
+struct ggml_numa_copies {
+    void *  data[GGML_NUMA_MAX_NODES];
+    int64_t shard_unit; // rows of one ownership unit of a sharded weight; 0 = full copy on every node
+};
+
+// Resolve node-local data through views, falling back to the original tensor data.
+static inline void * ggml_numa_tensor_data(const struct ggml_tensor * t, int node) {
+    for (const struct ggml_tensor * a = t; a; a = a->view_src) {
+        if (a->data_numa) {
+            void * base = ((const struct ggml_numa_copies *) a->data_numa)->data[node];
+            return base ? (char *) base + ((const char *) t->data - (const char *) a->data) : t->data;
+        }
+    }
+    return t->data;
+}
+
+// Raw topology count (zero before initialization); unlike the extension API count, no fallback to one.
+int ggml_numa_detected_node_count(void);
+bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth, int64_t * row0, int64_t * row1, int * ith_n, int * nth_n);
+bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth, int * node, int * ith_n, int * nth_n, int nth_node[2]);
+void ggml_numa_shard_require(const struct ggml_tensor * w, int64_t rows, bool owned, const char * op);
+void ggml_numa_shard_check_graph(const struct ggml_cgraph * cgraph);
+// Reject an unavailable IQK path only when a weight operand is sharded (including views).
+// No-op for complete originals and for other NUMA strategies.
+void ggml_numa_no_fallback(const struct ggml_tensor * dst, const char * reason);
+
+// Includes copies inherited through views; all workers must use the same decision before synchronizing.
+bool ggml_numa_needs_kv_replication(const struct ggml_tensor * dst);
+// Workers must synchronize after writing node 0's copy and before calling this function.
+void ggml_numa_replicate_kv_write(struct ggml_tensor * dst, int ith, int nth);
+
+struct iqk_exact_cols;
+// Node-local versions of IQK calls. Return -1 when --numa shard is not active (the caller makes its ordinary
+// IQK call), otherwise the result of the node-local call: 1 done, 0 IQK rejected the input.
+int ggml_numa_mul_mat(struct ggml_tensor * dst, enum ggml_type type, const void * data,
+        size_t nb1, size_t nb2, size_t nb3, int ith, int nth, const struct iqk_exact_cols * cols);
+int ggml_numa_dense_up_gate(struct ggml_tensor * dst, enum ggml_type type, const void * data, int ith, int nth);
+// Rows [*row0, *row0 + *nrows) of each expert that this thread's node computes for MUL_MAT_ID /
+// MOE_FUSED_UP_GATE: node 0 the rows below the ownership boundary, node 1 the rest; all rows when not owned.
+static inline void ggml_numa_expert_rows(bool owned, int node, int64_t rows, int64_t * row0, int64_t * nrows) {
+    const int64_t B = owned ? ggml_numa_owner_boundary(rows) : rows;
+    *row0  = owned && node == 1 ? B : 0;
+    *nrows = !owned ? rows : node == 0 ? B : rows - B;
+}
+
+// hierarchical barrier for small batches under --numa shard; true when it handled the barrier
+bool ggml_numa_barrier(int n_threads, int n_batch);
+void ggml_numa_barrier_setup(int n_threads);
+void ggml_numa_set_thread_node(int node);
+
+#ifdef __cplusplus
+}
+#endif
+
+#else // !GGML_NUMA_SHARD
+
+// Built without shard support: each helper gives the plain single-copy answer, so the callers in ggml.c
+// need no conditional compilation and retain the ordinary single-copy paths.
+#include "ggml.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+#define GGML_NUMA_MAX_NODES 8
+
+struct iqk_exact_cols;
+static inline int ggml_numa_mul_mat(struct ggml_tensor * dst, enum ggml_type type, const void * data,
+        size_t nb1, size_t nb2, size_t nb3, int ith, int nth, const struct iqk_exact_cols * cols) {
+    GGML_UNUSED(dst); GGML_UNUSED(type); GGML_UNUSED(data); GGML_UNUSED(nb1); GGML_UNUSED(nb2); GGML_UNUSED(nb3);
+    GGML_UNUSED(ith); GGML_UNUSED(nth); GGML_UNUSED(cols); return -1;
+}
+static inline int ggml_numa_dense_up_gate(struct ggml_tensor * dst, enum ggml_type type, const void * data, int ith, int nth) {
+    GGML_UNUSED(dst); GGML_UNUSED(type); GGML_UNUSED(data); GGML_UNUSED(ith); GGML_UNUSED(nth); return -1;
+}
+
+static inline void ggml_numa_expert_rows(bool owned, int node, int64_t rows, int64_t * row0, int64_t * nrows) {
+    (void) owned; (void) node; *row0 = 0; *nrows = rows;
+}
+
+static inline void * ggml_numa_tensor_data(const struct ggml_tensor * t, int node) { (void) node; return t->data; }
+static inline int  ggml_numa_node_for_thread(int ith, int nth) { (void) ith; (void) nth; return 0; }
+static inline int64_t ggml_numa_owner_boundary(int64_t rows) { return rows; }
+static inline bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth, int64_t * row0, int64_t * row1, int * ith_n, int * nth_n) {
+    (void) w; (void) ith; (void) nth; (void) row0; (void) row1; (void) ith_n; (void) nth_n; return false;
+}
+static inline bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth, int * node, int * ith_n, int * nth_n, int nth_node[2]) {
+    (void) w; (void) rows; (void) ith; (void) nth; (void) node; (void) ith_n; (void) nth_n; (void) nth_node; return false;
+}
+static inline void ggml_numa_shard_require(const struct ggml_tensor * w, int64_t rows, bool owned, const char * op) { (void) w; (void) rows; (void) owned; (void) op; }
+static inline void ggml_numa_shard_check_graph(const struct ggml_cgraph * cgraph) { (void) cgraph; }
+static inline void ggml_numa_no_fallback(const struct ggml_tensor * dst, const char * reason) { (void) dst; (void) reason; }
+static inline bool ggml_numa_needs_kv_replication(const struct ggml_tensor * dst) { (void) dst; return false; }
+static inline void ggml_numa_replicate_kv_write(struct ggml_tensor * dst, int ith, int nth) { (void) dst; (void) ith; (void) nth; }
+static inline bool ggml_numa_barrier(int n_threads, int n_batch) { (void) n_threads; (void) n_batch; return false; }
+static inline void ggml_numa_barrier_setup(int n_threads) { (void) n_threads; }
+static inline void ggml_numa_set_thread_node(int node) { (void) node; }
+static inline bool ggml_numa_shard_active(void) { return false; }
+static inline int  ggml_numa_node_count(void) { return 1; }
+
+#endif // GGML_NUMA_SHARD

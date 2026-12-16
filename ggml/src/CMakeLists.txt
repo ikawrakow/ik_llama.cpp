@@ -1394,6 +1394,12 @@ add_library(ggml
             ${GGML_SOURCES_CANN}      ${GGML_HEADERS_CANN}
             )
 
+if (GGML_NUMA_SHARD)
+    target_sources(ggml PRIVATE ../include/ggml-numa.h ggml-numa-impl.h ggml-numa.c)
+    # Public: ggml_tensor and internal llama structures must use the same layout in all consumers.
+    list(APPEND GGML_CDEF_PUBLIC GGML_NUMA_SHARD)
+endif()
+
 if (EMSCRIPTEN)
     set_target_properties(ggml PROPERTIES COMPILE_FLAGS "-msimd128")
 endif()
