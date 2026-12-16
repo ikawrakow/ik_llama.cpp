@@ -992,6 +992,10 @@ bool reload_info::reload_tensor(const char * name, llama_model & model) {
         LLAMA_LOG_WARN("hotswap: tensor '%s' cannot be hot-swapped: its original data is mmap-backed (read-only); skipping\n", name);
         return false;
     }
+    if (returning && model.defer_ple_copies && ggml_backend_buffer_is_host(src.original_buffer)) {
+        LLAMA_LOG_WARN("hotswap: tensor '%s' cannot be hot-swapped: --defer-ple copied it out of a file mapping; skipping\n", name);
+        return false;
+    }
 
     std::vector<char> host_buf;
     if (!returning) {

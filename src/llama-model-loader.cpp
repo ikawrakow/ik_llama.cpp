@@ -5,6 +5,7 @@
 #include "ggml.h"
 #include <memory>
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 #include "ggml-quants.h"
 #include "iqk/iqk_quantize.h"
 
@@ -1930,12 +1931,12 @@ bool llama_model_loader::load_all_data(
                 lock.lock();
             }
 #endif
-            // Owned buffers streamed from the file: repackables under -rtr, everything
-            // not deferred under explicit --no-mmap; deferred tables stay aliased.
+            // Owned buffers streamed from the file: repackables under -rtr, and other weights per
+            // defer_copy_dense outside huge-page files; deferred tables, locked mappings and weights with views stay aliased.
             if (defer_ple && !ple_tensor_index.empty() && lmlocks == nullptr &&
                     cur->buffer == nullptr && cur->view_src == nullptr && n_size > 0 &&
                     !ple_range_overlaps(weight->idx, weight->offs, weight->offs + n_size) &&
-                    (defer_copy_dense || (repack_tensors && (ggml_type) iqk_repacked_type(cur) != cur->type))) {
+                    ((defer_copy_dense && !mappings.at(weight->idx)->is_anonymous()) || (repack_tensors && (ggml_type) iqk_repacked_type(cur) != cur->type))) {
                 bool has_views = false;
                 for (auto * v = ggml_get_first_tensor(ctx); v != NULL; v = ggml_get_next_tensor(ctx, v)) {
                     if (v->view_src == cur) {
@@ -1944,19 +1945,20 @@ bool llama_model_loader::load_all_data(
                     }
                 }
                 if (!has_views) {
-                    ggml_backend_buffer_t owned = ggml_backend_buft_alloc_buffer(llama_default_buffer_type_cpu(true), n_size);
-                    if (owned == nullptr) {
+                    ggml_backend_buffer_ptr owned(ggml_backend_buft_alloc_buffer(llama_default_buffer_type_cpu(true), n_size));
+                    if (!owned) {
                         throw std::runtime_error(format("unable to allocate repack buffer for tensor '%s'", ggml_get_name(cur)));
                     }
-                    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(owned);
+                    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(owned.get());
                     file->seek(weight->offs, SEEK_SET);
                     file->read_raw(base, n_size);
                     if (check_tensors && !ggml_validate_row_data(cur->type, base, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }
-                    ggml_backend_tensor_alloc(owned, cur, base);
-                    ggml_backend_buffer_set_usage(owned, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-                    model->bufs.push_back(owned);
+                    ggml_backend_tensor_alloc(owned.get(), cur, base);
+                    ggml_backend_buffer_set_usage(owned.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    model->bufs.push_back(owned.get());
+                    owned.release();
                     return n_size;
                 }
             }
