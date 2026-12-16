@@ -872,6 +872,7 @@ json oaicompat_chat_params_parse(
     // failed with HTTP 500. With enable_thinking=false the template selects "off" itself.
     if (json_value(inputs.chat_template_kwargs, "reasoning_effort", std::string("")) == "\"off\"") {
         inputs.chat_template_kwargs.erase("reasoning_effort");
+        inputs.chat_template_kwargs.erase("enable_thinking");
         inputs.enable_thinking = false;
     }
 
