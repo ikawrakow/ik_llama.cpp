@@ -1989,6 +1989,9 @@ static bool llama_kv_cache_find_slot(
         // allow getting the range of used cells, from head to head + n
         cache.head = min;
         cache.n    = max - min + 1;
+        if (max >= min) {
+            cache.used_max = std::max(cache.used_max, (uint32_t) (max + 1));
+        }
 
         // sanity check
         return max >= min;
@@ -3089,7 +3092,7 @@ static void llama_kv_cache_seq_add(
     // a recurrent layer keeps an absolute-position history (conv window + SSM state) that a
     // cell shift cannot move; the common/server layers already refuse this, so only the raw C
     // API can get here
-    GGML_ASSERT(!cache.conv_state_position_strict &&
+    GGML_ASSERT((!cache.conv_state_position_strict || cache.recurrent) &&
             "K-shift/context shift is not supported for the Mamba-2 recurrent state");
     // a compacted layer holds window rows rather than one row per context cell, so the cells this
     // would re-position do not describe it
@@ -13728,6 +13731,11 @@ struct llama_data_read {
                 llama_batch_free(batch);
                 LLAMA_LOG_ERROR("%s: failed to find available cells in kv cache\n", __func__);
                 return false;
+            }
+            if (kv_self.recurrent) {
+                // llama_kv_cache_find_slot() leaves seq_id bookkeeping to llama_set_inputs(),
+                // but restored state has no input batch to do that.
+                kv_self.cells[dest_seq_id].seq_id.insert(dest_seq_id);
             }
             if (disordered) {
                 kv_self.cells_disordered = true;

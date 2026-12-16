@@ -1758,6 +1758,10 @@ void llm_load_hparams(
 
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.recurrent_layer_arr[i] = true;
+                }
+
                 switch (hparams.n_layer) {
                     case 24:
                         switch (hparams.n_embd) {
