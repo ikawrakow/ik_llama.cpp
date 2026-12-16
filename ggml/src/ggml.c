@@ -19517,7 +19517,7 @@ static int ggml_compute_forward_mul_mat(
                 }
             }
             if (n_aec > 0) {
-                ggml_barrier(params->shared);
+                ggml_barrier(params);
                 for (int j = 0; j < n_aec; ++j) ggml_compute_forward_add_exact_cols(params, aec[j]);
             }
             return node_n;
