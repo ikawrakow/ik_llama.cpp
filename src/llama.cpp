@@ -8603,7 +8603,7 @@ static int llama_decode_internal(
     uint32_t n_outputs_embd = 0;
     uint32_t n_outputs_prev_embd = 0;
 
-    const auto n_ubatch = cparams.n_ubatch;
+    uint32_t n_ubatch = cparams.n_ubatch;
 
     // TODO: simplify or deprecate
     std::vector<llama_pos> pos;
@@ -8990,6 +8990,7 @@ static int llama_decode_internal(
                 return false;
             }
             lctx.cparams.n_ubatch = std::max<uint32_t>(min_ubatch, lctx.cparams.n_ubatch / 2);
+            n_ubatch = lctx.cparams.n_ubatch;
             return true;
         };
         if (hparams.causal_attn) {
@@ -9072,10 +9073,13 @@ static int llama_decode_internal(
             if (!ggml_backend_sched_alloc_graph(lctx.sched, gf)) {
                 LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
                 rollback_kv();
-                if (halve_ubatch()) {
-                    llama_reserve_scheduler(lctx);
+                // Retry this ubatch with a smaller n_ubatch. Earlier ubatches of this
+                // call are already committed, so the caller must not replay the batch.
+                if (halve_ubatch() && llama_reserve_scheduler(lctx) == 0) {
+                    n_ubatch = lctx.cparams.n_ubatch;
+                    continue;
                 }
-                return 1;
+                return cur_token == 0 ? 1 : -1;
             }
 #if IK_PRINT_TIMING
             tim2 = ggml_time_us();
@@ -9194,12 +9198,15 @@ static int llama_decode_internal(
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: graph compute failed: %s\n", __func__, e.what());
             // Roll back the KV cells for this ubatch, halve n_ubatch, re-reserve the
-            // scheduler and let the caller retry.
+            // scheduler and retry the same ubatch. Earlier ubatches of this call are
+            // already committed, so returning to the caller to retry the whole batch
+            // would replay positions that are already in the KV cache.
             rollback_kv();
-            if (halve_ubatch()) {
-                llama_reserve_scheduler(lctx);
+            if (halve_ubatch() && llama_reserve_scheduler(lctx) == 0) {
+                n_ubatch = lctx.cparams.n_ubatch;
+                continue;
             }
-            return 1;
+            return cur_token == 0 ? 1 : -1;
         }
 
         if (llm_arch_is_dsv4(lctx.model.arch) &&

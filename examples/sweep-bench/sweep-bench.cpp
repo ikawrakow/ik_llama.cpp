@@ -172,7 +172,7 @@ int main(int argc, char ** argv) {
             };
 
             int ret = llama_decode(ctx, batch_view);
-            for (int attempt = 0; ret != 0 && attempt < 4; ++attempt) {
+            for (int attempt = 0; ret > 0 && attempt < 4; ++attempt) {
                 LOG_TEE("failed to decode the batch, n_batch = %d, ret = %d; retrying with smaller batch\n", n_batch, ret);
                 n_batch = std::max(1, n_batch / 2);
                 n_tokens = std::min(n_batch, (int32_t) (batch.n_tokens - i));
