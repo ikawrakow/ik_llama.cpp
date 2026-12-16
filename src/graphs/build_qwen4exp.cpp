@@ -364,7 +364,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
             inp->cell_blk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
             inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tokens);
             inp->cut_mask = inp->bias;
-            if (n_tokens >= r) {
+            if (lctx.n_uniq_pos == n_tokens && n_tokens >= r) {
                 int nbmask = (n_blocks + 31)/32;
                 inp->blk_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, nbmask + r, n_tokens);
             }
