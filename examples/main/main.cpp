@@ -227,9 +227,15 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    if (params.ctx_shift && llama_model_has_recurrent(model)) {
-        LOG_TEE("%s: warning: context shift is not supported by recurrent and hybrid models, it will be disabled\n", __func__);
+    if (params.ctx_shift && (llama_model_has_recurrent(model) || !llama_supports_ctx_shift(ctx))) {
+        LOG_TEE("%s: warning: context shift is not supported by this model or context, it will be disabled\n", __func__);
         params.ctx_shift = false;
+    }
+
+    if (params.grp_attn_n != 1 && !llama_supports_ctx_shift(ctx)) {
+        LOG_TEE("%s: warning: self-extend is not supported by this model or context, it will be disabled\n", __func__);
+        params.grp_attn_n = 1;
+        params.grp_attn_w = 512;
     }
 
     const bool requested_spec_user = params.speculative.has_stage_chain();
