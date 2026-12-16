@@ -344,11 +344,6 @@ void ggml_numa_tensor_set_copies(struct ggml_tensor * tensor, void * const * nod
     }
 }
 
-void * ggml_numa_tensor_node_data(const struct ggml_tensor * tensor, int node) {
-    GGML_ASSERT(tensor && node >= 0 && node < GGML_NUMA_MAX_NODES);
-    return ggml_numa_tensor_data(tensor, node);
-}
-
 void ggml_numa_tensor_set_shard_unit(struct ggml_tensor * tensor, int64_t unit) {
     GGML_ASSERT(tensor && !tensor->view_src && tensor->data_numa && unit >= 0);
     ((struct ggml_numa_copies *) tensor->data_numa)->shard_unit = unit;

@@ -10,7 +10,7 @@
 
 #include "ggml-numa.h"
 
-// Implementation details shared by ggml.c and ggml-numa.c. Not part of the installed API.
+// Internal NUMA implementation details. Not part of the installed API.
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -31,6 +31,13 @@ static inline void * ggml_numa_tensor_data(const struct ggml_tensor * t, int nod
     }
     return t->data;
 }
+
+// --numa shard huge-page policy for CPU buffers: huge = true asks for huge pages on the whole 2 MiB blocks of
+// [ptr, ptr + size) (MADV_HUGEPAGE), false refuses them on its whole pages (MADV_NOHUGEPAGE). Call before the
+// range is populated. No-op without --numa shard or outside Linux.
+void ggml_numa_advise_huge_pages(void * ptr, size_t size, bool huge);
+// Rows per ownership unit, inherited through views. Zero for unsharded tensors.
+int64_t ggml_numa_tensor_shard_unit(const struct ggml_tensor * tensor);
 
 // Raw topology count (zero before initialization); unlike the extension API count, no fallback to one.
 int ggml_numa_detected_node_count(void);
