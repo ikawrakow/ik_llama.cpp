@@ -888,7 +888,7 @@ struct FlashMS {
         return vmaxvq_f32(vmax);
     }
     inline float load_apply_mask_and_scale(int j, float32x4_t * vk, const char * mask) {
-        if (!bias) {
+        if (bias) {
             load_and_scale(j, vk);
             float values[k_step];
             load_bias(j, values);
@@ -1582,6 +1582,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
                 HelperQ80R8<Dk>::repack(k_step, kh.block, kh.stride, q8r8);
                 KQHelper::mul_mask_kq(khr8, stride_m, q8r, mr, fms);
                 fqkv.accumulate_qkv(vh, fms);
+                fms.advance_rows(q_step);
                 kh.next_block(k_step);
                 vh.next_block(k_step);
                 mr += k_step*sizeof(ggml_half);
@@ -2207,7 +2208,6 @@ inline void iqk_flash_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int str
     auto update = [&nq1, &mask, &q, &qkv, &M, &S, stride_q, stride_m, stride_qkv, &sinkf, sink_stride, &bias] (int n) {
         nq1 -= n;
         if (nq1 == 0) return true;
-        if (bias) bias->advance_rows(n);
         q    += n*stride_q;
         mask += n*stride_m;
         qkv  += n*stride_qkv;
@@ -2306,7 +2306,7 @@ inline void iqk_flash_helper_T(int nq1, int nk1, int stride_q, int stride_k, int
 template <int Dk, int Dv, int k_step>
 inline void iqk_flash_helper_T(int nq1, int nk1, int stride_q, int stride_k, int stride_v, int stride_m, int stride_qkv,
                         const float * q, const char * k, const char * v, const char * mask,
-                        float scale, float softcap, float * qkv, const float * sinkf, int sink_stride, float * M, float * S, IQKRelBias bias = nullptr) {
+                        float scale, float softcap, float * qkv, const float * sinkf, int sink_stride, float * M, float * S, IQKRelBias * bias = nullptr) {
     HelperBF16<Dk, k_step> kh(k, stride_k);
     HelperBF16<Dv, k_step> vh(v, stride_v);
     iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
