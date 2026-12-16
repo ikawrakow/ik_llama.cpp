@@ -2651,6 +2651,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
     const int  group_size    = (int) dst->op_params[1];
     const bool select_groups = dst->op_params[2] != 0;
     auto c = select_groups ? nullptr : dst->src[4];
+    auto bm = dst->src[6];
     auto top_k_out = select_groups ? dst->src[5] : nullptr;
     if (k->ne[2] != 1 || k->ne[3] != 1) return false;
     int n_kv = iqk_indexer_n_kv(dst);
@@ -2762,6 +2763,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
         //auto idx_aux = idx_inf + k->ne[1];
         //auto counts  = idx_aux + k->ne[1];
         for (int iq = ith; iq < q->ne[2]; iq += nth) {
+            auto bmask = (c && bm) ? (const uint32_t *)((const char *)bm->data + iq*bm->nb[1]) : nullptr;
             auto this_q = (const char *)q->data + iq*q->nb[2];
             auto this_w = (const float *)((const char *)w->data + w->nb[1]*iq);
             bool done = false;
@@ -2813,6 +2815,9 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 auto k_repacked = (float *)(sorted + n_kv);
                 auto kq_local = k_repacked + 32*k->ne[0];
                 for (int ik = first_k; ik < last_k; ik += 32) {
+                    if (bmask && bmask[ik/32] == 0) {
+                        continue;
+                    }
                     iqk_repack_f16(32, k->ne[0], (const char *)k->data + k->nb[1]*ik, k->nb[1], k_repacked);
                     for (int iq = 0; iq < (int)q->ne[1]; iq += 8) {
                         iqk_mul_f32_f32_r<8>(k->ne[0], 32, q->nb[1]/sizeof(float), k_repacked,
@@ -2912,6 +2917,21 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                             [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r]; });
                     std::memcpy((char *)top_k_out->data + top_k_out->nb[1]*iq, sorted, n_top_out*sizeof(int32_t));
                 }
+                continue;
+            }
+            if (bmask && k->ne[1] > n_top_k / group_size) {
+                for (int j = 0; j < int(k->ne[1]); ++j) {
+                    if ((bmask[j >> 5] & (1u << (j & 31))) == 0) score[j] = -INFINITY;
+                    sorted[j] = j;
+                }
+                int nneed = n_top_k / group_size;
+                std::nth_element(sorted, sorted + nneed, sorted + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                auto result = (int *)((char *)dst->data + dst->nb[1]*iq);
+                for (int j = 0; j < nneed; ++j) {
+                    for (int k = 0; k < group_size; ++k) result[group_size*j + k] = sorted[j]*group_size + k;
+                }
+                auto extra = bmask + (k->ne[1] + 31)/32;
+                for (int k = 0; k < group_size-1; ++k) result[group_size*nneed + k] = extra[k];
                 continue;
             }
             for (int j = 0; j < n_kv; ++j) sorted[j] = j;
@@ -3059,6 +3079,28 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                     iqk_bucket_topk(n_kv, n_top_out, score, sorted, idx_inf, k_n_bucket, counts, idx_aux);
                     std::memcpy((char *)top_k_out->data + top_k_out->nb[1]*iq, sorted, n_top_out*sizeof(int32_t));
                 }
+            }
+            if (iq + 1 < q->ne[2]) {
+                barrier(barrier_data);
+            }
+            continue;
+        }
+        auto bmask = c && bm ? (const uint32_t *)((const char *)bm->data + iq*bm->nb[1]) : nullptr;
+        if (bmask && k->ne[1] > n_top_k/group_size) {
+            if (ith == 0) {
+                auto aux = (int *)score_c;
+                for (int j = 0; j < int(k->ne[1]); ++j) {
+                    if ((bmask[j >> 5] & (1u << (j & 31))) == 0) score[j] = -INFINITY;
+                    aux[j] = j;
+                }
+                int nneed = n_top_k / group_size;
+                std::nth_element(aux, aux + nneed, aux + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                auto result = (int *)((char *)dst->data + dst->nb[1]*iq);
+                for (int j = 0; j < nneed; ++j) {
+                    for (int k = 0; k < group_size; ++k) result[group_size*j + k] = aux[j]*group_size + k;
+                }
+                auto extra = bmask + (k->ne[1] + 31)/32;
+                for (int k = 0; k < group_size-1; ++k) result[group_size*nneed + k] = extra[k];
             }
             if (iq + 1 < q->ne[2]) {
                 barrier(barrier_data);

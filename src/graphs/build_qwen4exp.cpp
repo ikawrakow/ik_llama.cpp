@@ -600,7 +600,9 @@ static bool qwen4exp_qsa_gather(
     ggml_tensor * tail = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pad*KQ_mask->ne[1] - width);
     tail = ggml_fill_inplace(ctx0, tail, -INFINITY);
     m = ggml_concat(ctx0, ggml_reshape_1d(ctx0, m, width), tail, 0);
+    cb(m, "m_concat", il);
     m = ggml_cast(ctx0, m, GGML_TYPE_F16);
+    cb(m, "m_cast", il);
     *mask_out = ggml_reshape_2d(ctx0, m, n_pad, KQ_mask->ne[1]);
     cb(*mask_out, "qsa_mask_sel", il);
 
