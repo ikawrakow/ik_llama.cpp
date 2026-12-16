@@ -388,11 +388,8 @@ static bool dsv4_build_raw_context(
         }
         if (batch.pos != nullptr && batch.n_tokens > 0 &&
             kv.pos_base_swa + (llama_pos) (kv.head_swa - kv.sink_rows) != batch.pos[0]) {
-            LLAMA_LOG_ERROR("%s: DSV4 compacted write row %u disagrees with batch position %d (base %d) sink=%u live_swa=%u size_swa=%u window_swa=%u kv_head=%u kv_used=%u kv_n=%u batch_n_tokens=%d batch_pos_last=%d\n",
-                    __func__, kv.head_swa, batch.pos[0], kv.pos_base_swa,
-                    kv.sink_rows, kv.live_swa(), kv.size_swa, kv.window_swa,
-                    kv.head, kv.used, kv.n, batch.n_tokens,
-                    batch.n_tokens > 0 ? batch.pos[batch.n_tokens - 1] : -1);
+            LLAMA_LOG_ERROR("%s: DSV4 compacted write row %u disagrees with batch position %d (base %d)\n",
+                    __func__, kv.head_swa, batch.pos[0], kv.pos_base_swa);
             return false;
         }
     }

@@ -8989,8 +8989,10 @@ static int llama_decode_internal(
             if (lctx.cparams.n_ubatch <= min_ubatch) {
                 return false;
             }
+            const uint32_t old_ubatch = lctx.cparams.n_ubatch;
             lctx.cparams.n_ubatch = std::max<uint32_t>(min_ubatch, lctx.cparams.n_ubatch / 2);
             n_ubatch = lctx.cparams.n_ubatch;
+            LLAMA_LOG_WARN("%s: halving n_ubatch %u -> %u\n", __func__, old_ubatch, n_ubatch);
             return true;
         };
         if (hparams.causal_attn) {
@@ -9006,11 +9008,8 @@ static int llama_decode_internal(
             }
 
             if (!llama_kv_cache_find_slot(kv_self, u_batch)) {
-                LLAMA_LOG_ERROR("%s: find_slot failed: head=%u used=%u size=%u n_tokens=%u pos0=%d\n",
-                        __func__, kv_self.head, kv_self.used, kv_self.size, n_tokens,
-                        u_batch.pos ? u_batch.pos[0] : -1);
                 kv_self.head = kv_head_before;
-                return 1;
+                return cur_token == 0 ? 1 : -1;
             }
             kv_head_after_find = kv_self.head;
 
@@ -9075,11 +9074,13 @@ static int llama_decode_internal(
                 rollback_kv();
                 // Retry this ubatch with a smaller n_ubatch. Earlier ubatches of this
                 // call are already committed, so the caller must not replay the batch.
-                if (halve_ubatch() && llama_reserve_scheduler(lctx) == 0) {
+                // The next iteration rebuilds the graph and lets the scheduler reserve
+                // for that graph instead of a worst-case one.
+                if (halve_ubatch()) {
                     n_ubatch = lctx.cparams.n_ubatch;
                     continue;
                 }
-                return cur_token == 0 ? 1 : -1;
+                return -1;
             }
 #if IK_PRINT_TIMING
             tim2 = ggml_time_us();
@@ -9197,16 +9198,12 @@ static int llama_decode_internal(
             llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: graph compute failed: %s\n", __func__, e.what());
-            // Roll back the KV cells for this ubatch, halve n_ubatch, re-reserve the
-            // scheduler and retry the same ubatch. Earlier ubatches of this call are
-            // already committed, so returning to the caller to retry the whole batch
-            // would replay positions that are already in the KV cache.
+            // A failure in the middle of the graph may have already updated
+            // in-place state (recurrent SSM/conv state, partially written KV rows),
+            // so do not retry the ubatch. Roll back the cell bookkeeping and report
+            // an error to the caller.
             rollback_kv();
-            if (halve_ubatch() && llama_reserve_scheduler(lctx) == 0) {
-                n_ubatch = lctx.cparams.n_ubatch;
-                continue;
-            }
-            return cur_token == 0 ? 1 : -1;
+            return -1;
         }
 
         if (llm_arch_is_dsv4(lctx.model.arch) &&
@@ -9956,7 +9953,8 @@ static int32_t llama_reserve_scheduler(llama_context & lctx) {
         }
         lctx.cparams.n_ubatch = std::max<uint32_t>(1, lctx.cparams.n_ubatch / 2);
     }
-    return 1;
+    lctx.reset_scheduler();
+    return -1;
 }
 
 static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {

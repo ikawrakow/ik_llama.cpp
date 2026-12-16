@@ -459,18 +459,6 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             b.size = 0;
             return ptr;
         }
-        // Free cached buffers smaller than the requested size so the pool does not
-        // accumulate every intermediate size as the KV cache grows.
-        for (int i = 0; i < MAX_BUFFERS; ++i) {
-            ggml_cuda_buffer & b = buffer_pool[i];
-            if (b.ptr != nullptr && b.size < size) {
-                ggml_cuda_set_device(device);
-                CUDA_CHECK(cudaFree(b.ptr));
-                pool_size -= b.size;
-                b.ptr = nullptr;
-                b.size = 0;
-            }
-        }
         void * ptr;
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
@@ -5980,6 +5968,9 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                     graph->graph = nullptr;
                 }
                 // Evaluate the graph directly instead of launching the failed graph.
+                // The capture left graph_cpynode_index at the number of copy nodes;
+                // reset it so the copy kernels index cpy_dest_ptrs from the start.
+                graph->graph_cpynode_index = 0;
                 for (int i = 0; i < cgraph->n_nodes; i++) {
                     ggml_tensor * node = cgraph->nodes[i];
                     if (ggml_is_noop(node)) continue;
@@ -6105,9 +6096,11 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             if (captured != nullptr) {
                 cudaGraphDestroy(captured);
             }
+#ifdef USE_CUDA_GRAPH
             if (graph != nullptr) {
                 graph->disable_due_to_failed_graph_capture = true;
             }
+#endif
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             if (--ggml_cuda_lock_counter == 0) {
                 ggml_cuda_lock_cv.notify_all();

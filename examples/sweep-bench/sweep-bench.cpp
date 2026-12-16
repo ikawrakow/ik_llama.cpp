@@ -228,12 +228,10 @@ int main(int argc, char ** argv) {
     auto pp_helper = [&](unsigned int n_kv) {
         common_batch_clear(batch);
 
-        for (unsigned int i = 0; i < pp && n_kv + i < n_kv_max; ++i) {
+        for (unsigned int i = 0; i < pp; ++i) {
             common_batch_add(batch, use_text ? text[(n_kv + i) % text.size()] : std::rand() % n_vocab, n_kv + i, { 0 }, false);
         }
-        if (batch.n_tokens > 0) {
-            batch.logits[batch.n_tokens - 1] = true;
-        }
+        batch.logits[batch.n_tokens - 1] = true;
 
         return decode_helper(ctx, batch, ctx_params.n_batch);
     };
@@ -311,7 +309,7 @@ int main(int argc, char ** argv) {
                     llama_kv_cache_seq_rm(ctx, 0, n_kv, -1);
                 }
 
-                for (unsigned int i = 0; i < tg && n_kv + i < n_kv_max; ++i) {
+                for (unsigned int i = 0; i < tg; ++i) {
                     common_batch_clear(batch);
                     common_batch_add(batch, use_text ? text[(n_kv + i) % text.size()] : std::rand() % n_vocab, n_kv + i, { 0 }, true);
 

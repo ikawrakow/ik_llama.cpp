@@ -4299,8 +4299,6 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
 }
 
 void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t n_batch,  int32_t & batch_type) {
-    // Non-causal models (e.g. BERT) do not use the KV cache and may run with n_batch > n_ctx.
-    const bool ctx_limit_applies = llama_n_batch(ctx) <= llama_n_ctx(ctx);
     if (params_base.cont_batching || batch.n_tokens == 0) {
         for (auto& slot : slots) {
             slot.prompt_batch_i0 = -1;
@@ -4624,18 +4622,6 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     }
 
                     int p0 = system_tokens.size() + slot.cache_tokens.pos_next();
-                    if (ctx_limit_applies && p0 >= slot.n_ctx) {
-                        // context is full for this slot; release it instead of stalling
-                        LOG_ERROR("prompt exceeds slot context", {
-                            {"id_slot", slot.id},
-                            {"id_task", slot.id_task},
-                            {"p0", p0},
-                            {"n_ctx", slot.n_ctx},
-                        });
-                        slot.release();
-                        send_error(slot, "context_length_exceeded: the request exceeds the available context size", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
-                        break;
-                    }
                     common_batch_add(batch, cur_tok, p0, { slot.id }, slot.need_embd());
 
                     slot.cache_tokens.push_back(cur_tok);
@@ -5258,30 +5244,8 @@ void server_context::update_allowlist_state(server_slot& slot) {
 
 
 void server_context::process_batch_tokens(int32_t & n_batch) {
-    for (int32_t i = 0; i < batch.n_tokens; ) {
-        int32_t n_tokens = std::min(n_batch, batch.n_tokens - i);
-        // Fit the chunk to the remaining context: positions are absolute, so stop
-        // before the first token whose position is outside [0, n_ctx).
-        const int32_t n_ctx_total = llama_n_ctx(ctx);
-        if (llama_n_batch(ctx) <= (uint32_t) n_ctx_total) {
-            for (int32_t j = 0; j < n_tokens; ++j) {
-                if (batch.pos[i + j] >= n_ctx_total) {
-                    n_tokens = j;
-                    break;
-                }
-            }
-        }
-        if (n_tokens <= 0) {
-            LOG_ERROR("failed to decode the batch: context is full", {
-                {"i", i},
-                {"n_ctx", n_ctx_total},
-            });
-            for (auto& slot : slots) {
-                slot.release();
-                send_error(slot, "context_length_exceeded: the request exceeds the available context size", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
-            }
-            break;
-        }
+    for (int32_t i = 0; i < batch.n_tokens; i += n_batch) {
+        const int32_t n_tokens = std::min(n_batch, batch.n_tokens - i);
         bool finish_prompt_warmup_batch = false;
         extend_context(n_tokens);
 
@@ -5343,6 +5307,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             }
             // retry with half the batch size to try to find a free slot in the KV cache
             n_batch /= 2;
+            i -= n_batch;
 
             LOG_WARNING("failed to find free space in the KV cache, retrying with smaller batch size - try increasing it via the context size or enable defragmentation", {
                 {"i",   i},
@@ -5546,7 +5511,6 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
         if (finish_prompt_warmup_batch) {
             llama_finish_dflash_capture_batch(ctx, true);
         }
-        i += n_tokens;
     }
 }
 
