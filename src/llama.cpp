@@ -2902,9 +2902,6 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
         ggml_backend_synchronize(backend);
     }
 
-#ifdef GGML_NUMA_SHARD
-
-#endif
     size_t host_bytes = 0;
     for (const auto & c : host_copies) host_bytes += c.bytes;
     if (host_bytes >= (1u << 20) && ggml_parallel_host_copy(host_copies.data(), (int) host_copies.size())) {
