@@ -3303,6 +3303,8 @@ private:
 
         ggml_tensor * k = ggml_permute(ctx0, k_cur, 0, 2, 1, 3);
 
+        int nkv = k->ne[1];
+
         ggml_tensor * cur;
 
         bool fa_supported = false;
@@ -3339,12 +3341,26 @@ private:
             return t;
         };
 
-        auto pad_mask = [ctx = ctx0] (ggml_tensor * k, ggml_tensor * kq_mask) {
-            auto npad = k->ne[1] - kq_mask->ne[0];
-            if (npad > 0) {
-                auto padding = ggml_new_tensor_4d(ctx, kq_mask->type, npad, kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
+        auto pad_mask = [ctx = ctx0, nkv] (ggml_tensor * k, ggml_tensor * kq_mask, int neq1, int neq3) {
+            if (kq_mask) {
+                auto npad = k->ne[1] - kq_mask->ne[0];
+                if (npad > 0) {
+                    auto padding = ggml_new_tensor_4d(ctx, kq_mask->type, npad, kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
+                    padding = ggml_fill(ctx, padding, -INFINITY);
+                    kq_mask = ggml_concat(ctx, kq_mask, padding, 0);
+                }
+            } else if (k->ne[1] > nkv) {
+                auto on  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, nkv, neq1, 1, neq3);
+                auto off = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, k->ne[1] - nkv, neq1, 1, neq3);
+                on  = ggml_fill(ctx, on, 0);
+                off = ggml_fill(ctx, off, -INFINITY);
+                kq_mask = ggml_concat(ctx, on, off, 0);
+            }
+            if (kq_mask && kq_mask->ne[1] % 16 != 0) {
+                int nm1 = 16*((neq1 + 15)/16);
+                auto padding = ggml_new_tensor_4d(ctx, kq_mask->type, kq_mask->ne[0], nm1 - kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
                 padding = ggml_fill(ctx, padding, -INFINITY);
-                kq_mask = ggml_concat(ctx, kq_mask, padding, 0);
+                kq_mask = ggml_concat(ctx, kq_mask, padding, 1);
             }
             return kq_mask;
         };
@@ -3371,8 +3387,8 @@ private:
                 k = pad_tensor(k, Dpad, true);
                 v = pad_tensor(v, Dpad, true);
 
-                if (kq_mask && k->ne[1] > kq_mask->ne[0]) {
-                    kq_mask = pad_mask(k, kq_mask);
+                if (k->ne[1] > nkv) {
+                    kq_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
                 }
 
                 cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
@@ -3395,8 +3411,8 @@ private:
             if (needs_nkv_padding) {
                 k = pad_tensor(k, k->ne[0], true);
                 v = pad_tensor(v, v->ne[0], true);
-                if (kq_mask) {
-                    kq_mask = pad_mask(k, kq_mask);
+                if (k->ne[1] > nkv) {
+                    kq_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
                 }
             }
 
