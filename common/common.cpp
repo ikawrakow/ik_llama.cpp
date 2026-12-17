@@ -4564,6 +4564,20 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
 
     llama_context * lctx = llama_init_from_model(model, cparams);
     if (lctx == NULL) {
+        // Retry with smaller batch sizes so the compute buffers need less GPU memory.
+        for (int attempt = 0; attempt < 4 && lctx == NULL; ++attempt) {
+            if (params.n_batch <= 1 && params.n_ubatch <= 1) {
+                break;
+            }
+            params.n_batch  = std::max(1, params.n_batch  / 2);
+            params.n_ubatch = std::max(1, params.n_ubatch / 2);
+            fprintf(stderr, "%s: context creation failed, retrying with n_batch=%d n_ubatch=%d\n",
+                    __func__, params.n_batch, params.n_ubatch);
+            cparams = common_context_params_to_llama(params);
+            lctx = llama_init_from_model(model, cparams);
+        }
+    }
+    if (lctx == NULL) {
         fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, params.model.c_str());
         llama_free_model(model);
         return iparams;

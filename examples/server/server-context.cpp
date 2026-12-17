@@ -5298,6 +5298,20 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                         slot.release();
                     }
                     else {
+                        // The failed ubatch was rolled back, but earlier ubatches of
+                        // this prompt may still be in the KV cache. Drop the slot's
+                        // KV cells and cached prompt so a retry of the same request
+                        // does not think the prompt is already cached.
+                        llama_kv_cache_seq_rm(slot.ctx, slot.id, 0, -1);
+                        slot.cache_tokens.clear();
+                        slot.n_past = 0;
+                        slot.n_past_prompt = 0;
+                        slot.n_prompt_tokens_cache = 0;
+                        slot.n_prompt_tokens_processed = 0;
+                        clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
+                        slot.server_cached_prompt.tokens.clear();
+                        slot.server_cached_prompt.data.clear();
+                        slot.token_buffer.clear();
                         slot.release();
                         LLAMA_LOG_INFO("n_past = %d\n", (int)slot.cache_tokens.size());
                         send_error(slot, "Input prompt is too big compared to KV size. Please try increasing KV size.");
