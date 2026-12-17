@@ -3265,6 +3265,14 @@ private:
             ggml_tensor * kq_mask,
             float kq_scale,
             int il) const {
+        constexpr int k_fa_padding = 256;
+        static const std::vector<std::pair<int,int>> k_supported_heads_cpu = {
+            {64, 64}, {96, 96}, {128, 128}, {192, 192}, {256, 256}, {512, 512},
+            {192,128}, {576,512}, {320,256}};
+        static const std::vector<std::pair<int,int>> k_supported_heads_gpu = {
+            {64, 64}, {80, 80}, {96, 96}, {112, 112}, {128, 128}, {192, 192}, {256, 256}, {512, 512},
+            {192, 128}, {576, 512}, {320, 256}};
+
         // these nodes are added to the graph together so that they are not reordered
         // by doing so, the number of splits in the graph is reduced
         ggml_build_forward_expand(gf, q_cur);
@@ -3272,18 +3280,105 @@ private:
         ggml_build_forward_expand(gf, v_cur);
 
         ggml_tensor * q = ggml_permute(ctx0, q_cur, 0, 2, 1, 3);
-        //cb(q, "q", il);
 
         ggml_tensor * k = ggml_permute(ctx0, k_cur, 0, 2, 1, 3);
-        //cb(k, "k", il);
 
         ggml_tensor * cur;
 
+        bool fa_supported = false;
         if (ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
+            auto & supported = k_cur->buffer && !ggml_backend_buffer_is_host(k_cur->buffer) ? k_supported_heads_gpu : k_supported_heads_cpu;
+            for (auto & [Dk, Dv] : supported) {
+                if (k_cur->ne[0] == Dk && v_cur->ne[0] == Dv) {
+                    fa_supported = true; break;
+                }
+            }
+        }
+        bool needs_nkv_padding = false;
+        if (fa_supported) {
+            if (k->ne[1] % k_fa_padding != 0) needs_nkv_padding = true;
+        }
+
+        auto pad_tensor = [ctx = ctx0, fa_stride = k_fa_padding] (ggml_tensor * t, int Dpad, bool is_kv) {
+            auto type = t->type;
+            auto ts = ggml_type_size(t->type);
+            if (type != GGML_TYPE_F32) {
+                t = ggml_reshape_4d_ext(ctx, t, GGML_TYPE_F32, t->ne[0]/sizeof(float)*ts, t->ne[1], t->ne[2], t->ne[3]);
+            }
+            int pad1 = 0;
+            if (is_kv && t->ne[1] % fa_stride != 0) {
+                pad1 = fa_stride*((t->ne[1] + fa_stride - 1)/fa_stride) - t->ne[1];
+            }
+            int pad0 = Dpad/sizeof(float)*ts - t->ne[0];
+            if (pad0 > 0 || pad1 > 0) {
+                t = ggml_pad(ctx, t, pad0, pad1, 0, 0);
+            }
+            if (type != GGML_TYPE_F32) {
+                t = ggml_reshape_4d_ext(ctx, t, type, Dpad, t->ne[1], t->ne[2], t->ne[3]);
+            }
+            return t;
+        };
+
+        auto pad_mask = [ctx = ctx0] (ggml_tensor * k, ggml_tensor * kq_mask) {
+            auto npad = k->ne[1] - kq_mask->ne[0];
+            if (npad > 0) {
+                auto padding = ggml_new_tensor_4d(ctx, kq_mask->type, npad, kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
+                padding = ggml_fill(ctx, padding, -INFINITY);
+                kq_mask = ggml_concat(ctx, kq_mask, padding, 0);
+            }
+            return kq_mask;
+        };
+
+        bool done = false;
+        if (ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED && !fa_supported &&
+            !ggml_is_quantized(k_cur->type) &&
+            !ggml_is_quantized(v_cur->type) &&
+            !ggml_is_quantized(q_cur->type) &&
+            k_cur->ne[0] == v_cur->ne[0] && k_cur->ne[0] % sizeof(float) == 0) {
+            int Dpad = -1;
+            auto & supported = k_cur->buffer && !ggml_backend_buffer_is_host(k_cur->buffer) ? k_supported_heads_gpu : k_supported_heads_cpu;
+            for (auto & [Dk, Dv] : supported) {
+                if (Dk != Dv) continue;
+                if (Dk >= k_cur->ne[0]) {
+                    if (Dk < Dpad || Dpad < 0) Dpad = Dk;
+                }
+            }
+            if (Dpad > k_cur->ne[0]) {
+                auto v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
+                if (k->type != GGML_TYPE_F16) k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+                if (v->type != GGML_TYPE_F16) v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+                q = pad_tensor(q, Dpad, false);
+                k = pad_tensor(k, Dpad, true);
+                v = pad_tensor(v, Dpad, true);
+
+                if (kq_mask && k->ne[1] > kq_mask->ne[0]) {
+                    kq_mask = pad_mask(k, kq_mask);
+                }
+
+                cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
+                ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+
+                auto view = ggml_view_4d(ctx0, cur, v_cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3], cur->nb[1], cur->nb[2], cur->nb[3], 0);
+                cur = ggml_cont(ctx0, view);
+                cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+                done = true;
+            }
+        }
+        if (!done) {
+        if (ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED && fa_supported) {
             ggml_tensor * v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
 
-            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
-            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+            if (k->type != GGML_TYPE_F16) k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+            if (v->type != GGML_TYPE_F16) v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+            if (kq_mask && kq_mask->type != GGML_TYPE_F16) kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
+
+            if (needs_nkv_padding) {
+                k = pad_tensor(k, k->ne[0], true);
+                v = pad_tensor(v, v->ne[0], true);
+                if (kq_mask) {
+                    kq_mask = pad_mask(k, kq_mask);
+                }
+            }
 
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
             ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
@@ -3344,6 +3439,7 @@ private:
                 cur = ggml_permute(ctx0, kqv, 0, 2, 1, 3);
                 cur = ggml_cont_2d(ctx0, cur, cur->ne[0]*n_head, n_tokens);
             }
+        }
         }
 
         cb(cur, "kqv_out", il);
