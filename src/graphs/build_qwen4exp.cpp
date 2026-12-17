@@ -349,6 +349,8 @@ static ggml_tensor * qwen4exp_qsa_mask(
     // again: n_tokens consecutive cells span n_tokens/r, plus one when the run straddles
     const int32_t n_win = multi_seq || lctx.qsa_pooled_stale ? n_blocks : std::min(n_blocks, (n_tokens + r - 1)/r + 1);
 
+    const int32_t top_k_cells = lctx.cparams.dsa_top_k > 0 ? lctx.cparams.dsa_top_k : (int32_t) hparams.indexer_top_k;
+    const int32_t width = top_k_cells + r - 1;
     llama_context::qsa_input * inp = nullptr;
     for (auto & q : lctx.inp_qsa) {
         if (q.ratio == (int32_t) r) {
@@ -360,11 +362,12 @@ static ggml_tensor * qwen4exp_qsa_mask(
         lctx.inp_qsa.emplace_back();
         inp = &lctx.inp_qsa.back();
         inp->ratio      = (int32_t) r;
+        inp->top_k_cells = top_k_cells;
         if (!multi_seq) {
             inp->cell_blk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
             inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tokens);
             inp->cut_mask = inp->bias;
-            if (lctx.n_uniq_pos == n_tokens && n_tokens >= r) {
+            if (n_tokens >= r && lctx.cparams.fused_idx_topk && width < n_kv && top_k_cells % r == 0) {
                 int nbmask = (n_blocks + 31)/32;
                 inp->blk_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, nbmask + r, n_tokens);
             }
@@ -435,8 +438,6 @@ static ggml_tensor * qwen4exp_qsa_mask(
 
     // at n_kv the cut keeps every cell and scoring cannot change the mask. The pooling above
     // still had to run: it is the only chance these blocks get to enter the cache
-    const int32_t top_k_cells = lctx.cparams.dsa_top_k > 0 ? lctx.cparams.dsa_top_k : (int32_t) hparams.indexer_top_k;
-    const int32_t width = top_k_cells + r - 1;
     if (width >= n_kv) {
         ggml_build_forward_expand(gf, kp_all);
         return KQ_mask;
