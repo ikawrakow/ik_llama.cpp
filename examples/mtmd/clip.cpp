@@ -609,6 +609,8 @@ struct clip_graph {
     ggml_context * ctx0;
     ggml_cgraph * gf;
 
+    mutable ggml_tensor * the_mask = nullptr;
+
     clip_graph(clip_ctx * ctx, const clip_image_f32 & img) :
             ctx(ctx),
             model(ctx->model),
@@ -3388,7 +3390,10 @@ private:
                 v = pad_tensor(v, Dpad, true);
 
                 if (k->ne[1] > nkv) {
-                    kq_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
+                    if (!the_mask) {
+                        the_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
+                    }
+                    kq_mask = the_mask;
                 }
 
                 cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
@@ -3412,7 +3417,10 @@ private:
                 k = pad_tensor(k, k->ne[0], true);
                 v = pad_tensor(v, v->ne[0], true);
                 if (k->ne[1] > nkv) {
-                    kq_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
+                    if (!the_mask) {
+                        the_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
+                    }
+                    kq_mask = the_mask;
                 }
             }
 
