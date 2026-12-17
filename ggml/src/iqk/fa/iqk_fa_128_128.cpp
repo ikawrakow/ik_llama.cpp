@@ -4,8 +4,7 @@
 
 #include "iqk/fa/iqk_fa_templates.h"
 
-template <typename Bias>
-static bool fa_128(IQK_FA_ARGS, Bias bias) {
+static bool fa_128(IQK_FA_ARGS, IQKRelBias * bias) {
 
     auto type_k = ggml_type(int_type_k);
     auto type_v = ggml_type(int_type_v);
@@ -45,10 +44,10 @@ static bool fa_128(IQK_FA_ARGS, Bias bias) {
 
 IQK_FA_CASE(iqk_fa_128_128) {
     return fa_128(int_type_k, int_type_v, nq, nk, stride_q, stride_k, stride_v, stride_m, stride_qkv,
-            q, k, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, NoRelBias{});
+            q, k, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, nullptr);
 }
 
-bool iqk_fa_128_128_bias(IQK_FA_ARGS, const IQKRelBias & bias) {
+bool iqk_fa_128_128_bias(IQK_FA_ARGS, IQKRelBias * bias) {
     return fa_128(int_type_k, int_type_v, nq, nk, stride_q, stride_k, stride_v, stride_m, stride_qkv,
             q, k, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
 }

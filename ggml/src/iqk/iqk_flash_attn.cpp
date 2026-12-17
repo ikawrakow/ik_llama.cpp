@@ -638,12 +638,13 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             auto size_thread = (Dv + 16)*rk2*sizeof(float);
             auto result_buffer = work;
             auto work_this_thread = (float *)(result_buffer + ith*size_thread);
+            auto rel_bias = bias_for(0, 0, kv_offset, true);
             if (!iqk_flash_attn_impl(int_type_k, int_type_v,
                      Dk, Dv, rk2, nstep_k_this_thread, nbq2, stride_k, stride_v, 0, Dv, //Dk*sizeof(uint16_t), Dv,
                      (const float *)qth, (const void *)kth, (const void *)vth, (const void *)mth, nullptr, 0,
                      scale, softcap,
                      work_this_thread, work_this_thread + (Dv+0)*rk2, work_this_thread + (Dv+1)*rk2,
-                     bias_for(0, 0, kv_offset, true))) return false;
+                     &rel_bias)) return false;
 
             barrier(barrier_data);
 
@@ -702,12 +703,13 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                 // => (Dv + 2)*nq_per_thread*sizeof(float). We use (Dv + 16) instead to make sure threads are not
                 // writing onto the same cache line.
                 auto work_this_thread = (float *)(result_buffer + ith*size_thread);
+                auto rel_bias = bias_for(0, head, kv_offset, true);
                 if (!iqk_flash_attn_impl(int_type_k, int_type_v,
                             Dk, Dv, nq_this_thread, nek1/gcd_k, nbq2, stride_k, stride_v, 0, Dv, //Dk*sizeof(uint16_t), Dv,
                             (const float *)qth, (const void *)kth, (const void *)vth, (const void *)mth, nullptr, 0,
                             scale, softcap,
                             work_this_thread, work_this_thread + (Dv+0)*nq_this_thread, work_this_thread + (Dv+1)*nq_this_thread,
-                            bias_for(0, head, kv_offset, true))) return false;
+                            &rel_bias)) return false;
 
                 barrier(barrier_data);
 
@@ -841,11 +843,12 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             auto this_k = (const char *)k + ik01*stride_k + ik02*nbk2;
             auto this_v = (const char *)v + ik01*stride_v + ik02*nbv2;
             auto this_m = mask ? (const char *)mask + ik01*sizeof(uint16_t) : nullptr; // we don't have ggml_half available here
+            auto rel_bias = bias_for(0, ik02*rk2, ik01, true);
             if (!iqk_flash_attn_impl(int_type_k, int_type_v,
                      Dk, Dv, rk2, this_nk, nbq2, stride_k, stride_v, 0, Dv,
                      this_q, (const void *)this_k, (const void *)this_v, (const void *)this_m, nullptr, 0,
                      scale, softcap, this_result, this_result + (Dv+0)*rk2, this_result + (Dv+1)*rk2,
-                     bias_for(0, ik02*rk2, ik01, true))) return false;
+                     &rel_bias)) return false;
         }
 
         barrier(barrier_data);
@@ -906,15 +909,16 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                 int iq1 = (ith%ntg)*neq1g;
                 int this_neq1 = std::min(neq1g, neq1-iq1);
                 if (this_neq1 > 0) {
-                if (!iqk_flash_attn_impl(int_type_k, int_type_v,
-                        Dk, Dv, this_neq1, nek1, stride_q, stride_k, stride_v, stride_m, ne1*nb1/sizeof(float),
-                        (const float *)((const char *)q + iq2*nbq2 + iq3*nbq3 + iq1*stride_q),
-                        (const void  *)((const char *)k + iq2/rk2*nbk2 + iq3/rk3*nbk3),
-                        (const void  *)((const char *)v + iq2/rv2*nbv2 + iq3/rv3*nbv3),
-                        mask ? (const void  *)((const char *)mask + size_t(iq1)*stride_m) : nullptr, sinksf, 0,
-                        scale, softcap,
-                        (float *)((char *)qkv + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1), nullptr, nullptr,
-                        bias_for(iq1, iq2, 0, false))) return false;
+                    auto rel_bias = bias_for(iq1, iq2, 0, false);
+                    if (!iqk_flash_attn_impl(int_type_k, int_type_v,
+                                Dk, Dv, this_neq1, nek1, stride_q, stride_k, stride_v, stride_m, ne1*nb1/sizeof(float),
+                                (const float *)((const char *)q + iq2*nbq2 + iq3*nbq3 + iq1*stride_q),
+                                (const void  *)((const char *)k + iq2/rk2*nbk2 + iq3/rk3*nbk3),
+                                (const void  *)((const char *)v + iq2/rv2*nbv2 + iq3/rv3*nbv3),
+                                mask ? (const void  *)((const char *)mask + size_t(iq1)*stride_m) : nullptr, sinksf, 0,
+                                scale, softcap,
+                                (float *)((char *)qkv + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1), nullptr, nullptr,
+                                &rel_bias)) return false;
                 }
             }
         }
