@@ -2771,7 +2771,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             if (false && c && m->type == GGML_TYPE_F16 && group_size > 1) {
                 // Something is wrong with this code (and that's why the 'false && ...').
                 // Do you see the bug?
-                // If you do, fix it! It saves a buch of computations when we have multiple sequences.
+                // If you do, fix it! It saves a bunch of computations when we have multiple sequences.
                 const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
                 auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
                 auto frow = (const ggml_half *)row;
@@ -2956,7 +2956,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                             auto aux = (int *)score_c;
                             first_visible /= group_size;
                             for (int j = 0; j < nhave; ++j) aux[j] = first_visible + j;
-                            //std::nth_element is slightly faster than std::partial_sort. Living it here commented out so we remember we tried.
+                            //std::nth_element is slightly faster than std::partial_sort. Leaving it here commented out so we remember we tried.
                             //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                             std::nth_element(aux, aux + nneed, aux + nhave, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                             for (int j = 0; j < nneed; ++j) {
@@ -3132,7 +3132,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                             first_visible /= group_size;
                             auto aux = (int *)score_c;
                             for (int j = 0; j < nhave; ++j) aux[j] = first_visible + j;
-                            //std::nth_element is slightly faster than std::partial_sort. Living it here commented out so we remember we tried.
+                            //std::nth_element is slightly faster than std::partial_sort. Leaving it here commented out so we remember we tried.
                             //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                             std::nth_element(aux, aux + nneed, aux + nhave, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                             for (int j = 0; j < nneed; ++j) {
