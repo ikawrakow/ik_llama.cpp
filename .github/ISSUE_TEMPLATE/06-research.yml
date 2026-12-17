@@ -24,7 +24,7 @@ body:
     id: background
     attributes:
       label: Previous existing literature and research
-      description: Whats the current state of the art and whats the motivation for this research?
+      description: What's the current state of the art and what's the motivation for this research?
 
   - type: textarea
     id: hypothesis

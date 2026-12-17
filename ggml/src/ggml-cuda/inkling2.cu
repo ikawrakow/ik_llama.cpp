@@ -1,6 +1,6 @@
 #include "inkling2.cuh"
 
-static __global__ void k_ingkling2_clip(const int ne0, const float * __restrict__ src, float * __restrict__ dst,
+static __global__ void k_inkling2_clip(const int ne0, const float * __restrict__ src, float * __restrict__ dst,
                                        size_t nb01, size_t nb02, size_t nb03,
                                        size_t nb1,  size_t nb2,  size_t nb3,
                                        float scale, float eps, float limit, float clip_min, float clip_max) {
@@ -25,13 +25,13 @@ void ggml_cuda_op_inkling2_clip(ggml_backend_cuda_context & ctx, ggml_tensor * d
     const float * params = (const float *)dst->op_params;
 
     dim3 grid(src0->ne[2], src0->ne[1], src0->ne[3]);
-    k_ingkling2_clip<<<grid, WARP_SIZE, 0, ctx.stream()>>>(src0->ne[0], (const float *)src0->data, (float *)dst->data,
+    k_inkling2_clip<<<grid, WARP_SIZE, 0, ctx.stream()>>>(src0->ne[0], (const float *)src0->data, (float *)dst->data,
             src0->nb[1]/sizeof(float), src0->nb[2]/sizeof(float), src0->nb[3]/sizeof(float),
              dst->nb[1]/sizeof(float),  dst->nb[2]/sizeof(float),  dst->nb[3]/sizeof(float),
              params[0], params[1], params[2], params[3], params[4]);
 }
 
-static __global__ void k_ingkling2_control(int64_t nelem, float * __restrict__ y,
+static __global__ void k_inkling2_control(int64_t nelem, float * __restrict__ y,
         const float * __restrict__ x0l, const float * __restrict__ x1l, const float * __restrict__ x0r, const float * __restrict__ x1r) {
     int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= nelem) {
@@ -74,28 +74,28 @@ bool ggml_cuda_op_inkling2_control(ggml_backend_cuda_context & ctx, ggml_tensor 
     if (nsm*WARP_SIZE <= nelem) {
         constexpr int k_block_size = WARP_SIZE;
         int nblock = (nelem + k_block_size - 1)/k_block_size;
-        k_ingkling2_control<<<nblock, k_block_size, 0, ctx.stream()>>>(nelem, (float *)dst->data,
+        k_inkling2_control<<<nblock, k_block_size, 0, ctx.stream()>>>(nelem, (float *)dst->data,
                 (const float *)src0l->data, (const float *)src1l->data,
                 (const float *)src0r->data, (const float *)src1r->data);
     }
     else if (2*nsm*WARP_SIZE <= nelem) {
         constexpr int k_block_size = 2*WARP_SIZE;
         int nblock = (nelem + k_block_size - 1)/k_block_size;
-        k_ingkling2_control<<<nblock, k_block_size, 0, ctx.stream()>>>(nelem, (float *)dst->data,
+        k_inkling2_control<<<nblock, k_block_size, 0, ctx.stream()>>>(nelem, (float *)dst->data,
                 (const float *)src0l->data, (const float *)src1l->data,
                 (const float *)src0r->data, (const float *)src1r->data);
     }
     else if (4*nsm*WARP_SIZE <= nelem) {
         constexpr int k_block_size = 4*WARP_SIZE;
         int nblock = (nelem + k_block_size - 1)/k_block_size;
-        k_ingkling2_control<<<nblock, k_block_size, 0, ctx.stream()>>>(nelem, (float *)dst->data,
+        k_inkling2_control<<<nblock, k_block_size, 0, ctx.stream()>>>(nelem, (float *)dst->data,
                 (const float *)src0l->data, (const float *)src1l->data,
                 (const float *)src0r->data, (const float *)src1r->data);
     }
     else {
         constexpr int k_block_size = 8*WARP_SIZE;
         int nblock = (nelem + k_block_size - 1)/k_block_size;
-        k_ingkling2_control<<<nblock, k_block_size, 0, ctx.stream()>>>(nelem, (float *)dst->data,
+        k_inkling2_control<<<nblock, k_block_size, 0, ctx.stream()>>>(nelem, (float *)dst->data,
                 (const float *)src0l->data, (const float *)src1l->data,
                 (const float *)src0r->data, (const float *)src1r->data);
     }

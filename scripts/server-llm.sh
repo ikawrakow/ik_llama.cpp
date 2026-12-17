@@ -361,7 +361,7 @@ else
     git clone https://github.com/ggerganov/llama.cpp "$llama_cpp_dir"
 fi
 
-# mark that that the directory is made by this script
+# mark that the directory is made by this script
 touch "$llama_cpp_dir/__ggml_script__"
 
 if [[ $verbose -eq 1 ]]; then

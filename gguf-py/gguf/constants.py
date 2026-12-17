@@ -3098,7 +3098,7 @@ class GGUFValueType(IntEnum):
 # Items here are (block size, type size)
 QK_K = 256
 
-#Values generated programatically
+# Values generated programmatically
 GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.F32         : (   1,    4),
     GGMLQuantizationType.F16         : (   1,    2),
