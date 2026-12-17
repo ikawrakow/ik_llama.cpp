@@ -10176,7 +10176,8 @@ static void llama_lora_adapter_init_internal(struct llama_model * model, const c
         struct ggml_context * dev_ctx = get_ctx_for_buft(ggml_backend_buffer_get_type(
                 model_tensor->buffer ? model_tensor->buffer : model_tensor->view_src->buffer));
         // validate tensor shape
-        if (model_tensor->ne[0] != w.a->ne[0] || model_tensor->ne[1] != w.b->ne[1]) {
+        if (model_tensor->ne[0] != w.a->ne[0] || model_tensor->ne[1] != w.b->ne[1] ||
+            model_tensor->ne[2] > w.a->ne[2] || model_tensor->ne[2] > w.b->ne[2]) {
             gguf_free(ctx_gguf);
             ggml_free(ctx);
             throw std::runtime_error("tensor '" + name + "' has incorrect shape");
@@ -10245,6 +10246,8 @@ int32_t llama_lora_adapter_set(
             struct llama_lora_adapter * adapter,
             float scale) {
     ctx->lora_adapters[adapter] = scale;
+    ctx->prev.reset();
+    ctx->prev_mtp.reset();
     return 0;
 }
 
@@ -10254,6 +10257,8 @@ int32_t llama_lora_adapter_remove(
     auto pos = ctx->lora_adapters.find(adapter);
     if (pos != ctx->lora_adapters.end()) {
         ctx->lora_adapters.erase(pos);
+        ctx->prev.reset();
+        ctx->prev_mtp.reset();
         return 0;
     }
     return -1;
@@ -10261,6 +10266,8 @@ int32_t llama_lora_adapter_remove(
 
 void llama_lora_adapter_clear(struct llama_context * ctx) {
     ctx->lora_adapters.clear();
+    ctx->prev.reset();
+    ctx->prev_mtp.reset();
 }
 
 void llama_lora_adapter_free(struct llama_lora_adapter * adapter) {

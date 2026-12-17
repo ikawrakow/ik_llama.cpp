@@ -1202,6 +1202,12 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
     }
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
+        struct ggml_tensor * lora_b = lora ? lora->b : nullptr;
+        if (lora == nullptr && w->view_src != nullptr && (lora = it.first->get_weight(w->view_src)) != nullptr) {
+            // w is a named view of rows of a packed weight (QKV + gate, beta + alpha): use those rows of its pair
+            lora_b = ggml_view_2d(ctx0, lora->b, lora->b->ne[0], w->ne[1], lora->b->nb[1],
+                    w->view_offs / w->view_src->nb[1] * lora->b->nb[1]);
+        }
         if (lora == nullptr) {
             continue;
         }
@@ -1209,7 +1215,7 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
         const float rank  = (float) lora->b->ne[0];
         const float scale = alpha ? it.second * alpha / rank : it.second;
         struct ggml_tensor * ab_cur = ggml_mul_mat(
-            ctx0, lora->b,
+            ctx0, lora_b,
             ggml_mul_mat(ctx0, lora->a, cur)
         );
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
@@ -1345,17 +1351,11 @@ ggml_tensor * llm_build_context::build_mla_output_gate(
     return output;
 }
 
-ggml_tensor * llm_build_context::llm_build_lora_mm_id(
-        struct llama_context & lctx,
-         struct ggml_context * ctx0,
-          struct ggml_tensor * w,   // struct ggml_tensor * as
-          struct ggml_tensor * cur, // struct ggml_tensor * b
-          struct ggml_tensor * ids,
-          struct ggml_tensor * cache_w,
-          struct ggml_tensor * cache_ids,
-          bool fuse_signs) {
+static ggml_tensor * build_mm_id(llama_context & lctx, ggml_context * ctx0, ggml_tensor * w,
+        ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * cache_w, ggml_tensor * cache_ids,
+        ggml_tensor * rotation_src, bool fuse_signs) {
     struct ggml_tensor * cur_mm = cur;
-    if (auto rot = lctx.model.hadamard_rotation(w); rot != nullptr) {
+    if (auto rot = lctx.model.hadamard_rotation(rotation_src); rot != nullptr) {
         // several folded weights consume the same input activation; rotate it once per graph.
         // Key by content (signs tensor + transform params), not by the per-weight transform pointer
         const auto memo_key = std::make_tuple((const struct ggml_tensor *) cur, (const struct ggml_tensor *) rot->signs,
@@ -1378,6 +1378,11 @@ ggml_tensor * llm_build_context::llm_build_lora_mm_id(
         }
         res = ggml_add_exact_cols(ctx0, res, cur_mm, ex.cols, ex.vals, cache_ids ? cache_ids : ids);
     }
+    return res;
+}
+
+static ggml_tensor * add_lora_mm_id(llama_context & lctx, ggml_context * ctx0, ggml_tensor * res,
+        ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids) {
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
         if (lora == nullptr) {
@@ -1386,15 +1391,55 @@ ggml_tensor * llm_build_context::llm_build_lora_mm_id(
         const float alpha = it.first->alpha;
         const float rank  = (float) lora->b->ne[0];
         const float scale = alpha ? it.second * alpha / rank : it.second;
-        struct ggml_tensor * ab_cur = ggml_mul_mat_id(
-            ctx0, lora->b,
-            ggml_mul_mat_id(ctx0, lora->a, cur, ids),
-            ids
-        );
-        ab_cur = ggml_scale(ctx0, ab_cur, scale);
+        const int S = ids->ne[0], T = ids->ne[1], E = lora->a->ne[2];
+        const int K = lora->a->ne[0], r = lora->a->ne[1], M = lora->b->ne[1];
+        // a: [K, r, E], b: [r, M, E], cur: [K, C, T] with C = 1 or S, ids: [S, T].
+        bool cpu_factors = false;
+        for (auto * backend : lctx.backends) {
+            if (backend == lctx.backend_cpu) continue;
+            cpu_factors = ggml_backend_buffer_is_host(lora->a->buffer) &&
+                !ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(lora->a->buffer));
+            if (!cpu_factors) break;
+        }
+        ggml_tensor * ab_cur;
+        if (!cpu_factors || ggml_row_size(lora->a->type, K*r) != lora->a->nb[2] || ggml_row_size(lora->b->type, r*M) != lora->b->nb[2] ||
+            2*sizeof(float)*S*T*ggml_blck_size(lora->a->type) >= E*ggml_type_size(lora->a->type)) {
+            const bool scale_first = lora->b->type == GGML_TYPE_F32;
+            ab_cur = ggml_mul_mat_id(ctx0, lora->a, cur, ids);
+            ab_cur->op_params[10] = 1; // thin CUDA kernel
+            if (scale_first) ab_cur = ggml_scale(ctx0, ab_cur, scale);
+            ab_cur = ggml_mul_mat_id(ctx0, lora->b, ab_cur, ids);
+            ab_cur->op_params[10] = 1;
+            if (!scale_first) ab_cur = ggml_scale(ctx0, ab_cur, scale);
+        } else {
+            const int C = cur->ne[1];
+            ggml_tensor * rows = ggml_reshape_1d(ctx0, ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids), S*T);
+            ggml_tensor * a = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, lora->a, K*r, E), rows);
+            ggml_tensor * x = ggml_reshape_4d(ctx0, cur, K, 1, C, T);
+            ggml_tensor * t = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_reshape_4d(ctx0, a, K, r, S, T), x)), scale);
+            ggml_tensor * b = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, lora->b, r*M, lora->b->ne[2]), rows);
+            ab_cur = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_reshape_4d(ctx0, b, r, M, S, T),
+                        ggml_reshape_4d(ctx0, t, r, 1, S, T)));
+            ab_cur = ggml_reshape_3d(ctx0, ab_cur, M, S, T);
+            ggml_backend_sched_set_tensor_backend(lctx.sched, a, lctx.backend_cpu);
+            ggml_backend_sched_set_tensor_backend(lctx.sched, b, lctx.backend_cpu);
+        }
         res = ggml_add(ctx0, res, ab_cur);
     }
     return res;
+}
+
+ggml_tensor * llm_build_context::llm_build_lora_mm_id(
+        struct llama_context & lctx,
+         struct ggml_context * ctx0,
+          struct ggml_tensor * w,   // struct ggml_tensor * as
+          struct ggml_tensor * cur, // struct ggml_tensor * b
+          struct ggml_tensor * ids,
+          struct ggml_tensor * cache_w,
+          struct ggml_tensor * cache_ids,
+          bool fuse_signs) {
+    auto * res = build_mm_id(lctx, ctx0, w, cur, ids, cache_w, cache_ids, w, fuse_signs);
+    return add_lora_mm_id(lctx, ctx0, res, w, cur, ids);
 }
 
 ggml_tensor * llm_build_context::llm_build_norm(
@@ -1529,6 +1574,13 @@ static inline ggml_prec llm_build_ffn_prec(const llama_model & model) {
     return model.arch == LLM_ARCH_GLM4 || model.arch == LLM_ARCH_GLM4_MOE ? GGML_PREC_F32 : GGML_PREC_DEFAULT;
 }
 
+static bool has_up_gate_lora(const llama_context & lctx, ggml_tensor * up, ggml_tensor * gate) {
+    for (const auto & it : lctx.lora_adapters) {
+        if ((up && it.first->get_weight(up)) || (gate && it.first->get_weight(gate))) return true;
+    }
+    return false;
+}
+
 ggml_tensor * llm_build_context::llm_build_ffn(
         ggml_context * ctx,
        llama_context & lctx,
@@ -1658,6 +1710,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
         up && gate && can_fuse_up_gate(up, gate) && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
         up->type != GGML_TYPE_PTQ1_0 && up->type != GGML_TYPE_PTQ1_0_R8 &&
         !up_b && !up_s && !gate_b && !gate_s && type_gate == LLM_FFN_PAR &&
+        !has_up_gate_lora(lctx, up, gate) &&
         (type_op == LLM_FFN_SILU || type_op == LLM_FFN_RELU || type_op == LLM_FFN_SWIGLU_OAI || (type_op == LLM_FFN_SITU && (fused_situ_on_gpu || lctx.model.n_gpu_layers == 0) && lctx.lora_adapters.empty()) || (type_op == LLM_FFN_GELU && !act_scales))) {
 
         auto hadamard_u = lctx.model.hadamard_rotation(up);
@@ -2041,7 +2094,8 @@ llm_expert_gating_func_type   gating_op,
     // Hence, if we have biases, we cannot use fmoe.
     //
     //bool can_use_fmoe = !up_exps_b && !gate_exps_b && (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU);
-    bool can_use_fmoe = (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU ||
+    const bool adapted_up_gate = has_up_gate_lora(lctx, up_exps, gate_exps) || has_up_gate_lora(lctx, up_gate_exps, nullptr);
+    bool can_use_fmoe = !adapted_up_gate && (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU ||
                          type_op == LLM_FFN_SWIGLU_OAI ||
                          (type_op == LLM_FFN_SITU && (fused_situ_on_gpu || lctx.model.n_gpu_layers == 0) &&
                           lctx.lora_adapters.empty() && lctx.cparams.fused_moe_up_gate));
@@ -2401,11 +2455,12 @@ llm_expert_gating_func_type   gating_op,
     } else {
     if (up_gate_exps) {
         GGML_ASSERT(!cache_ids || cached_up_gate);
-        ggml_tensor * gate_up = llm_build_lora_mm_id(lctx, ctx, up_gate_exps, cur,
-                selected_experts, cached_up_gate, cache_ids, true);
+        ggml_tensor * gate_up = build_mm_id(lctx, ctx, up_gate_exps, cur, selected_experts, cached_up_gate, cache_ids,
+                adapted_up_gate && up_exps ? up_exps : up_gate_exps, true);
         if (lctx.cparams.force_experts_offload_device) {
             gate_up->op_params[11] = lctx.model.default_layer_device[il] + 1;
         }
+        gate_up = add_lora_mm_id(lctx, ctx, gate_up, up_gate_exps, cur, selected_experts);
         if (up_gate_exps_b) {
             gate_up = ggml_add_id(ctx, gate_up, up_gate_exps_b, selected_experts);
         }
@@ -2414,6 +2469,12 @@ llm_expert_gating_func_type   gating_op,
                 gate_up->nb[1], gate_up->nb[2], 0);
         ggml_tensor * up = ggml_view_3d(ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2],
                 gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+        if (adapted_up_gate) {
+            if (gate_exps) gate = add_lora_mm_id(lctx, ctx, gate, gate_exps, cur, selected_experts);
+            if (up_exps)   up   = add_lora_mm_id(lctx, ctx, up,   up_exps,   cur, selected_experts);
+            if (!ggml_is_contiguous(gate)) gate = ggml_cont(ctx, gate);
+            if (!ggml_is_contiguous(up))   up   = ggml_cont(ctx, up);
+        }
         if (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU) {
             par = ggml_fused_mul_unary(ctx, gate, up,
                     type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_GELU);
@@ -2504,18 +2565,20 @@ llm_expert_gating_func_type   gating_op,
     }
     if (!up_gate_done) {
         // the gateless case above sets up_gate_done; reaching here without a gate would call
-        // llm_build_lora_mm_id with a null weight and crash inside ggml_mul_mat_id
+        // build_mm_id with a null weight and crash inside ggml_mul_mat_id
         GGML_ASSERT(gate_exps != nullptr);
-        ggml_tensor * up = llm_build_lora_mm_id(lctx, ctx, up_exps, cur, selected_experts, cached_up, cache_ids); // [n_ff, n_expert_used, n_tokens]
+        ggml_tensor * up = build_mm_id(lctx, ctx, up_exps, cur, selected_experts, cached_up, cache_ids, up_exps, true); // [n_ff, n_expert_used, n_tokens]
         if (lctx.cparams.force_experts_offload_device) {
             up->op_params[11] = lctx.model.default_layer_device[il] + 1;
         }
+        up = add_lora_mm_id(lctx, ctx, up, up_exps, cur, selected_experts);
         cb(up, "ffn_moe_up", il);
 
-        ggml_tensor * gate = llm_build_lora_mm_id(lctx, ctx, gate_exps, cur, selected_experts, cached_gate, cache_ids); // [n_ff, n_expert_used, n_tokens]
+        ggml_tensor * gate = build_mm_id(lctx, ctx, gate_exps, cur, selected_experts, cached_gate, cache_ids, gate_exps, true); // [n_ff, n_expert_used, n_tokens]
         if (lctx.cparams.force_experts_offload_device) {
             gate->op_params[11] = lctx.model.default_layer_device[il] + 1;
         }
+        gate = add_lora_mm_id(lctx, ctx, gate, gate_exps, cur, selected_experts);
         cb(gate, "ffn_moe_gate", il);
 
         if (graph) {

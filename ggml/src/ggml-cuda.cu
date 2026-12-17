@@ -3632,12 +3632,76 @@ static inline bool prepare_row_mappigs(ggml_backend_cuda_context& ctx, int64_t n
     return is_ser;
 }
 
+template <typename src_t, bool row_warp>
+static __global__ void k_mul_mat_id_thin(int ne00, int ne01, int channels,
+        const char * x, const char * y, const char * ids, char * z,
+        size_t nb01, size_t nb02, size_t nb11, size_t nb12, size_t nbi0, size_t nbi1, size_t nb1, size_t nb2) {
+    const int slot  = blockIdx.y;
+    const int token = blockIdx.z;
+    const int expert = *(const int *)(ids + size_t(token)*nbi1 + size_t(slot)*nbi0);
+    const float * a = (const float *)(y + size_t(slot%channels)*nb11 + size_t(token)*nb12);
+    float * dst = (float *)(z + size_t(token)*nb2 + size_t(slot)*nb1);
+    if constexpr (row_warp) {
+        const int r = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
+        if (r >= ne01) return;
+        const src_t * row = (const src_t *)(x + size_t(expert)*nb02 + size_t(r)*nb01);
+        float sum = 0;
+        for (int i = threadIdx.x % WARP_SIZE; i < ne00; i += WARP_SIZE) {
+            sum += ggml_cuda_cast<float, src_t>(row[i]) * a[i];
+        }
+        sum = warp_reduce_sum(sum);
+        if (threadIdx.x % WARP_SIZE == 0) dst[r] = sum;
+    } else {
+        const int r = blockIdx.x*blockDim.x + threadIdx.x;
+        if (r >= ne01) return;
+        const src_t * row = (const src_t *)(x + size_t(expert)*nb02 + size_t(r)*nb01);
+        float sum = 0;
+        for (int i = 0; i < ne00; ++i) {
+            sum += ggml_cuda_cast<float, src_t>(row[i]) * a[i];
+        }
+        dst[r] = sum;
+    }
+}
+
+static bool ggml_cuda_mul_mat_id_thin_ok(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const int rank = std::min((int) src0->ne[0], (int) src0->ne[1]);
+    return dst->op_params[10] && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+        rank <= 128 && rank*(int) dst->src[2]->ne[1] <= 16384;
+}
+
+static void ggml_cuda_mul_mat_id_thin(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    const bool row_warp = src0->ne[0] > 64;
+    constexpr int nth = 256;
+    const int per_block = row_warp ? nth/WARP_SIZE : nth;
+    const dim3 grid(((int) src0->ne[1] + per_block - 1)/per_block, ids->ne[0], ids->ne[1]);
+    auto launch = [&](auto kernel) {
+        kernel<<<grid, nth, 0, ctx.stream()>>>(src0->ne[0], src0->ne[1], src1->ne[1],
+            (const char *)src0->data, (const char *)src1->data, (const char *)ids->data, (char *)dst->data,
+            src0->nb[1], src0->nb[2], src1->nb[1], src1->nb[2], ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2]);
+    };
+    switch (src0->type) {
+        case GGML_TYPE_F32:  row_warp ? launch(k_mul_mat_id_thin<float, true>)       : launch(k_mul_mat_id_thin<float, false>);       break;
+        case GGML_TYPE_F16:  row_warp ? launch(k_mul_mat_id_thin<half, true>)        : launch(k_mul_mat_id_thin<half, false>);        break;
+        default:             row_warp ? launch(k_mul_mat_id_thin<nv_bfloat16, true>) : launch(k_mul_mat_id_thin<nv_bfloat16, false>); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * next) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
 
     if ((src0->type == GGML_TYPE_F8_E4M3_KS || src0->type == GGML_TYPE_F8_E4M3_B128) && ggml_cuda_mul_mat_id_f8(ctx, dst)) return false;
+
+    if (ggml_cuda_mul_mat_id_thin_ok(dst)) {
+        ggml_cuda_mul_mat_id_thin(ctx, dst);
+        return false;
+    }
 
     CUDA_CHECK(cudaMemsetAsync((char *)dst->data, 0, ggml_nbytes(dst), ctx.stream()));
 
@@ -5746,7 +5810,7 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
             break;
         }
 
-        if (node->op == GGML_OP_MUL_MAT_ID && (node->ne[2] != 1 || node->src[2]->ne[0] != 1)) {
+        if (node->op == GGML_OP_MUL_MAT_ID && (node->ne[2] != 1 || node->src[2]->ne[0] != 1) && !ggml_cuda_mul_mat_id_thin_ok(node)) {
             use_cuda_graph = false; // This node type is not supported by CUDA graph capture
 #ifndef NDEBUG
             GGML_CUDA_LOG_DEBUG("%s(%s): disabling CUDA graphs due to unsupported node type %ld %ld\n",
