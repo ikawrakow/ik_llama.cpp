@@ -3265,6 +3265,13 @@ private:
             ggml_tensor * kq_mask,
             float kq_scale,
             int il) const {
+        static const std::vector<std::pair<int,int>> k_supported_heads_cpu = {
+            {64, 64}, {96, 96}, {128, 128}, {256, 256}, {512, 512},
+            {192,128}, {192,192}, {576,512}, {320,256}};
+        static const std::vector<std::pair<int,int>> k_supported_heads_gpu = {
+            {64, 64}, {80, 80}, {96, 96}, {112, 112}, {128, 128}, {192, 192}, {256, 256}, {512, 512},
+            {192, 128}, {576, 512}, {320, 256}};
+
         // these nodes are added to the graph together so that they are not reordered
         // by doing so, the number of splits in the graph is reduced
         ggml_build_forward_expand(gf, q_cur);
@@ -3279,7 +3286,16 @@ private:
 
         ggml_tensor * cur;
 
+        bool fa_supported = false;
         if (ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
+            auto & supported = k_cur->buffer && !ggml_backend_buffer_is_host(k_cur->buffer) ? k_supported_heads_gpu : k_supported_heads_cpu;
+            for (auto & [Dk, Dv] : supported) {
+                if (k_cur->ne[0] == Dk && v_cur->ne[0] == Dv) {
+                    fa_supported = true; break;
+                }
+            }
+        }
+        if (ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED && fa_supported) {
             ggml_tensor * v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
 
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);

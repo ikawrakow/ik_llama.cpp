@@ -186,7 +186,7 @@ struct mtmd_cli_context {
                                    : params.n_threads_batch != -1 ? params.n_threads_batch
                                                                   : params.n_threads;
         mparams.verbosity        = params.verbosity > 0 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_INFO;
-        mparams.flash_attn_type = params.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        mparams.flash_attn_type  = params.mtmd_flash_attn == LLAMA_FLASH_ATTN_TYPE_ENABLED ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
         mparams.image_min_tokens = params.image_min_tokens;
         mparams.image_max_tokens = params.image_max_tokens;
         mparams.kq_type          = ggml_type_from_str(params.mtmd_kq_type);
