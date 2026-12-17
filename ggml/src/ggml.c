@@ -6032,8 +6032,10 @@ static struct ggml_object * ggml_new_object(struct ggml_context * ctx, enum ggml
     struct ggml_object * const obj_new = (struct ggml_object *)(mem_buffer + cur_end);
 
     if (cur_end + size_needed + GGML_OBJECT_SIZE > ctx->mem_size) {
-        GGML_ABORT("%s: not enough space in the context's memory pool (needed %zu, available %zu)",
+        GGML_PRINT("%s: not enough space in the context's memory pool (needed %zu, available %zu)\n",
             __func__, cur_end + size_needed + GGML_OBJECT_SIZE, ctx->mem_size);
+        assert(false);
+        return NULL;
     }
 
     *obj_new = (struct ggml_object) {
@@ -6096,8 +6098,10 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         if (ctx->scratch.data != NULL) {
             // allocate tensor data in the scratch buffer
             if (ctx->scratch.offs + data_size > ctx->scratch.size) {
-                GGML_ABORT("%s: not enough space in the scratch memory pool (needed %zu, available %zu)",
+                GGML_PRINT("%s: not enough space in the scratch memory pool (needed %zu, available %zu)\n",
                         __func__, ctx->scratch.offs + data_size, ctx->scratch.size);
+                assert(false);
+                return NULL;
             }
 
             data = (char * const) ctx->scratch.data + ctx->scratch.offs;
@@ -31216,9 +31220,7 @@ static void set_numa_thread_affinity(int thread_n, int n_threads) {
             }
             return;
         default:
-            fprintf(stderr, "warning: unknown NUMA strategy %d, falling back to DISTRIBUTE\n", g_state.numa.numa_strategy);
-            node_num = thread_n % g_state.numa.n_nodes;
-            break;
+            return;
     }
 
     struct ggml_numa_node * node = &g_state.numa.nodes[node_num];
@@ -33842,7 +33844,7 @@ size_t ggml_quantize_chunk(
                 memcpy((uint8_t *)dst + start * elemsize, src + start, result);
             } break;
         default:
-            GGML_ABORT("fatal error: unsupported type %d (%s)", type, ggml_type_name(type));
+            assert(false);
     }
 
     GGML_ASSERT(result == nrows * row_size);
