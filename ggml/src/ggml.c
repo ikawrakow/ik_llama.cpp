@@ -19908,6 +19908,9 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         int chunk_id = own_ith;
+        // no chunk for this thread: an empty share (ith == nth) of chunk 0 only checks that IQK takes these experts
+        const bool idle = chunk_id >= total_chunks;
+        if (idle) chunk_id = 0;
         while (chunk_id < total_chunks) {
             // Map global chunk_id to (expert_index, local_chunk_index)
             int acc = 0, cur_a = -1, local_chunk = 0;
@@ -19927,12 +19930,13 @@ static void ggml_compute_forward_mul_mat_id(
                         src0->type, src0_cur, nb01,
                         vec_dot_type, (const char *)wdata_mm, row_size_mm,
                         (float *)dst->data + e_r0, nb1, nb2,
-                        matrix_rows + cur_a*ne12, local_chunk, chunks_per_expert)) {
+                        matrix_rows + cur_a*ne12, idle ? 1 : local_chunk, idle ? 1 : chunks_per_expert)) {
                 ggml_numa_no_fallback(dst, "IQK rejected expert chunking");
                 // the other node's workers may already have returned: node-owned work cannot resume generically
                 if (own_x) GGML_ABORT("fatal error");
                 goto IQK_MulMat_Not_Available0;
             }
+            if (idle) break;
 
             chunk_id = atomic_fetch_add(counter, 1);
         }
