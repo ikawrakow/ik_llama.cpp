@@ -1582,11 +1582,11 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
                 HelperQ80R8<Dk>::repack(k_step, kh.block, kh.stride, q8r8);
                 KQHelper::mul_mask_kq(khr8, stride_m, q8r, mr, fms);
                 fqkv.accumulate_qkv(vh, fms);
-                fms.advance_rows(q_step);
                 kh.next_block(k_step);
                 vh.next_block(k_step);
                 mr += k_step*sizeof(ggml_half);
             }
+            fms.advance_rows(q_step);
             fqkv.normalize_and_store(fms, stride_qkv, qkv, sinkf, sink_stride, M, S);
             return;
         }
