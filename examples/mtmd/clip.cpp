@@ -234,6 +234,8 @@ struct clip_hparams {
     int32_t custom_image_min_tokens = -1;
     int32_t custom_image_max_tokens = -1;
 
+    int32_t model_image_max_tokens = -1;
+
     void set_limit_image_tokens(int n_tokens_min, int n_tokens_max) {
         const int cur_merge = n_merge == 0 ? 1 : n_merge;
         const int patch_area = patch_size * patch_size * cur_merge * cur_merge;
@@ -249,6 +251,24 @@ struct clip_hparams {
         warmup_image_size = n_tok_per_side * patch_size * cur_merge;
         // TODO: support warmup size for custom token numbers
     }
+
+
+    void set_default_max_tokens(int n_tokens) {
+        GGML_ASSERT(n_tokens > 0);
+        const int merge      = std::max(1, n_merge);
+        const int patch_area = patch_size * patch_size * merge * merge;
+        if (custom_image_max_tokens <= 0 && (image_max_pixels <= 0 || image_max_pixels > n_tokens * patch_area)) {
+            if (image_max_pixels > 0) {
+                model_image_max_tokens = image_max_pixels / patch_area;
+            }
+            image_max_pixels = n_tokens * patch_area;
+        }
+        image_min_pixels = std::min(image_min_pixels, image_max_pixels);
+        const int n_max_tokens   = image_max_pixels > 0 ? image_max_pixels / patch_area : n_tokens;
+        const int n_tok_per_side = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n_max_tokens))));
+        warmup_image_size = n_tok_per_side * patch_size * merge;
+    }
+
 };
 
 struct clip_layer {
@@ -3871,7 +3891,6 @@ struct clip_model_loader {
         }
         model.modality = modality;
 
-
         // projector type
         std::string proj_type;
         {
@@ -4127,6 +4146,7 @@ struct clip_model_loader {
                         // ref: https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct/blob/main/preprocessor_config.json
                         hparams.set_limit_image_tokens(8, 4096);
                         hparams.set_warmup_n_tokens(46*46);
+                        hparams.set_default_max_tokens(46*46);
                         const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
                         if (hparams.image_min_pixels < warn_min_pixels) {
                             LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
