@@ -81,6 +81,7 @@
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <float.h>
 #include <limits>
 #include <map>
@@ -98,10 +99,8 @@
 #include <unordered_set>
 
 #ifdef __linux__
-#include <sys/mman.h>
-#include <thread>
 #include <cerrno>
-#include <cstring>
+#include <sys/mman.h>
 #endif
 
 #define IK_PRINT_TIMING 0

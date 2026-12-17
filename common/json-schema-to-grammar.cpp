@@ -14,6 +14,11 @@
 
 using json = nlohmann::ordered_json;
 
+static std::string sanitize_ref_name(const std::string & text) {
+    static const std::regex nonalphanumeric_regex(R"([^a-zA-Z0-9-]+)");
+    return std::regex_replace(text, nonalphanumeric_regex, "-");
+}
+
 static std::string build_repetition(const std::string & item_rule, int min_items, int max_items, const std::string & separator_rule = "") {
     auto has_max = max_items != std::numeric_limits<int>::max();
 
@@ -742,8 +747,12 @@ private:
     std::string _resolve_ref(const std::string & ref) {
         auto it = ref.find('#');
         std::string ref_fragment = it != std::string::npos ? ref.substr(it + 1) : ref;
-        static const std::regex nonalphanumeric_regex(R"([^a-zA-Z0-9-]+)");
-        std::string ref_name = "ref" + std::regex_replace(ref_fragment, nonalphanumeric_regex, "-");
+        std::string ref_base     = it != std::string::npos ? ref.substr(0, it) : std::string();
+        std::string ref_name = "ref";
+        if (!ref_base.empty()) {
+            ref_name += "-" + sanitize_ref_name(ref_base);
+        }
+        ref_name += sanitize_ref_name(ref_fragment);
         if (_rules.find(ref_name) == _rules.end() && _refs_being_resolved.find(ref) == _refs_being_resolved.end()) {
             _refs_being_resolved.insert(ref);
             json resolved = _refs[ref];
@@ -880,16 +889,48 @@ public:
         * replacing each $ref with absolute reference URL and populates _refs with the
         * respective referenced (sub)schema dictionaries.
         */
+        auto is_local_ref = [&](const std::string & ref) {
+            return ref.find("#/") == 0 ||
+                   (!url.empty() && ref.compare(0, url.size() + 2, url + "#/") == 0);
+        };
+
+        // Rewrite local refs first so that every stored target already carries the
+        // namespaced refs, including recursive references inside $defs.
+        if (!url.empty()) {
+            std::function<void(json &)> rewrite_refs = [&](json & n) {
+                if (n.is_array()) {
+                    for (auto & x : n) {
+                        rewrite_refs(x);
+                    }
+                } else if (n.is_object()) {
+                    auto ref_it = n.find("$ref");
+                    if (ref_it != n.end() && ref_it->is_string()) {
+                        const std::string ref = ref_it->get<std::string>();
+                        if (ref.find("#/") == 0) {
+                            // Namespace local refs per schema so equal fragments in
+                            // different schemas do not share a cached definition.
+                            *ref_it = url + ref;
+                        }
+                    }
+                    for (auto & kv : n.items()) {
+                        rewrite_refs(kv.value());
+                    }
+                }
+            };
+            rewrite_refs(schema);
+        }
+
         std::function<void(json &)> visit_refs = [&](json & n) {
             if (n.is_array()) {
                 for (auto & x : n) {
                     visit_refs(x);
                 }
             } else if (n.is_object()) {
-                if (n.contains("$ref")) {
+                if (n.contains("$ref") && n["$ref"].is_string()) {
                     std::string ref = n["$ref"];
                     if (_refs.find(ref) == _refs.end()) {
                         json target;
+                        bool resolve_fragment = true;
                         if (ref.find("https://") == 0) {
                             std::string base_url = ref.substr(0, ref.find('#'));
                             auto it = _refs.find(base_url);
@@ -900,47 +941,55 @@ public:
                                 auto referenced = _fetch_json(ref);
                                 resolve_refs(referenced, base_url);
                                 _refs[base_url] = referenced;
+                                target = referenced;
                             }
                             if (ref.find('#') == std::string::npos || ref.substr(ref.find('#') + 1).empty()) {
-                                return;
+                                resolve_fragment = false;
                             }
-                        } else if (ref.find("#/") == 0) {
+                        } else if (is_local_ref(ref)) {
                             target = schema;
-                            n["$ref"] = url + ref;
-                            ref = url + ref;
                         } else {
                             _errors.push_back("Unsupported ref: " + ref);
-                            return;
+                            resolve_fragment = false;
                         }
-                        std::string pointer = ref.substr(ref.find('#') + 1);
-                        std::vector<std::string> tokens = string_split(pointer, "/");
-                        for (size_t i = 1; i < tokens.size(); ++i) {
-                            const std::string& sel = tokens[i];
-                            if (target.is_object() && target.contains(sel)) {
-                                target = target[sel];
-                            } else if (target.is_array()) {
-                                size_t sel_index;
-                                try {
-                                    sel_index = std::stoull(sel);
-                                } catch (const std::invalid_argument & e) {
-                                    sel_index = target.size();
-                                }
-                                if (sel_index >= target.size()) {
+                        if (resolve_fragment) {
+                            std::string pointer = ref.substr(ref.find('#') + 1);
+                            std::vector<std::string> tokens = string_split(pointer, "/");
+                            for (size_t i = 1; i < tokens.size(); ++i) {
+                                const std::string& sel = tokens[i];
+                                if (target.is_object() && target.contains(sel)) {
+                                    target = target[sel];
+                                } else if (target.is_array()) {
+                                    size_t sel_index;
+                                    try {
+                                        sel_index = std::stoull(sel);
+                                    } catch (const std::invalid_argument & e) {
+                                        sel_index = target.size();
+                                    }
+                                    if (sel_index >= target.size()) {
+                                        _errors.push_back("Error resolving ref " + ref + ": " + sel + " not in " + target.dump());
+                                        resolve_fragment = false;
+                                        break;
+                                    }
+                                    target = target[sel_index];
+                                } else {
                                     _errors.push_back("Error resolving ref " + ref + ": " + sel + " not in " + target.dump());
-                                    return;
+                                    resolve_fragment = false;
+                                    break;
                                 }
-                                target = target[sel_index];
-                            } else {
-                                _errors.push_back("Error resolving ref " + ref + ": " + sel + " not in " + target.dump());
-                                return;
+                            }
+                            if (resolve_fragment) {
+                                _refs[ref] = target;
                             }
                         }
-                        _refs[ref] = target;
                     }
-                } else {
-                    for (const auto & kv : n.items()) {
-                        visit_refs(kv.value());
-                    }
+                }
+                // A node with a $ref can still carry sibling definitions (e.g. the
+                // embedded $llama_root of a sub-schema); always visit them too.
+                // A string $ref value itself is a no-op for visit_refs(), while a
+                // property literally named "$ref" may contain nested schemas.
+                for (auto & kv : n.items()) {
+                    visit_refs(kv.value());
                 }
             }
         };
@@ -1271,6 +1320,66 @@ bool common_schema_info::resolves_to_string(const nlohmann::ordered_json & schem
     return check(schema);
 }
 
+static bool common_schema_has_local_ref(const json & node) {
+    if (node.is_array()) {
+        for (const auto & item : node) {
+            if (common_schema_has_local_ref(item)) {
+                return true;
+            }
+        }
+    } else if (node.is_object()) {
+        auto ref_it = node.find("$ref");
+        if (ref_it != node.end() && ref_it->is_string()) {
+            const std::string ref = ref_it->get<std::string>();
+            if (ref.find("#/") == 0) {
+                return true;
+            }
+        }
+        for (const auto & kv : node.items()) {
+            if (common_schema_has_local_ref(kv.value())) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void common_schema_rewrite_local_refs(json & node, const std::string & prefix) {
+    if (node.is_array()) {
+        for (auto & item : node) {
+            common_schema_rewrite_local_refs(item, prefix);
+        }
+    } else if (node.is_object()) {
+        auto ref_it = node.find("$ref");
+        if (ref_it != node.end() && ref_it->is_string()) {
+            const std::string ref = ref_it->get<std::string>();
+            if (ref.find("#/") == 0) {
+                *ref_it = "#" + prefix + ref.substr(1);
+            }
+        }
+        for (auto & kv : node.items()) {
+            common_schema_rewrite_local_refs(kv.value(), prefix);
+        }
+    }
+}
+
+nlohmann::ordered_json common_schema_with_root(const nlohmann::ordered_json & schema,
+                                               const nlohmann::ordered_json & root) {
+    if (!schema.is_object() || !common_schema_has_local_ref(schema)) {
+        return schema;
+    }
+    static const std::string root_key = "$llama_root";
+    const std::string prefix = "/" + root_key;
+
+    json result = schema;
+    common_schema_rewrite_local_refs(result, prefix);
+
+    json embedded_root = root;
+    common_schema_rewrite_local_refs(embedded_root, prefix);
+    result[root_key] = std::move(embedded_root);
+    return result;
+}
+
 std::string json_schema_to_grammar(const json & schema, bool force_gbnf) {
 #ifdef LLAMA_USE_LLGUIDANCE
     if (!force_gbnf) {
@@ -1288,12 +1397,24 @@ std::string json_schema_to_grammar(const json & schema, bool force_gbnf) {
 
 std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb, const common_grammar_options & options) {
     common_schema_converter converter([&](const std::string &) { return json(); }, options.dotall);
+    std::map<std::string, int> schema_namespaces;
     common_grammar_builder builder {
         /* .add_rule = */ [&](const std::string & name, const std::string & rule) {
             return converter._add_rule(name, rule);
         },
         /* .add_schema = */ [&](const std::string & name, const nlohmann::ordered_json & schema) {
-            return converter.visit(schema, name == "root" ? "" : name);
+            // Resolve each schema separately with its own namespace so local $refs from
+            // different schemas/tools cannot resolve to each other's definitions.
+            std::string url;
+            if (!name.empty() && name != "root") {
+                const std::string ns_base = sanitize_ref_name(name);
+                int & count = schema_namespaces[ns_base];
+                url = ns_base + (count == 0 ? "" : "-" + std::to_string(count));
+                ++count;
+            }
+            auto resolved = schema;
+            converter.resolve_refs(resolved, url);
+            return converter.visit(resolved, name == "root" ? "" : name);
         },
         /* .resolve_refs = */ [&](nlohmann::ordered_json & schema) {
             converter.resolve_refs(schema, "");

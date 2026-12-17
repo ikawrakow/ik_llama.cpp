@@ -6339,7 +6339,7 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
     int batch_size = imgs.entries.size();
 
     // TODO @ngxson : implement batch size > 1 as a loop
-    //                we don't need true batching support because the cgraph will gonna be big anyway
+    //                we don't need true batching support because the cgraph will be big anyway
     if (batch_size != 1) {
         return false; // only support batch size of 1
     }

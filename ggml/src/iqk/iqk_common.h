@@ -12,6 +12,7 @@
 #include "iqk_config.h"
 
 #include <cstdint>
+#include <cmath>
 
 #if defined IQK_IMPLEMENT
 

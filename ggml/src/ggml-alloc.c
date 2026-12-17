@@ -2,7 +2,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml.h"
 #ifdef GGML_NUMA_SHARD
-#include "ggml-numa.h"
+#include "ggml-numa-impl.h"
 #endif
 #include "ggml-impl.h"
 #include <assert.h>

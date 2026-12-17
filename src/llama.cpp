@@ -611,6 +611,7 @@ struct llama_context::Prev {
     int n_outputs;
     int n_kv;
     int n_tokens;
+    int n_unique_pos;
     int save_per_step_ssm;
     int per_step_max_allocated;
     llama_mtp_op_type mtp_op_type;
@@ -732,7 +733,7 @@ static void why_not_reuse_previous(const llama_batch & u_batch, const llama_cont
     printf("    update_cache_copies() must have failed\n");
 }
 
-bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) {
+bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash, int n_uniq_pos) {
     if (!cparams.graph_reuse) return false;
     if (qsa_pooled_stale) return false; // the rebuild needs a graph with the full pooling window
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
@@ -761,6 +762,7 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
            kv_self_used.n == the_prev->n_kv &&
            n_outputs == the_prev->n_outputs &&
            u_batch.n_tokens == the_prev->n_tokens &&
+           n_uniq_pos == the_prev->n_unique_pos &&
            cparams.mtp_op_type == the_prev->mtp_op_type &&
            mtp_step_idx == the_prev->mtp_step_idx &&
            mtp_n_heads == the_prev->mtp_n_heads &&
@@ -2117,7 +2119,7 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
     const uint32_t src_row = cache.sink_rows + live - W;
     const uint32_t dst_row = cache.sink_rows;
 
-    auto copy_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
+    auto move_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
         // The nbytes % sizeof(float) condition is just laziness. It should be true for any cache type.
         if (!tensor->view_src && dst_offset < src_offset && nbytes % sizeof(float) == 0) {
             auto max_bytes = sizeof(float)*((src_offset - dst_offset)/sizeof(float));
@@ -2147,6 +2149,13 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
         }
         ggml_backend_tensor_get(tensor, scratch.data(), src_offset, nbytes);
         ggml_backend_tensor_set(tensor, scratch.data(), dst_offset, nbytes);
+    };
+    auto copy_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
+        move_bytes(tensor, src_offset, dst_offset, nbytes);
+#ifdef GGML_NUMA_SHARD
+        // the move writes node 0's copy only
+        ggml_numa_tensor_resync_range(tensor, dst_offset, nbytes);
+#endif
     };
 
     for (size_t il = 0; il < cache.k_l.size(); ++il) {
@@ -2225,6 +2234,9 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
                 memmove(row + (size_t) dst_row*v_size_el, row + (size_t) src_row*v_size_el, (size_t) W*v_size_el);
             }
             ggml_backend_tensor_set(vl, scratch.data(), 0, nbytes);
+#ifdef GGML_NUMA_SHARD
+            ggml_numa_tensor_resync(vl);
+#endif
         }
     }
 
@@ -3543,6 +3555,11 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
     new_output->nb[3] = new_output->nb[2] * new_output->ne[2];
     GGML_ASSERT(ggml_nbytes(new_output.get()) == nbytes_new);
     new_output->buffer = ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(model.output->buffer), nbytes_new);
+    if (new_output->buffer == nullptr) {
+        LLAMA_LOG_WARN("%s: failed to allocate %zu bytes for the extra output tensor => not requantizing\n", __func__, nbytes_new);
+        return;
+    }
+    model.bufs.push_back(new_output->buffer);
     new_output->data   = ggml_backend_buffer_get_base(new_output->buffer);
     new_output->op     = GGML_OP_NONE;
     for (int j = 0; j < GGML_MAX_SRC; ++j) new_output->src[j] = nullptr;
@@ -5774,8 +5791,9 @@ static bool llm_load_tensors(
 
     bool defer_ple_mmap = ml.should_defer_ple_mmaps();
     if (defer_ple_mmap && use_mlock) {
-        LLAMA_LOG_WARN("%s: deferred per-layer token embedding disabled because mlock keeps mmap ranges resident\n", __func__);
-        defer_ple_mmap = false;
+        // Dense weights are mlocked; deferred sparse tables stay file-backed and unlocked
+        // so they can be shared through the page cache between instances.
+        LLAMA_LOG_INFO("%s: deferred sparse tables stay file-backed and are not mlocked\n", __func__);
     }
     if (ml.defer_ple && !ml.use_mmap && !ml.ple_tensor_index.empty()) {
         LLAMA_LOG_WARN("%s: --defer-ple had no effect: creating the tensors disabled mmap\n", __func__);
@@ -5809,7 +5827,7 @@ static bool llm_load_tensors(
 #endif
 
     // --dry-run skips MAP_POPULATE/WILLNEED — tensor data is never read.
-    ml.init_mappings(!defer_expert_mmap && !defer_ple_mmap && !dry_run
+    ml.init_mappings(!defer_expert_mmap && !dry_run
 #if defined(_WIN32)
         && !win_skip_bulk_prefetch
 #elif defined(GGML_USE_CUDA)
@@ -5916,11 +5934,7 @@ static bool llm_load_tensors(
                     throw std::runtime_error("unable to allocate backend buffer");
                 }
                 model.bufs.push_back(buf);
-#ifdef GGML_NUMA_SHARD
-                if (use_mlock && !ggml_numa_shard_active() && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
-#else
                 if (use_mlock && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
-#endif
                     model.mlock_bufs.emplace_back(new llama_mlock);
                     auto & mlock_buf = model.mlock_bufs.back();
                     mlock_buf->init   (ggml_backend_buffer_get_base(buf));
@@ -6045,19 +6059,10 @@ static bool llm_load_tensors(
 
 #ifdef GGML_NUMA_SHARD
     // Plan plain CPU buffers together; other host backends retain their own placement.
-    // mlock faults pages in, so shard must establish the policy before locking as well as reading.
+    // Reading faults pages in, so shard must establish the policy before loading.
     if (!dry_run && ggml_numa_shard_active()) {
         if (!llama_numa_prepare_weight_load(model)) {
             throw std::runtime_error("NUMA shard: weight placement before loading failed");
-        }
-        if (use_mlock) {
-            for (auto buf : model.bufs) {
-                if (!ggml_backend_buffer_is_host(buf) || ggml_backend_buffer_is_multi_buffer(buf)) continue;
-                model.mlock_bufs.emplace_back(new llama_mlock);
-                auto & lock = model.mlock_bufs.back();
-                lock->init(ggml_backend_buffer_get_base(buf));
-                lock->grow_to(ggml_backend_buffer_get_size(buf));
-            }
         }
     }
 #endif
@@ -6289,6 +6294,11 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         if (params.use_mmap && ggml_numa_shard_active()) {
             LLAMA_LOG_INFO("%s: NUMA shard: using --no-mmap\n", __func__);
             params.use_mmap = false;
+        }
+        // the node copies that replace the sharded weights are not locked
+        if (params.use_mlock && ggml_numa_shard_active()) {
+            LLAMA_LOG_ERROR("%s: NUMA shard: --mlock is not supported\n", __func__);
+            return -1;
         }
 #endif
         llama_model_loader ml(fname, params.ncmoe, params.use_mmap, params.check_tensors,
@@ -8854,6 +8864,12 @@ static int llama_decode_internal(
                 }
             }
         }
+        int n_uniq_pos = n_tokens;
+        if (lctx.model.arch == LLM_ARCH_QWEN4EXP && u_batch_pos) {
+            std::unordered_set<llama_pos> unique_pos;
+            for (int j = 0; j < n_tokens; ++j) unique_pos.insert(u_batch_pos[j]);
+            n_uniq_pos = unique_pos.size();
+        }
 
         llama_batch u_batch = {
             /* .n_tokens   = */ (int32_t) n_tokens,
@@ -9044,7 +9060,7 @@ static int llama_decode_internal(
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         ckpt.conv_offset = capture_conv ? (int) cur_token : -1;
         const uint64_t state_hash      = model_state_hash(lctx);
-        if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
+        if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash, n_uniq_pos)) {
             lctx.reset_scheduler();
             ggml_backend_sched_set_eval_callback(lctx.sched, lctx.cparams.cb_eval, lctx.cparams.cb_eval_user_data);
 #if IK_PRINT_TIMING
@@ -9056,7 +9072,9 @@ static int llama_decode_internal(
             tim1 = ggml_time_us();
 #endif
 
+            lctx.n_uniq_pos = n_uniq_pos;
             gf = llm_build_context::llama_build_graph(lctx, u_batch, false);
+            lctx.n_uniq_pos = 0;
             ckpt.conv_offset = -1;
             if (gf == nullptr) {
                 return GGML_STATUS_FAILED;
@@ -9091,7 +9109,7 @@ static int llama_decode_internal(
                                       lctx.mtp_target_ctx != nullptr ? lctx.mtp_target_ctx->kv_self : lctx.kv_self;
                 prev = std::make_unique<llama_context::Prev>(llama_context::Prev{
                         (int)u_batch.all_seq_id, (int)lctx.n_outputs, (int)kv_self_used.n,
-                        (int)u_batch.n_tokens,
+                        (int)u_batch.n_tokens, n_uniq_pos,
                         kv_self_used.save_per_step_ssm, kv_self_used.ckpt.per_step_max_allocated,
                         cparams.mtp_op_type, lctx.mtp_step_idx, lctx.mtp_n_heads,
                         lctx.swa_window_view.w_view,

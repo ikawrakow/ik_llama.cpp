@@ -3,6 +3,8 @@
 #include "unicode.h"
 #include "unicode-data.h"
 
+#include <algorithm>
+
 size_t unicode_fill_from_utf8(std::string* utf8, std::vector<uint32_t>* dst_cpts, std::vector<std::string>* dst_scripts) {
     if (utf8 == nullptr) {
         return 0;

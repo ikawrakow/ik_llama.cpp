@@ -3275,6 +3275,7 @@ struct ggml_compute_state_shared {
     atomic_int current_chunk; // currently processing chunk during mul_mat, shared between all the threads
 
     enum ggml_status ec;
+    bool owns_numa_barrier;
 
 #ifdef GGML_NUMA_SHARD
     // per-node chunk counters for node-owned expert rows (--numa shard), one cache line each
@@ -5203,28 +5204,26 @@ static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared) 
     }
 }
 
-#ifdef GGML_USE_OPENMP
 static void ggml_barrier(struct ggml_compute_state_shared * shared) {
+#ifdef GGML_NUMA_SHARD
+    if (shared->owns_numa_barrier) {
+        ggml_numa_barrier_wait();
+        return;
+    }
+#endif
+#ifdef GGML_USE_OPENMP
     if (shared->n_threads == 1) {
         return;
     }
-    if (shared && shared->n_batch > 32) {
+    if (shared->n_batch > 32) {
         ggml_barrier_impl(shared);
         return;
     }
-    if (ggml_numa_barrier(shared->n_threads, shared->n_batch)) {
-        return;
-    }
     #pragma omp barrier
-}
 #else
-static void ggml_barrier(struct ggml_compute_state_shared * shared) {
-    if (ggml_numa_barrier(shared->n_threads, shared->n_batch)) {
-        return;
-    }
     ggml_barrier_impl(shared);
-}
 #endif
+}
 
 // TODO: make this somehow automatically executed
 //       some sort of "sentry" mechanism
@@ -25482,7 +25481,7 @@ static void ggml_compute_forward_flash_attn_back_f32(
 
                 // softmax
                 // exclude known -INF S[..] values from max and loop
-                // dont forget to set their SM values to zero
+                // don't forget to set their SM values to zero
                 {
                     float max = -INFINITY;
                     ggml_vec_max_f32(masked_begin, &max, S);
@@ -25809,7 +25808,7 @@ static int ggml_compute_forward_ssm_conv_f32(
 
 // Mamba-2 layout: s = conv_x {d_conv - 1 + n_t, d_inner, n_s}, c = conv1d.weight.
 // Ported from upstream llama.cpp (ggml/src/ggml-cpu/ops.cpp).
-// Now also used for the Inkling2 convolutiuon with delta
+// Now also used for the Inkling2 convolution with delta
 static int ggml_compute_forward_ssm_conv_m2_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst, int node, const struct ggml_cgraph * cgraph) {
@@ -31239,7 +31238,6 @@ static void set_numa_thread_affinity(int thread_n, int n_threads) {
         case GGML_NUMA_STRATEGY_SHARD:
             // block split, as ggml_numa_node_for_thread() for data access
             node_num = ggml_numa_node_for_thread(thread_n, n_threads);
-            ggml_numa_set_thread_node(node_num);
             break;
         case GGML_NUMA_STRATEGY_NUMACTL:
             // use the cpuset that numactl gave us
@@ -31844,6 +31842,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
     set_numa_thread_affinity(state->ith, state->shared->n_threads);
     set_cpu_thread_affinity(cplan, state->ith); // explicit affinity takes precedence over NUMA
+    if (state->shared->owns_numa_barrier) {
+        ggml_numa_set_thread_node(ggml_numa_node_for_thread(state->ith, state->shared->n_threads));
+    }
 
     struct ggml_compute_params params = {
         /*.ith   =*/ state->ith,
@@ -31923,6 +31924,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
         /*.ec                      =*/ GGML_STATUS_SUCCESS,
+        /*.owns_numa_barrier       =*/ false,
 #ifdef GGML_NUMA_SHARD
         /*.node_chunk              =*/ {{ 0 }},
 #endif
@@ -31946,7 +31948,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
                 n_threads = omp_get_num_threads();
                 state_shared.n_threads = n_threads;
                 // the implicit barrier at the end of this 'single' publishes the NUMA barrier setup to all workers
-                ggml_numa_barrier_setup(n_threads);
+                state_shared.owns_numa_barrier = ggml_numa_barrier_try_acquire(n_threads, state_shared.n_batch);
             }
 
             struct ggml_compute_state worker = {
@@ -31979,7 +31981,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             .shared = &state_shared,
         };
     }
-    ggml_numa_barrier_setup(n_threads);
+    state_shared.owns_numa_barrier = ggml_numa_barrier_try_acquire(n_threads, state_shared.n_batch);
 
     // create thread pool
     for (int j = 1; j < n_threads; ++j) {
@@ -32001,6 +32003,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
 #endif
 
+    if (state_shared.owns_numa_barrier) {
+        ggml_numa_barrier_release();
+    }
+
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();
 
@@ -32020,8 +32026,7 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
         return false;
     }
     // --numa shard: each node's threads copy that node's share of every range
-    const bool shard   = ggml_numa_shard_active();
-    const int  n_nodes = shard ? ggml_numa_node_count() : 1;
+    const bool shard = ggml_numa_shard_active();
 #if defined(__gnu_linux__)
     cpu_set_t saved_affinity;
     const bool restore_affinity = pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
@@ -32030,6 +32035,10 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
     {
         const int ith = omp_get_thread_num();
         const int nth = omp_get_num_threads();
+        // OpenMP may give fewer workers than asked (one in a serialized nested region): split by node only
+        // when the actual team covers both nodes, else the team copies every range itself
+        const bool split   = shard && nth > 1;
+        const int  n_nodes = split ? ggml_numa_node_count() : 1;
         set_numa_thread_affinity(ith, nth);
 #if defined(__gnu_linux__)
         if (g_hc_n_aff > 0) {
@@ -32043,10 +32052,10 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
         }
 #endif
         // this thread's node and its rank among that node's threads (block split, as in compute)
-        const int node = shard ? ggml_numa_node_for_thread(ith, nth) : 0;
+        const int node = split ? ggml_numa_node_for_thread(ith, nth) : 0;
         int first = 0, cnt = 0;
         for (int t = 0; t < nth; ++t) {
-            const int tn = shard ? ggml_numa_node_for_thread(t, nth) : 0;
+            const int tn = split ? ggml_numa_node_for_thread(t, nth) : 0;
             if (tn == node) { if (cnt == 0) first = t; ++cnt; }
         }
         const int r = ith - first;

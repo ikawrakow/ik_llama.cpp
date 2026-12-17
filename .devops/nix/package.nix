@@ -119,7 +119,7 @@ effectiveStdenv.mkDerivation (
         in
         noneOf [
           (lib.hasSuffix ".nix" name) # Ignore *.nix files when computing outPaths
-          (lib.hasSuffix ".md" name) # Ignore *.md changes whe computing outPaths
+          (lib.hasSuffix ".md" name) # Ignore *.md changes when computing outPaths
           (lib.hasPrefix "." baseName) # Skip hidden files and directories
           (baseName == "flake.lock")
         ];
@@ -136,7 +136,7 @@ effectiveStdenv.mkDerivation (
     # With PR#6015 https://github.com/ggerganov/llama.cpp/pull/6015,
     # `default.metallib` may be compiled with Metal compiler from XCode
     # and we need to escape sandbox on MacOS to access Metal compiler.
-    # `xcrun` is used find the path of the Metal compiler, which is varible
+    # `xcrun` is used to find the path of the Metal compiler, which is variable
     # and not on $PATH
     # see https://github.com/ggerganov/llama.cpp/pull/6118 for discussion
     __noChroot = effectiveStdenv.isDarwin && useMetalKit && precompileMetalShaders;

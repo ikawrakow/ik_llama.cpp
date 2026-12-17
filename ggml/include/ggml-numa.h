@@ -23,10 +23,6 @@ GGML_API int      ggml_numa_node_count(void);                  // number of NUMA
 GGML_API bool     ggml_numa_shard_active(void);                // strategy SHARD on two nodes
 GGML_API int      ggml_numa_node_for_thread(int ith, int nth); // block split of threads across nodes
 
-// --numa shard huge-page policy for CPU buffers: huge = true asks for huge pages on the whole 2 MiB blocks of
-// [ptr, ptr + size) (MADV_HUGEPAGE), false refuses them on its whole pages (MADV_NOHUGEPAGE). Call before the
-// range is populated. No-op without --numa shard or outside Linux.
-GGML_API void     ggml_numa_advise_huge_pages(void * ptr, size_t size, bool huge);
 // memory bound to a NUMA node (mmap + mbind)
 GGML_API void *   ggml_numa_alloc(size_t size, int node);
 // address space only: the whole range is PROT_NONE (no commit charge); the caller makes the parts it
@@ -47,16 +43,15 @@ GGML_API int      ggml_numa_query_pages(void * const * pages, size_t n, int * st
 // attach/detach per-node copies of a tensor's data; node_data has ggml_numa_node_count() entries
 GGML_API void     ggml_numa_tensor_set_copies(struct ggml_tensor * tensor, void * const * node_data);
 GGML_API void     ggml_numa_tensor_clear_copies(struct ggml_tensor * tensor);
-// a node's copy of a (possibly view) tensor's data, or tensor->data when it has none
-GGML_API void *   ggml_numa_tensor_node_data(const struct ggml_tensor * tensor, int node);
 // mark a weight with copies as sharded: unit = rows of one ownership unit (the tensor's rows, or one half of a
 // merged gate/up expert tensor); its views inherit it. 0 = not sharded.
 GGML_API void     ggml_numa_tensor_set_shard_unit(struct ggml_tensor * tensor, int64_t unit);
-GGML_API int64_t  ggml_numa_tensor_shard_unit(const struct ggml_tensor * tensor);
 // node 0 owns rows [0, B) of a sharded weight, node 1 the rest: B = rows/2 rounded down to 16
 GGML_API int64_t  ggml_numa_owner_boundary(int64_t rows);
 // copy node 0's data to the other nodes' copies after a write outside the graph (state restore, K-shift, clear)
 GGML_API void     ggml_numa_tensor_resync(struct ggml_tensor * tensor);
+// the same for bytes [offset, offset + size) only (SWA compaction)
+GGML_API void     ggml_numa_tensor_resync_range(struct ggml_tensor * tensor, size_t offset, size_t size);
 
 #ifdef __cplusplus
 }

@@ -218,6 +218,11 @@ install(
         WORLD_EXECUTE
     DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# GGML_NUMA_SHARD changes the layout of struct ggml_tensor: consumers must build with the same definition
+set(LLAMA_PC_CFLAGS "")
+if (GGML_NUMA_SHARD)
+    set(LLAMA_PC_CFLAGS " -DGGML_NUMA_SHARD")
+endif()
 configure_file(cmake/llama.pc.in
         "${CMAKE_CURRENT_BINARY_DIR}/llama.pc"
         @ONLY)

@@ -8,6 +8,7 @@
 #ifdef GGML_NUMA_SHARD
 #include "ggml-numa-impl.h"
 #include "ggml-impl.h"
+#include "ggml-backend.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -343,14 +344,51 @@ void ggml_numa_tensor_set_copies(struct ggml_tensor * tensor, void * const * nod
     }
 }
 
-void * ggml_numa_tensor_node_data(const struct ggml_tensor * tensor, int node) {
-    GGML_ASSERT(tensor && node >= 0 && node < GGML_NUMA_MAX_NODES);
-    return ggml_numa_tensor_data(tensor, node);
-}
-
 void ggml_numa_tensor_set_shard_unit(struct ggml_tensor * tensor, int64_t unit) {
     GGML_ASSERT(tensor && !tensor->view_src && tensor->data_numa && unit >= 0);
     ((struct ggml_numa_copies *) tensor->data_numa)->shard_unit = unit;
+}
+
+bool ggml_numa_any_sharded(struct ggml_tensor * const * tensors, int n) {
+    for (int i = 0; i < n; ++i) {
+        if (ggml_numa_tensor_shard_unit(tensors[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Sharded originals have inaccessible pages. Upload directly from the persistent node
+// copies, using the contiguous parent's ownership units even for strided gate/up views.
+bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor * dst,
+        const struct ggml_tensor * src, size_t offset, size_t size) {
+    const struct ggml_tensor * base = src;
+    size_t view = 0;
+    while (!base->data_numa && base->view_src) {
+        view += base->view_offs;
+        base = base->view_src;
+    }
+    const struct ggml_numa_copies * copies = (const struct ggml_numa_copies *) base->data_numa;
+    if (!copies || !copies->shard_unit) {
+        return false;
+    }
+    GGML_ASSERT(copies->data[0] && copies->data[1]);
+    const size_t unit = (size_t) copies->shard_unit * base->nb[1];
+    const size_t boundary = (size_t) ggml_numa_owner_boundary(copies->shard_unit) * base->nb[1];
+    // The final expert stride can extend beyond the end of a gate/up view.
+    const size_t bytes = ggml_nbytes(src);
+    GGML_ASSERT(offset <= bytes);
+    size = MIN(size, bytes - offset);
+    while (size) {
+        const size_t pos = (view + offset) % unit;
+        const int node = pos < boundary ? 0 : 1;
+        const size_t chunk = MIN(size, (node == 0 ? boundary : unit) - pos);
+        const char * data = (const char *) copies->data[node] + view + offset;
+        ggml_backend_tensor_set_async(backend, dst, data, offset, chunk);
+        offset += chunk;
+        size -= chunk;
+    }
+    return true;
 }
 
 void ggml_numa_tensor_clear_copies(struct ggml_tensor * tensor) {
@@ -363,16 +401,24 @@ void ggml_numa_tensor_clear_copies(struct ggml_tensor * tensor) {
 // Copy node 0's data to the other nodes' copies of a fully copied tensor after a write that bypassed the graph
 // copy replication (state restore, K-shift, cache clear). No-op for a tensor without copies.
 void ggml_numa_tensor_resync(struct ggml_tensor * tensor) {
-    if (!tensor || !tensor->data_numa) {
+    if (!tensor) {
+        return;
+    }
+    ggml_numa_tensor_resync_range(tensor, 0, ggml_nbytes(tensor));
+}
+
+void ggml_numa_tensor_resync_range(struct ggml_tensor * tensor, size_t offset, size_t size) {
+    if (!tensor || !tensor->data_numa || size == 0) {
         return;
     }
     struct ggml_numa_copies * m = (struct ggml_numa_copies *) tensor->data_numa;
     if (m->shard_unit) GGML_ABORT("NUMA shard: resync of sharded weight %s", tensor->name);   // whole-tensor copy
-    const int    nodes  = ggml_numa_node_count();
     const size_t nbytes = ggml_nbytes(tensor);
+    GGML_ASSERT(offset <= nbytes && size <= nbytes - offset);
+    const int nodes = ggml_numa_node_count();
     for (int n = 1; n < nodes; ++n) { // node 0 aliases tensor->data
         if (m->data[n] && m->data[n] != tensor->data) {
-            memcpy(m->data[n], tensor->data, nbytes);
+            memcpy((char *) m->data[n] + offset, (const char *) tensor->data + offset, size);
         }
     }
 }
@@ -571,9 +617,9 @@ static struct {
     atomic_int global_release;
     int node_nth[GGML_NUMA_MAX_NODES];
     int n_leaders;
-    int active;
 } g_numa_barrier;
 
+static atomic_flag g_numa_barrier_in_use = ATOMIC_FLAG_INIT;
 static __thread int tl_numa_node = 0; // this thread's NUMA node (ggml_numa_set_thread_node)
 
 static inline void ggml_numa_spin_pause(void) {
@@ -584,7 +630,7 @@ static inline void ggml_numa_spin_pause(void) {
 #endif
 }
 
-static void ggml_numa_hier_barrier(void) {
+void ggml_numa_barrier_wait(void) {
     const int node     = tl_numa_node;
     const int node_nth = g_numa_barrier.node_nth[node];
 
@@ -624,11 +670,17 @@ void ggml_numa_set_thread_node(int node) {
     tl_numa_node = node;
 }
 
-// Configure the barrier for a graph's team before the workers start.
-void ggml_numa_barrier_setup(int n_threads) {
-    if (!ggml_numa_shard_active() || n_threads <= 1) {
-        g_numa_barrier.active = 0;
-        return;
+void ggml_numa_barrier_release(void) {
+    atomic_flag_clear_explicit(&g_numa_barrier_in_use, memory_order_release);
+}
+
+bool ggml_numa_barrier_try_acquire(int n_threads, int n_batch) {
+    if (n_threads <= 1 || n_batch > 32 || !ggml_numa_shard_active()) {
+        return false;
+    }
+    // Reuse the node-local allocations exclusively. Overlapping graphs use their own flat barrier.
+    if (atomic_flag_test_and_set_explicit(&g_numa_barrier_in_use, memory_order_acquire)) {
+        return false;
     }
     const int n = ggml_numa_node_count();
     if (g_numa_barrier.node[0] == NULL) {
@@ -641,8 +693,8 @@ void ggml_numa_barrier_setup(int n_threads) {
                     ggml_numa_free(g_numa_barrier.node[j], sizeof(struct ggml_numa_barrier_node));
                     g_numa_barrier.node[j] = NULL;
                 }
-                g_numa_barrier.active = 0;
-                return;
+                ggml_numa_barrier_release();
+                return false;
             }
         }
         atomic_store(&g_numa_barrier.global_arrive, 0);
@@ -659,21 +711,14 @@ void ggml_numa_barrier_setup(int n_threads) {
         }
     }
     g_numa_barrier.n_leaders = leaders;
-    g_numa_barrier.active = 1;
-}
-
-bool ggml_numa_barrier(int n_threads, int n_batch) {
-    if (!g_numa_barrier.active || n_threads <= 1 || n_batch > 32) {
-        return false;
-    }
-    ggml_numa_hier_barrier();
     return true;
 }
 
 #else
 
-bool ggml_numa_barrier(int n_threads, int n_batch) { UNUSED(n_threads); UNUSED(n_batch); return false; }
-void ggml_numa_barrier_setup(int n_threads) { UNUSED(n_threads); }
+bool ggml_numa_barrier_try_acquire(int n_threads, int n_batch) { UNUSED(n_threads); UNUSED(n_batch); return false; }
+void ggml_numa_barrier_wait(void) {}
+void ggml_numa_barrier_release(void) {}
 void ggml_numa_set_thread_node(int node) { UNUSED(node); }
 
 #endif // __gnu_linux__
