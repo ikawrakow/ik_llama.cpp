@@ -4271,20 +4271,28 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
             }
         }
         const bool is_lcp = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP;
-        const size_t lcp_cap = std::max<int32_t>(2, params_base.ctx_checkpoints_n);
+        const size_t effective_cap = is_lcp
+            ? std::max<size_t>(2, (size_t)params_base.ctx_checkpoints_n)
+            : (size_t)params_base.ctx_checkpoints_n;
 
-        if (is_lcp && slot.server_cached_prompt.checkpoints.size() >= lcp_cap) {
-            // Keep checkpoint[0] (LCP prefix root) pinned and overwrite the tail checkpoint in-place
+        if (is_lcp && slot.server_cached_prompt.checkpoints.size() >= effective_cap &&
+            !slot.server_cached_prompt.checkpoints.back().prompt_end) {
             auto & cur = slot.server_cached_prompt.checkpoints.back();
             server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
             cur.prompt_end = prompt_end;
             slot.checkpoint_pos = pos_max;
         } else {
-            while (slot.server_cached_prompt.checkpoints.size() >= (size_t)params_base.ctx_checkpoints_n) {
-                // make room for the new checkpoint, if needed
+            while (slot.server_cached_prompt.checkpoints.size() >= effective_cap) {
                 const bool use_variance = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
                                           params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_AUTO;
                 auto it = select_checkpoint_victim(slot.server_cached_prompt.checkpoints, use_variance, false);
+                if (is_lcp && !slot.server_cached_prompt.checkpoints.empty()) {
+                    const size_t n_pinned = (effective_cap >= 3 && slot.server_cached_prompt.checkpoints.size() >= 3) ? 2 : 1;
+                    if (it != slot.server_cached_prompt.checkpoints.end() &&
+                        (size_t)std::distance(slot.server_cached_prompt.checkpoints.begin(), it) < n_pinned) {
+                        it = std::next(slot.server_cached_prompt.checkpoints.begin(), n_pinned);
+                    }
+                }
                 if (it == slot.server_cached_prompt.checkpoints.end()) {
                     break;
                 }
@@ -4302,7 +4310,7 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
         auto & cur = slot.server_cached_prompt.checkpoints.back();
 
         SLT_WRN(slot, "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, took %.2f ms)\n",
-            (int)slot.server_cached_prompt.checkpoints.size(), params_base.ctx_checkpoints_n, cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024,
+            (int)slot.server_cached_prompt.checkpoints.size(), (int)effective_cap, cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024,
             (ggml_time_us() - t_start) / 1000.0);
         enforce_checkpoint_memory(slot, params_base.ctx_checkpoints_n,
             params_base.ctx_checkpoint_ram_live, params_base.ctx_checkpoint_spill_dir,

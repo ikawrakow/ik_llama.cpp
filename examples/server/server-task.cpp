@@ -1141,12 +1141,26 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
             return false;
         }
 
-        it_best->data.clear();
-        it_best->data.shrink_to_fit();
+        if (use_lcp && f_keep_best < min_reusable_fraction && !it_best->checkpoints.empty()) {
+            prompt.tokens = it_best->tokens.clone();
+            prompt.think_tokens = it_best->think_tokens;
+            prompt.n_kept_prompt = it_best->n_kept_prompt;
+            prompt.n_discarded_prompt = it_best->n_discarded_prompt;
+            prompt.data.clear();
+            prompt.checkpoints.clear();
+            for (const auto & ckpt : it_best->checkpoints) {
+                if ((size_t) ckpt.n_tokens <= lcp_best.first) {
+                    prompt.checkpoints.push_back(ckpt);
+                }
+            }
+        } else {
+            it_best->data.clear();
+            it_best->data.shrink_to_fit();
 
-        prompt = std::move(*it_best);
+            prompt = std::move(*it_best);
 
-        states.erase(it_best);
+            states.erase(it_best);
+        }
     }
 
     return true;
