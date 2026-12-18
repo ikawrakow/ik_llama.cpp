@@ -1411,7 +1411,7 @@ bool llama_model_loader::import_f8_e4m3() {
 
 bool llama_model_loader::import_expert_scales() {
     const std::string arch = get_arch_name();
-    if (arch != "inkling2" && arch != "inkling2_loop") {
+    if (arch != "inkling2" && arch != "inkling2_loop" && arch != "minimax-m3") {
         return false;
     }
 
