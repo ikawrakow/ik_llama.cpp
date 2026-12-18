@@ -19,7 +19,7 @@ static ggml_tensor * qwen4exp_grouped_rms(
 
 static bool qwen4exp_has_lora(llama_context & lctx, ggml_tensor * w) {
     for (auto & it : lctx.lora_adapters) {
-        if (it.first->get_weight(w)) return true;
+        if (it.first->get_weight(w) || (w->view_src && it.first->get_weight(w->view_src))) return true;
     }
     return false;
 }
