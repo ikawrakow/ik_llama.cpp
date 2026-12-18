@@ -65,6 +65,7 @@ add_library(llama
             llama-hparams.cpp
             llama-delta-net.h
             llama-delta-net.cpp
+            llama-rma.h
             llama-kda.h
             llama-kda.cpp
             unicode.h
@@ -106,6 +107,7 @@ add_library(llama
             graphs/build_lfm3.cpp
             graphs/build_qwen4exp.cpp
             graphs/build_qwen35.cpp
+            graphs/build_edgerock.cpp
             graphs/build_phi2.cpp
             graphs/build_phi3.cpp
             graphs/build_plamo.cpp

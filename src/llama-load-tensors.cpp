@@ -2959,6 +2959,33 @@ bool create_tensors_helper::create_qwen35_tensors(const LLM_TN & tn) {
             layer.ssm_out        = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_OUT,        "weight", stored), { value_dim, n_embd }, flags);
         }
 
+        if (model.arch == LLM_ARCH_EDGEROCK && !hparams.is_recurrent(i)) {
+            const int64_t n_head_i    = hparams.n_head(i);
+            const int64_t n_head_kv_i = hparams.n_head_kv(i);
+            const int64_t n_embd_head = hparams.n_embd_head_k(i);
+            const int64_t n_q         = n_embd_head * n_head_i;
+            const int64_t n_kv        = n_embd_head * n_head_kv_i;
+            const int64_t writer      = hparams.rma_writer_intermediate;
+            const int64_t rank        = hparams.rma_admission_rank;
+
+            auto & rma = layer.rma;
+            rma.input_norm      = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_INPUT_NORM,       "weight", stored), { n_embd },         flags);
+            rma.q_norm          = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_Q_NORM,           "weight", stored), { n_embd_head },    flags);
+            rma.k_norm          = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_K_NORM,           "weight", stored), { n_embd_head },    flags);
+            rma.q_proj          = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_Q_PROJ,           "weight", stored), { n_embd, n_q },    flags);
+            rma.k_proj          = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_K_PROJ,           "weight", stored), { n_embd, n_kv },   flags);
+            rma.v_proj          = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_V_PROJ,           "weight", stored), { n_embd, n_kv },   flags);
+            rma.o_proj          = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_O_PROJ,           "weight", stored), { n_q, n_embd },    flags);
+            rma.write_gate_proj = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_WRITE_GATE_PROJ,  "weight", stored), { n_embd, writer }, flags);
+            rma.write_up_proj   = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_WRITE_UP_PROJ,    "weight", stored), { n_embd, writer }, flags);
+            rma.write_down_proj = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_WRITE_DOWN_PROJ,  "weight", stored), { writer, n_embd }, flags);
+            rma.admission_down  = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_ADMISSION_DOWN,   "weight", stored), { n_embd, rank },   flags);
+            rma.admission_up    = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_ADMISSION_UP,     "weight", stored), { rank, n_head_kv_i }, flags);
+            rma.read_scale      = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_READ_SCALE,       stored),            { n_head_i },       flags);
+            rma.read_gate_weight = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_READ_GATE_WEIGHT, stored),           { n_embd_head, n_head_i }, flags);
+            rma.read_gate_bias  = create_tensor(ctx_split, tn(LLM_TENSOR_RMA_READ_GATE_BIAS,   stored),            { n_head_i },       flags);
+        }
+
         // 9B and 4B don't have MLP in MTP
         layer.ffn_gate = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE, "weight", stored), { n_embd, n_ff }, flags | mtp_opt);
         layer.ffn_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN, "weight", stored), { n_ff, n_embd }, flags | mtp_opt);
@@ -7392,6 +7419,7 @@ bool create_tensors_helper::create_tensors() {
         case LLM_ARCH_QWEN35MOE:
             use_mmap_buffer = create_qwen35moe_tensors(tn); break;
         case LLM_ARCH_QWEN35:
+        case LLM_ARCH_EDGEROCK:
             use_mmap_buffer = create_qwen35_tensors(tn); break;
         case LLM_ARCH_SENSENOVA_LOOP:
             use_mmap_buffer = create_qwen35_tensors(tn); break;

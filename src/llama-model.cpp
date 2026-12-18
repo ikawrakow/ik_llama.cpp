@@ -32,6 +32,58 @@ static std::map<llm_tensor, std::string> hunyuan_family_tensor_names() {
     };
 }
 
+static std::map<llm_tensor, std::string> qwen35_tensor_names() {
+    return {
+        { LLM_TENSOR_TOKEN_EMBD,             "token_embd" },
+        { LLM_TENSOR_OUTPUT_NORM,            "output_norm" },
+        { LLM_TENSOR_OUTPUT,                 "output" },
+        { LLM_TENSOR_ATTN_NORM,              "blk.%d.attn_norm" },
+        { LLM_TENSOR_ATTN_POST_NORM,         "blk.%d.post_attention_norm" },
+        { LLM_TENSOR_ATTN_Q,                 "blk.%d.attn_q" },
+        { LLM_TENSOR_ATTN_Q_NORM,            "blk.%d.attn_q_norm" },
+        { LLM_TENSOR_ATTN_K,                 "blk.%d.attn_k" },
+        { LLM_TENSOR_ATTN_K_NORM,            "blk.%d.attn_k_norm" },
+        { LLM_TENSOR_ATTN_V,                 "blk.%d.attn_v" },
+        { LLM_TENSOR_ATTN_OUT,               "blk.%d.attn_output" },
+        { LLM_TENSOR_ATTN_QKV,               "blk.%d.attn_qkv" },
+        { LLM_TENSOR_ATTN_GATE,              "blk.%d.attn_gate" },
+        { LLM_TENSOR_SSM_CONV1D,             "blk.%d.ssm_conv1d" },
+        { LLM_TENSOR_SSM_DT,                 "blk.%d.ssm_dt" },
+        { LLM_TENSOR_SSM_A_NOSCAN,           "blk.%d.ssm_a" },
+        { LLM_TENSOR_SSM_BETA,               "blk.%d.ssm_beta" },
+        { LLM_TENSOR_SSM_ALPHA,              "blk.%d.ssm_alpha" },
+        { LLM_TENSOR_SSM_NORM,               "blk.%d.ssm_norm" },
+        { LLM_TENSOR_SSM_OUT,                "blk.%d.ssm_out" },
+        { LLM_TENSOR_FFN_GATE,               "blk.%d.ffn_gate" },
+        { LLM_TENSOR_FFN_DOWN,               "blk.%d.ffn_down" },
+        { LLM_TENSOR_FFN_UP,                 "blk.%d.ffn_up" },
+        { LLM_TENSOR_NEXTN_EH_PROJ,          "blk.%d.nextn.eh_proj" },
+        { LLM_TENSOR_NEXTN_ENORM,            "blk.%d.nextn.enorm" },
+        { LLM_TENSOR_NEXTN_HNORM,            "blk.%d.nextn.hnorm" },
+        { LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "blk.%d.nextn.shared_head_norm" },
+    };
+}
+
+static std::map<llm_tensor, std::string> edgerock_tensor_names() {
+    auto names = qwen35_tensor_names();
+    names[LLM_TENSOR_RMA_INPUT_NORM]       = "blk.%d.memory.input_norm";
+    names[LLM_TENSOR_RMA_Q_NORM]           = "blk.%d.memory.q_norm";
+    names[LLM_TENSOR_RMA_K_NORM]           = "blk.%d.memory.k_norm";
+    names[LLM_TENSOR_RMA_Q_PROJ]           = "blk.%d.memory.q_proj";
+    names[LLM_TENSOR_RMA_K_PROJ]           = "blk.%d.memory.k_proj";
+    names[LLM_TENSOR_RMA_V_PROJ]           = "blk.%d.memory.v_proj";
+    names[LLM_TENSOR_RMA_O_PROJ]           = "blk.%d.memory.o_proj";
+    names[LLM_TENSOR_RMA_WRITE_GATE_PROJ]  = "blk.%d.memory.write_gate_proj";
+    names[LLM_TENSOR_RMA_WRITE_UP_PROJ]    = "blk.%d.memory.write_up_proj";
+    names[LLM_TENSOR_RMA_WRITE_DOWN_PROJ]  = "blk.%d.memory.write_down_proj";
+    names[LLM_TENSOR_RMA_ADMISSION_DOWN]   = "blk.%d.memory.admission_down";
+    names[LLM_TENSOR_RMA_ADMISSION_UP]     = "blk.%d.memory.admission_up";
+    names[LLM_TENSOR_RMA_READ_SCALE]       = "blk.%d.memory.read_scale";
+    names[LLM_TENSOR_RMA_READ_GATE_WEIGHT] = "blk.%d.memory.read_gate_weight";
+    names[LLM_TENSOR_RMA_READ_GATE_BIAS]   = "blk.%d.memory.read_gate_bias";
+    return names;
+}
+
 static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NAMES = {
     {
         LLM_ARCH_LLAMA,
@@ -930,38 +982,8 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
             { LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "blk.%d.nextn.shared_head_norm" },
         },
     },
-    {
-        LLM_ARCH_QWEN35,
-        {
-            { LLM_TENSOR_TOKEN_EMBD,             "token_embd" },
-            { LLM_TENSOR_OUTPUT_NORM,            "output_norm" },
-            { LLM_TENSOR_OUTPUT,                 "output" },
-            { LLM_TENSOR_ATTN_NORM,              "blk.%d.attn_norm" },
-            { LLM_TENSOR_ATTN_POST_NORM,         "blk.%d.post_attention_norm" },
-            { LLM_TENSOR_ATTN_Q,                 "blk.%d.attn_q" },
-            { LLM_TENSOR_ATTN_Q_NORM,            "blk.%d.attn_q_norm" },
-            { LLM_TENSOR_ATTN_K,                 "blk.%d.attn_k" },
-            { LLM_TENSOR_ATTN_K_NORM,            "blk.%d.attn_k_norm" },
-            { LLM_TENSOR_ATTN_V,                 "blk.%d.attn_v" },
-            { LLM_TENSOR_ATTN_OUT,               "blk.%d.attn_output" },
-            { LLM_TENSOR_ATTN_QKV,               "blk.%d.attn_qkv" },
-            { LLM_TENSOR_ATTN_GATE,              "blk.%d.attn_gate" },
-            { LLM_TENSOR_SSM_CONV1D,             "blk.%d.ssm_conv1d" },
-            { LLM_TENSOR_SSM_DT,                 "blk.%d.ssm_dt" },
-            { LLM_TENSOR_SSM_A_NOSCAN,           "blk.%d.ssm_a" },
-            { LLM_TENSOR_SSM_BETA,               "blk.%d.ssm_beta" },
-            { LLM_TENSOR_SSM_ALPHA,              "blk.%d.ssm_alpha" },
-            { LLM_TENSOR_SSM_NORM,               "blk.%d.ssm_norm" },
-            { LLM_TENSOR_SSM_OUT,                "blk.%d.ssm_out" },
-            { LLM_TENSOR_FFN_GATE,               "blk.%d.ffn_gate" },
-            { LLM_TENSOR_FFN_DOWN,               "blk.%d.ffn_down" },
-            { LLM_TENSOR_FFN_UP,                 "blk.%d.ffn_up" },
-            { LLM_TENSOR_NEXTN_EH_PROJ,          "blk.%d.nextn.eh_proj" },
-            { LLM_TENSOR_NEXTN_ENORM,            "blk.%d.nextn.enorm" },
-            { LLM_TENSOR_NEXTN_HNORM,            "blk.%d.nextn.hnorm" },
-            { LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "blk.%d.nextn.shared_head_norm" },
-        },
-    },
+    { LLM_ARCH_QWEN35,    qwen35_tensor_names() },
+    { LLM_ARCH_EDGEROCK,  edgerock_tensor_names() },
     {
         LLM_ARCH_SENSENOVA_LOOP,
         {

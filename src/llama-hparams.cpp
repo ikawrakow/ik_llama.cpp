@@ -1351,6 +1351,7 @@ void llm_load_hparams(
                 }
             } break;
         case LLM_ARCH_QWEN35:
+        case LLM_ARCH_EDGEROCK:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
                 ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
@@ -1402,6 +1403,26 @@ void llm_load_hparams(
                 ml.get_key(LLM_KV_NUM_LOOPS, loops, false);
                 if (loops > 1) {
                     throw std::runtime_error("qwen35: looped GGUFs must use the sensenova_loop architecture");
+                }
+
+                if (model.arch == LLM_ARCH_EDGEROCK) {
+                    // RMA parameters.
+                    ml.get_key("edgerock.attention.window",          hparams.n_swa);
+                    ml.get_key("edgerock.memory.capacity",           hparams.rma_capacity);
+                    ml.get_key("edgerock.memory.commit_chunk",       hparams.rma_commit_chunk);
+                    ml.get_key("edgerock.memory.admission_rank",     hparams.rma_admission_rank);
+                    ml.get_key("edgerock.memory.writer_intermediate", hparams.rma_writer_intermediate);
+
+                    if (hparams.rma_capacity == 0 || hparams.rma_commit_chunk == 0 ||
+                        hparams.rma_admission_rank == 0 || hparams.rma_writer_intermediate == 0) {
+                        throw std::runtime_error("edgerock: invalid or missing RMA hyperparameters");
+                    }
+
+                    // Full-attention layers are SWA; linear layers are recurrent.
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.swa_layers[i] = hparams.recurrent_layer_arr[i] ? 0 : 1;
+                    }
+                    hparams.n_swa_pattern = 1;
                 }
             } break;
         case LLM_ARCH_SENSENOVA_LOOP:

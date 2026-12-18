@@ -49,6 +49,11 @@ struct llama_hparams {
     uint32_t n_rot_swa;
     uint32_t n_swa = 0; // sliding window attention (SWA)
     uint32_t n_swa_pattern = 1; // by default, all layers use non-sliding-window attention
+    // RMA anchor-bank parameters
+    uint32_t rma_capacity = 0;
+    uint32_t rma_commit_chunk = 0;
+    uint32_t rma_admission_rank = 0;
+    uint32_t rma_writer_intermediate = 0;
     bool     swa_full_non_causal = false; // DSV4 vision: in a non-causal (image) span, window only clips older tokens
     uint32_t n_embd_head_k_full; // dimension of keys (d_k). d_q is assumed to be the same, but there are n_head q heads, and only n_head_kv k-v heads
     uint32_t n_embd_head_v_full; // dimension of values (d_v) aka n_embd_head
@@ -333,6 +338,10 @@ struct llama_hparams {
         if (this->n_layer       != other.n_layer)       return true;
         if (this->n_rot         != other.n_rot)         return true;
         if (this->n_swa         != other.n_swa)         return true;
+        if (this->rma_capacity            != other.rma_capacity)            return true;
+        if (this->rma_commit_chunk        != other.rma_commit_chunk)        return true;
+        if (this->rma_admission_rank      != other.rma_admission_rank)      return true;
+        if (this->rma_writer_intermediate != other.rma_writer_intermediate) return true;
         if (this->n_swa_pattern != other.n_swa_pattern) return false;
         if (this->n_embd_head_k_full != other.n_embd_head_k_full) return true;
         if (this->n_embd_head_v_full != other.n_embd_head_v_full) return true;
@@ -569,6 +578,10 @@ struct llama_hparams {
 
     bool is_recurrent(uint32_t il) const {
         return il < n_layer ? recurrent_layer_arr[il] : false;
+    }
+
+    bool has_rma() const {
+        return rma_capacity > 0;
     }
 
     // per-layer expert settings: prefer the array when present

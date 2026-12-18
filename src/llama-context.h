@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-impl.h"
+#include "llama-rma.h"
 #include "llama-cparams.h"
 #include "llama-sampling.h"
 
@@ -95,6 +96,11 @@ struct llama_kv_cache {
     // seq ops and generic serialization skip it, the openPangu state layouts carry it instead.
     bool s_l_position_strict = false;
     bool s_l_direct_seq_cp = false;
+
+    // RMA: host-resident anchor banks plus persistent graph op descriptors.
+    bool rma = false;
+    llama_rma_cache rma_cache;
+    std::vector<llama_rma_op> rma_ops;
 
     // standard Mamba-2 (Nemotron-H): the rolling conv window in k_l is keyed by absolute position,
     // so a cell shift would corrupt it. Set when such a cache is created.
@@ -769,6 +775,7 @@ struct llama_context {
     struct ggml_tensor * inp_s_mask;      // F32 [1, n_kv]
     struct ggml_tensor * inp_s_seq;       // I32 [n_kv, n_batch]
     struct ggml_tensor * inp_s_seq_qnext; // I32 [1, n_batch]
+    struct ggml_tensor * inp_rma_metadata = nullptr; // F32 [n_seq_max + 2, n_batch]
     struct ggml_tensor * inp_ssm_ids;     // I32 [n_seqs] — ssm_scan source state ids (Mamba-2 / Nemotron-H)
     struct ggml_tensor * inp_pos_q = nullptr;
     struct ggml_tensor * inp_pos_k = nullptr;

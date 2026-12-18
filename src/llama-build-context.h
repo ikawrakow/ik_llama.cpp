@@ -335,6 +335,9 @@ struct llm_build_context {
     ggml_cgraph * build_qwen35moe();
 
     ggml_cgraph * build_qwen35();
+    ggml_cgraph * build_edgerock();
+
+    ggml_tensor * build_rma_layer(ggml_tensor * residual, ggml_tensor * inp_pos, int il, ggml_tensor * metadata, ggml_tensor * out_ids);
 
     ggml_cgraph * build_phi2();
 

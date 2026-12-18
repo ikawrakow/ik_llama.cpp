@@ -1354,6 +1354,28 @@ static bool llama_kv_cache_init(
     // TODO: find a nicer way to add other recurrent model architectures
     cache.recurrent = llm_arch_is_recurrent(model.arch);
     cache.hybrid = llm_arch_is_hybrid(model.arch);
+    cache.rma = hparams.has_rma();
+    if (cache.rma) {
+        cache.rma_ops.resize(n_layer);
+        for (int64_t il = 0; il < n_layer; ++il) {
+            if (hparams.is_recurrent(il)) {
+                continue;
+            }
+            auto & op = cache.rma_ops[il];
+            op.cache    = &cache.rma_cache;
+            op.layer    = int32_t(il);
+            op.groups   = int32_t(hparams.n_head_kv(il));
+            op.heads    = int32_t(hparams.n_head(il));
+            op.dim      = int32_t(hparams.n_embd_head_v(il));
+            op.capacity = int32_t(hparams.rma_capacity);
+            op.chunk    = int32_t(hparams.rma_commit_chunk);
+            op.other.resize(size_t(op.heads) * op.dim);
+            op.logits.resize(op.heads);
+            for (auto & logits : op.logits) {
+                logits.resize(op.capacity);
+            }
+        }
+    }
     // qwen3next uses hybrid recurrent+attention cache semantics. Keep V rows in
     // standard layout to match the mainline hybrid path when flash attention is off.
     cache.v_trans   = !cache.recurrent && !cparams.flash_attn && !llm_arch_is_hybrid(model.arch);
@@ -2942,6 +2964,9 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
 }
 
 static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
+    if (cache.rma) {
+        cache.rma_cache.clear();
+    }
     for (int32_t i = 0; i < (int32_t) cache.size; ++i) {
         cache.cells[i].pos = -1;
         cache.cells[i].tok = -1;
@@ -2974,6 +2999,34 @@ static bool llama_kv_cache_seq_rm(
 
     if (p0 < 0) p0 = 0;
     if (p1 < 0) p1 = std::numeric_limits<llama_pos>::max();
+
+    if (cache.rma) {
+        // RMA is a sequential history: reject any non-full erase.
+        llama_pos pos_max = -1;
+        for (uint32_t i = 0; i < cache.used_max; ++i) {
+            if (cache.cells[i].pos < 0) {
+                continue;
+            }
+            if (seq_id < 0 || cache.cells[i].has_seq_id(seq_id)) {
+                pos_max = std::max(pos_max, cache.cells[i].pos);
+            }
+        }
+        const bool rma_present = seq_id < 0
+            ? !cache.rma_cache.sequences.empty()
+            : cache.rma_cache.sequences.count(seq_id) > 0;
+        const bool has_data = pos_max >= 0 || rma_present;
+        const bool erase_all = p0 <= 0 && (pos_max < 0 || p1 > pos_max);
+        if (has_data) {
+            if (!erase_all) {
+                return false;
+            }
+            if (seq_id < 0) {
+                cache.rma_cache.clear();
+            } else {
+                cache.rma_cache.erase(seq_id);
+            }
+        }
+    }
 
     // models like Mamba can't have a state partially erased
     if (cache.recurrent) {
@@ -3073,6 +3126,15 @@ static void llama_kv_cache_seq_cp(
     if (p0 < 0) p0 = 0;
     if (p1 < 0) p1 = std::numeric_limits<llama_pos>::max();
 
+    if (cache.rma && seq_id_src != seq_id_dst) {
+        const auto item = cache.rma_cache.sequences.find(seq_id_src);
+        if (item == cache.rma_cache.sequences.end()) {
+            cache.rma_cache.sequences.erase(seq_id_dst);
+        } else {
+            cache.rma_cache.sequences[seq_id_dst] = item->second;
+        }
+    }
+
     if (cache.recurrent) {
         if ((uint32_t) seq_id_dst < cache.size && (uint32_t) seq_id_src < cache.size) {
             seq_id_src = cache.cells[seq_id_src].src;
@@ -3123,6 +3185,15 @@ static void llama_kv_cache_seq_cp(
 static void llama_kv_cache_seq_keep(struct llama_kv_cache & cache, llama_seq_id seq_id) {
     uint32_t new_head = cache.size;
     const bool has_qnext_state = llama_kv_has_qnext_state_storage(cache);
+    if (cache.rma) {
+        for (auto it = cache.rma_cache.sequences.begin(); it != cache.rma_cache.sequences.end();) {
+            if (it->first != seq_id) {
+                it = cache.rma_cache.sequences.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
     for (uint32_t i = 0; i < cache.size; ++i) {
         if (!cache.cells[i].has_seq_id(seq_id)) {
@@ -3155,6 +3226,7 @@ static void llama_kv_cache_seq_add(
     // re-positioned: rope is baked into the cached k_pe rows and the side state is keyed
     // by absolute position. Fail loudly instead of corrupting.
     GGML_ASSERT(!cache.s_l_position_strict && "K-shift/context shift is not supported for this model's position-indexed KV cache");
+    GGML_ASSERT(!cache.rma && "K-shift/context shift is not supported for the RMA state");
     // a recurrent layer keeps an absolute-position history (conv window + SSM state) that a
     // cell shift cannot move; the common/server layers already refuse this, so only the raw C
     // API can get here
@@ -3217,6 +3289,7 @@ static void llama_kv_cache_seq_div(
                           int   d) {
     // see llama_kv_cache_seq_add: position-strict caches cannot be re-positioned
     GGML_ASSERT(!cache.s_l_position_strict && "self-extend/position division is not supported for this model's position-indexed KV cache");
+    GGML_ASSERT(!cache.rma && "self-extend/position division is not supported for the RMA state");
     GGML_ASSERT(!cache.any_compacted() && "self-extend/position division is not supported for a compacted KV cache (--swa-compress)");
 
     if (p0 < 0) p0 = 0;
@@ -6161,7 +6234,7 @@ static bool llm_load_tensors(
     if (!dry_run && model.arch == LLM_ARCH_MINIMAX_M3 && model.dsa) {
         llm_minimaxm3_indexer_to_bf16(model, ml.use_mmap);
     }
-    if ((model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+    if ((model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_EDGEROCK || model.arch == LLM_ARCH_QWEN4EXP ||
                 llm_arch_is_dflash_family(model.arch)) && extra_output_type != GGML_TYPE_COUNT) {
         llm_requantize_output_tensor(model, extra_output_type);
     }
@@ -8137,6 +8210,26 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         for (int64_t j = 0; j < n_tokens; ++j) {
             // qwen3next and openPangu use a single local recurrent state slot.
             data[j] = 0;
+        }
+    }
+
+    if (lctx.inp_rma_metadata) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_rma_metadata->buffer));
+        float * data = (float *) lctx.inp_rma_metadata->data;
+        const int64_t width    = lctx.inp_rma_metadata->ne[0];
+        const int64_t n_tokens = batch.n_tokens;
+
+        const int32_t max_seq = int32_t(width) - 2;
+        for (int64_t j = 0; j < n_tokens; ++j) {
+            float * row = data + j * width;
+            row[0] = (float) batch.pos[j];
+            const int32_t n_seq_raw = batch.n_seq_id ? batch.n_seq_id[j] : 1;
+            const int32_t n_seq = std::min<int32_t>(std::max<int32_t>(n_seq_raw, 0), max_seq);
+            const llama_seq_id * seq_ids = batch.seq_id ? batch.seq_id[j] : &batch.all_seq_id;
+            row[1] = (float) n_seq;
+            for (int32_t s = 0; s < n_seq; ++s) {
+                row[2 + s] = (float) seq_ids[s];
+            }
         }
     }
 
@@ -12056,6 +12149,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_QWEN3VLMOE:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN35:
+        case LLM_ARCH_EDGEROCK:
         case LLM_ARCH_SENSENOVA_LOOP:
         case LLM_ARCH_QWEN4EXP:
             return LLAMA_ROPE_TYPE_IMROPE;
@@ -12597,6 +12691,22 @@ static size_t llama_spec_ckpt_cpu_state_reserve(llama_context * ctx, llama_seq_i
             size += sizeof(uint32_t);
             size += (size_t) s_rows * s_size_row;
         }
+    }
+    if (hparams.has_rma()) {
+        const int32_t g     = int32_t(hparams.n_head_kv());
+        const int32_t d     = int32_t(hparams.n_embd_head_v_full);
+        const int32_t cap   = int32_t(hparams.rma_capacity);
+        const int32_t chunk = int32_t(hparams.rma_commit_chunk);
+        GGML_ASSERT(d > 0 && g > 0 && cap > 0 && chunk > 0);
+        uint32_t n_rma_layers = 0;
+        for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+            if (!hparams.is_recurrent(il)) {
+                ++n_rma_layers;
+            }
+        }
+        const size_t state = llama_rma_state_bytes(g, d, cap, chunk);
+        size += 2 * sizeof(uint32_t) + sizeof(int32_t) + sizeof(uint32_t);
+        size += (size_t) n_rma_layers * (sizeof(int32_t) + state);
     }
     return size;
 }
@@ -13644,6 +13754,10 @@ struct llama_data_write {
                     }
                 }
             }
+        }
+
+        if (hparams.has_rma()) {
+            kv_self.rma_cache.write([&](const void * src, size_t size) { write(src, size); }, seq_id);
         }
     }
 
@@ -14733,6 +14847,22 @@ struct llama_data_read {
             if (dsv4_ver == DSV4_STATE_VER || dsv4_ver == DSV4_STATE_VER_SHARED) {
                 for (uint32_t i = 0; i < cell_count; ++i) {
                     read_to(&kv_self.cells[kv_self.head + i].tok, sizeof(llama_token));
+                }
+            }
+        }
+
+        if (hparams.has_rma()) {
+            llama_rma_cache restored;
+            restored.read([&](size_t size) { return read(size); }, seq_id);
+            if (seq_id < 0) {
+                kv_self.rma_cache = std::move(restored);
+            } else {
+                kv_self.rma_cache.erase(seq_id);
+                for (auto & item : restored.sequences) {
+                    auto & dst = kv_self.rma_cache.sequences[seq_id];
+                    for (auto & layer : item.second) {
+                        dst[layer.first] = std::move(layer.second);
+                    }
                 }
             }
         }
