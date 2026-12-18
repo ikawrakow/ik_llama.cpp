@@ -1,8 +1,9 @@
 # Pascal and Volta GPUs
 
 This page lists what the CUDA backend does on NVIDIA Pascal and Volta GPUs: which kernels run, what falls back
-to the CPU, and what fails. It describes commit `3dbc2c9f8` (2026-10-13). Most of it is about flash attention
-(FA), because that is where these GPUs differ most from newer ones.
+to the CPU, and what fails. Most of it is about flash attention (FA), because that is where these GPUs differ
+most from newer ones. It describes commit `3dbc2c9f8` (2026-10-13) and a later change: on Pascal, FA decode at
+head sizes 64, 128 and 256 uses tile_f32 for the KV cache types that vec_f32 does not support.
 
 ## Quick answer: will my model run on the GPU?
 
@@ -26,7 +27,7 @@ second head size at 128 tokens (default `-mla 3`), so their notes mention batche
 | Llama 3.1, 3.3, Qwen2.5 1.5B and larger, Qwen3, Qwen3 MoE, Mistral-Small-3.x, Mistral-Medium-3.5, Devstral, GLM-4.5-Air, MiniMax-M2, Gemma 2 and 3 27B (128) | GPU † | GPU | GPU | |
 | Gemma 1, Gemma 2 and 3 up to 12B, Qwen3.5, Qwen3.6, Qwen3-Next, Falcon3 (256) | GPU | GPU | GPU † | |
 | Gemma-4 (512 in the global layers, 256 in the others) | GPU | GPU | partly CPU | V100: the global layers, every step |
-| gpt-oss, Llama-3.2-1B, Qwen2.5-0.5B, SmolLM2 (64) | GPU | GPU | GPU | P100, P40 with a q8_0 cache: generation on the CPU |
+| gpt-oss, Llama-3.2-1B, Qwen2.5-0.5B, SmolLM2 (64) | GPU | GPU | GPU | |
 | DeepSeek-V2, V2-Lite, Coder-V2, Kimi-K2.6, K2.7 (MLA: 576/512, 192/128) | partly CPU | partly CPU | partly CPU | P100, P40: prompts. V100: generation, and prompt batches under 128 tokens |
 | GLM-4.7-Flash (MLA: 576/512, 256) | partly CPU † | partly CPU | partly CPU † | P100, P40: prompt batches of 9 to 127 tokens. V100: generation, and prompt batches under 128 tokens |
 | Mistral-Small-4 (MLA: 320/256, 128) | partly CPU † | partly CPU | partly CPU † | generation, and prompt batches under 128 tokens |
@@ -48,7 +49,7 @@ What to do:
   bf16 or f32, the program then stops (see [When FA runs on the CPU](#when-fa-runs-on-the-cpu)). q8_KV crashes
   on these GPUs.
 
-This table describes commit `3dbc2c9f8`.
+This table describes commit `3dbc2c9f8` and the later change named at the top of this page.
 
 ## GPUs
 
@@ -136,16 +137,17 @@ n_q below is the number of query rows in the batch: 1 for single-sequence decode
 
 Pascal, n_q <= 8 (vec_f32, default build):
 
-| Dk/Dv | K/V types that run on the GPU |
+| Dk/Dv | K/V types that run on vec_f32 |
 |---|---|
 | 64 | f16 |
 | 128 | f16, q8_0, q4_0, iq4_nl, and the pairs q8_0/iq4_nl, q6_0/q5_0, q8_0/q6_0 |
 | 256 | f16, q8_0 |
 | 192/128, 576/512 | f16, q8_0 (K and V of the same type) |
 
-Every other type runs FA on the CPU at n_q <= 8, except at head size 512 (below). The tile kernels (n_q > 8 at
-head sizes 64, 128 and 256) and tile_new (head size 512, every n_q) convert K and V to f16 before the launch.
-So f32, f16, bf16, q8_0, q6_0, q5_0, q5_1, q4_0, q4_1 and iq4_nl run on the GPU there, in any pair.
+At n_q <= 8, every other type uses tile_f32 at head sizes 64, 128 and 256, and runs FA on the CPU at 192/128
+and 576/512. The tile kernels (head sizes 64, 128 and 256) and tile_new (head size 512, every n_q) convert K and
+V to f16 before the launch. So f32, f16, bf16, q8_0, q6_0, q5_0, q5_1, q4_0, q4_1 and iq4_nl run on the GPU
+there, in any pair.
 
 Volta: wmma uses the same conversion. At head sizes 64, 96, 128, 256 and 192/128, all of these types run on the
 GPU at every n_q. At 80 and 112 only f32, f16 and bf16 apply, because the quantized blocks are 32 wide. A quantized
@@ -179,9 +181,9 @@ GPU.
 | model | KV cache | P100 | Titan V |
 |---|---|---|---|
 | gpt-oss-20b (head size 64, sinks) | f16 | GPU | GPU |
-| gpt-oss-20b | q8_0 | prompt GPU, decode CPU | GPU |
-| Llama-3.1-8B (head size 128) | q5_0 | prompt GPU, decode CPU, aborts | GPU |
-| Llama-3.1-8B | bf16 | prompt GPU, decode CPU, aborts | prompt GPU, decode CPU, aborts |
+| gpt-oss-20b | q8_0 | GPU | GPU |
+| Llama-3.1-8B (head size 128) | q5_0 | GPU | GPU |
+| Llama-3.1-8B | bf16 | GPU | prompt GPU, decode CPU, aborts |
 | Llama-3.1-8B | `-ctk q8_KV -ctv f16` | crash (SIGSEGV) | crash (SIGSEGV) |
 | DeepSeek-V2-Lite, `-mla 3`, 409-token prompt | f16 | prompt (192/128) CPU, decode (576/512) GPU | prompt GPU, decode CPU |
 | DeepSeek-V2-Lite, `-mla 3`, 43-token prompt | f16 | prompt (576/512) CPU, decode GPU | prompt CPU, decode CPU |
@@ -197,8 +199,8 @@ GPU.
 | FA 512/512 with sinks | all | CPU | tile_new does not accept sinks |
 | FA 320/256 | all | CPU | No kernel accepts it before Turing: vec_f32 accepts only 192/128 and 576/512 with Dk != Dv, tile accepts only Dk = Dv, wmma needs Dk <= 256 |
 | FA 192/192, 32, 40, 72, 88, 160, and 80, 96, 112 on Pascal | all | CPU | No kernel case for these head sizes |
-| FA decode with a quantized KV type not in the vec_f32 list, for example gpt-oss-20b with q8_0 | Pascal | CPU, or abort for q5_0 and q5_1 | No vec_f32 instance |
-| FA decode with a bf16 or f32 KV cache | all | CPU, abort (bf16 K and V run on a CPU with AVX512-BF16) | Pascal: vec_f32 has no bf16 or f32 code. Volta: at n_q = 1 and head size 64, 128 or 256, an unquantized cache is sent to vec_f32 |
+| FA decode at 192/128 and 576/512 with a quantized KV type or pair not in the vec_f32 list | Pascal | CPU, or abort for q5_0 and q5_1 | No vec_f32 instance, and the tile kernels accept only Dk = Dv |
+| FA decode with a bf16 or f32 KV cache | Pascal at 192/128 and 576/512, Volta | CPU, abort (bf16 K and V run on a CPU with AVX512-BF16) | Pascal: vec_f32 has no bf16 or f32 code, and the tile kernels accept only Dk = Dv. Volta: at n_q = 1 and head size 64, 128 or 256, an unquantized cache is sent to vec_f32 |
 | `-ctk q8_KV` | all | crash (SIGSEGV) | CUDA has no f32 -> q8_KV copy, so the K-cache write runs on the CPU into the GPU KV buffer. There is also no q8_KV -> f16 conversion for the FA kernels |
 | FA with softcap at a head size other than 128 or 256 | all | kernel trap, abort | The softcap variants of the kernels are compiled only for head sizes 128 and 256 |
 | FA 192/128 at n_q 2-8 with `GGML_PREC_DEFAULT`: DeepSeek-V2 and Kimi-K2 with `-mla 0`, in a batch or a last prompt ubatch of 2-8 tokens | Volta | wrong output | The 8-column wmma kernel stores the result up to Dk = 192 instead of Dv = 128 and overwrites the next column |
