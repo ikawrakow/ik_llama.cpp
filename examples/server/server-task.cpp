@@ -1080,7 +1080,7 @@ size_t server_prompt_cache::n_tokens() const {
 
 }
 
-bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction) {
+bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction, bool use_lcp) {
     thinking_tokens think_tokens;
     for (auto it = states.begin(); it != states.end(); ++it) {
         think_tokens = it->think_tokens;
@@ -1114,10 +1114,17 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         }
         const auto lcp_cur = tokens.get_common_prefix(ctx, tokens_new_ex);
         const float f_keep_cur = float(lcp_cur.first) / tokens.size();
-        if (f_keep_cur < min_reusable_fraction) {
+        const bool matches_ckpt_root = use_lcp && !it->checkpoints.empty() &&
+            (int64_t) lcp_cur.first >= it->checkpoints.front().n_tokens;
+        if (f_keep_cur < min_reusable_fraction && !matches_ckpt_root) {
             continue;
         }
-        const float sim_cur = tokens.get_tokens_similarity(ctx, tokens_new_ex, it->n_kept_prompt, it->n_discarded_prompt);
+        float sim_cur = tokens.get_tokens_similarity(ctx, tokens_new_ex, it->n_kept_prompt, it->n_discarded_prompt);
+        if (matches_ckpt_root) {
+            // Boost score by matched prefix fraction in new prompt so long cached subagents (e.g. 85k) still match via pinned root checkpoint
+            const float new_prefix_frac = float(lcp_cur.first) / std::max<size_t>(1, tokens_new_ex.size());
+            sim_cur = std::max(sim_cur, new_prefix_frac);
+        }
         if (sim_best < sim_cur) {
             f_keep_best = f_keep_cur;
             sim_best = sim_cur;
