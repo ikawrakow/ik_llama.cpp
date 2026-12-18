@@ -1546,7 +1546,7 @@ void launch_fattn_mma(
             flash_attn_mask_to_KV_min_max<ncols1, false><<<blocks_num_KV_max, block_dim_KV_max, 0, main_stream>>>
                 ((const half2 *) mask->data, KV_min_max.ptr, iter_k, s31, s33);
         }
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     const dim3 block_dim(warp_size, nwarps, 1);
@@ -1573,7 +1573,7 @@ void launch_fattn_mma(
         const int ntiles_KQ = K->ne[1] / KQ_row_granularity; // Max. number of parallel blocks limited by tensor size.
 
         int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+        CUDA_CHECK_OOM(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
 
         // parallel_blocks should be at least large enough to achieve max. occupancy for a single wave:
         parallel_blocks = std::max((nsm * max_blocks_per_sm) / ntiles_total, 1);
@@ -1649,7 +1649,7 @@ void launch_fattn_mma(
         nb21, nb22, nb23,
         KQV->ne[0], KQV->ne[1], KQV->ne[2], KQV->ne[3]
     );
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 
     if (stream_k) {
         if (ntiles_total % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
@@ -1669,7 +1669,7 @@ void launch_fattn_mma(
             <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
             (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
     }
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 template <int D, int ncols1, int ncols2, ggml_type type_KV = GGML_TYPE_F16>

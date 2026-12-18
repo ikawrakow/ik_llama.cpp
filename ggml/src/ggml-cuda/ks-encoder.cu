@@ -334,18 +334,18 @@ size_t ggml_cuda_quantize_ks(int device, ggml_type type, const float * src, void
     float * d_x, * d_w, * d_scales, * d_imatrix = nullptr;
     uint8_t * d_shifted;
     char * d_y;
-    CUDA_CHECK(cudaMalloc(&d_x, chunk*n_per_row*sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_w, chunk*n_per_row*sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_scales, chunk*nb32*sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_shifted, chunk*nb32));
-    CUDA_CHECK(cudaMalloc(&d_y, chunk*row_size));
+    CUDA_CHECK_OOM(cudaMalloc(&d_x, chunk*n_per_row*sizeof(float)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_w, chunk*n_per_row*sizeof(float)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_scales, chunk*nb32*sizeof(float)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_shifted, chunk*nb32));
+    CUDA_CHECK_OOM(cudaMalloc(&d_y, chunk*row_size));
     if (imatrix) {
         d_imatrix = ggml_cuda_quantize_upload(imatrix, nslice*n_per_row);
     }
 
     for (int64_t r0 = 0; r0 < total_rows; r0 += chunk) {
         const int64_t nr = std::min(chunk, total_rows - r0);
-        CUDA_CHECK(cudaMemcpy(d_x, src + r0*n_per_row, nr*n_per_row*sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK_OOM(cudaMemcpy(d_x, src + r0*n_per_row, nr*n_per_row*sizeof(float), cudaMemcpyHostToDevice));
         const int grid_search = nr*n_per_row/QK_K;
         const int grid_rows = (nr + kKsThreads - 1)/kKsThreads;
         if (type == GGML_TYPE_IQ4_KS) {
@@ -358,8 +358,8 @@ size_t ggml_cuda_quantize_ks(int device, ggml_type type, const float * src, void
             k_ks_search<GGML_TYPE_IQ3_KS><<<grid_search, QK_K>>>(d_x, d_imatrix, d_simple, d_w, d_scales, d_shifted, n_per_row, r0, nrows, eps);
             k_iq3ks_finish<<<grid_rows, kKsThreads>>>(d_x, d_w, d_scales, d_shifted, d_index, d_y, nr, n_per_row, row_size, fudge);
         }
-        CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaMemcpy((char *)dst + r0*row_size, d_y, nr*row_size, cudaMemcpyDeviceToHost));
+        CUDA_CHECK_OOM(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaMemcpy((char *)dst + r0*row_size, d_y, nr*row_size, cudaMemcpyDeviceToHost));
     }
 
     CUDA_CHECK(cudaFree(d_x));

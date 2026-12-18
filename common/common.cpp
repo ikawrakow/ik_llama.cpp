@@ -4562,15 +4562,19 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
 
     auto cparams = common_context_params_to_llama(params);
 
+    const int32_t orig_n_batch  = params.n_batch;
+    const int32_t orig_n_ubatch = params.n_ubatch;
     llama_context * lctx = llama_init_from_model(model, cparams);
     if (lctx == NULL) {
         // Retry with smaller batch sizes so the compute buffers need less GPU memory.
-        for (int attempt = 0; attempt < 4 && lctx == NULL; ++attempt) {
-            if (params.n_batch <= 1 && params.n_ubatch <= 1) {
+        for (int attempt = 0; attempt < 128 && lctx == NULL; ++attempt) {
+            const int32_t next_batch  = common_next_batch_size(params.n_batch);
+            const int32_t next_ubatch = common_next_batch_size(params.n_ubatch);
+            if (next_batch == 0 && next_ubatch == 0) {
                 break;
             }
-            params.n_batch  = std::max(1, params.n_batch  / 2);
-            params.n_ubatch = std::max(1, params.n_ubatch / 2);
+            if (next_batch > 0)  params.n_batch  = next_batch;
+            if (next_ubatch > 0) params.n_ubatch = next_ubatch;
             fprintf(stderr, "%s: context creation failed, retrying with n_batch=%d n_ubatch=%d\n",
                     __func__, params.n_batch, params.n_ubatch);
             cparams = common_context_params_to_llama(params);
@@ -4582,6 +4586,7 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
         llama_free_model(model);
         return iparams;
     }
+    llama_set_restore_batch(lctx, orig_n_batch, orig_n_ubatch);
 
     // the affinity itself is applied at context creation
     if (!params.cpu_affinity.empty()) {

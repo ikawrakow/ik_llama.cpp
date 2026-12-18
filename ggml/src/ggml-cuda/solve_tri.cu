@@ -707,7 +707,7 @@ static void solve_tri_f32_cublas(
             ne02, total_batches,
             nb02, nb03, nb2, nb3
         );
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     // Get cuBLAS handle and set stream
@@ -773,8 +773,8 @@ static void solve_tri_f32_cuda(const float * A,
         // Configure extended shared memory for this kernel
         static bool smem_configured_tiled = false;
         if (!smem_configured_tiled) {
-            cudaFuncSetAttribute(solve_tri_f32_256x256_tiled,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+            CUDA_CHECK_OOM(cudaFuncSetAttribute(solve_tri_f32_256x256_tiled,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
             smem_configured_tiled = true;
         }
 
@@ -900,7 +900,7 @@ void ggml_cuda_op_solve_tri(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     if (dst->data != src1->data) {
         const int64_t total_batches = ne02 * ne03;
         const size_t X_size = (size_t) n * (size_t) k * (size_t) total_batches * sizeof(float);
-        CUDA_CHECK(cudaMemcpyAsync(dst->data, src1->data, X_size, cudaMemcpyDeviceToDevice, ctx.stream()));
+        CUDA_CHECK_OOM(cudaMemcpyAsync(dst->data, src1->data, X_size, cudaMemcpyDeviceToDevice, ctx.stream()));
     }
 
     solve_tri_f32_cublas(

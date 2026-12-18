@@ -300,8 +300,8 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             k_concat_very_simple<<<nb, k_block_size, 0, ctx.stream()>>>(nelem, size0/sizeof(float),
                     (const float *)src0->data, (const float *)src1->data, (float *)dst->data);
         } else {
-            CUDA_CHECK(cudaMemcpyAsync((char *)dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync((char *)dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK_OOM(cudaMemcpyAsync((char *)dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK_OOM(cudaMemcpyAsync((char *)dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
         }
         return;
     }

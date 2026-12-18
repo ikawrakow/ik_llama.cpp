@@ -377,7 +377,7 @@ static void indexer_score_cuda(const half2 * q, const ggml_tensor * k, const flo
     } else {
         k_indexer_score<false, mask_t, false><<<grid, block, 0, stream>>>(q, (const char *)k->data, w, m, dst, k->nb[1], nbm, ncols, nrows, nhead, rows_per_block, 1, 1, nkcol);
     }
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 static void indexer_score_bm_cuda(const half2 * q, const ggml_tensor * k, const float * w, const uint32_t * bm,
@@ -393,7 +393,7 @@ static void indexer_score_bm_cuda(const half2 * q, const ggml_tensor * k, const 
     } else {
         k_indexer_score_bm<false><<<grid, block, 0, stream>>>(q, (const char *)k->data, w, bm, dst, k->nb[1], nbm, nrows, nhead, rows_per_block, ntok, nkcol);
     }
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 #if !defined(GGML_USE_MUSA)
@@ -619,7 +619,7 @@ static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * 
 #endif
     if (use_radix_select) {
         k_topk_select<512><<<nrows, 512, P*sizeof(uint64_t), ctx.stream()>>>(score, dst, ncols, n_top_k, P);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         return;
     }
 #endif
@@ -630,9 +630,9 @@ static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * 
     }
 #endif
     argsort_f32_i32_cuda_cub(ctx.pool(), score, sorted, ncols, nrows, GGML_SORT_ORDER_DESC, ctx.stream());
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
     k_copy_topk<<<nrows, 256, 0, ctx.stream()>>>(sorted, dst, ncols, n_top_k);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 static __global__ void k_copy_selected_blocks(int n_top_k_blocks, int r, const int * selected, const int * extra, int * dst, size_t nbm, size_t stride_sel) {
@@ -670,7 +670,7 @@ static void indexer_select_top_k_bm(ggml_backend_cuda_context & ctx, const float
     if (use_radix_select) {
         ggml_cuda_pool_alloc<int> selected(ctx.pool(), n_top_k_blocks*nrows);
         k_topk_select<512><<<nrows, 512, P*sizeof(uint64_t), ctx.stream()>>>(score, selected.get(), nkcols, n_top_k_blocks, P);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         int nbl = (n_top_k_blocks + 1 + k_block_size - 1)/k_block_size;
         dim3 grid = dim3(nbl, nrows, 1);
         k_copy_selected_blocks<<<grid, k_block_size, 0, ctx.stream()>>>(n_top_k_blocks, r, selected.get(), extra, dst, nbm, n_top_k_blocks);
@@ -681,7 +681,7 @@ static void indexer_select_top_k_bm(ggml_backend_cuda_context & ctx, const float
     if (nrows == 1 && nkcols >= 2*n_top_k_blocks) {
         ggml_cuda_pool_alloc<int> selected(ctx.pool(), n_top_k_blocks*nrows);
         cub_topk_select(ctx, nkcols, n_top_k_blocks, score, selected.get());
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         int nbl = (n_top_k_blocks + 1 + k_block_size - 1)/k_block_size;
         dim3 grid = dim3(nbl, nrows, 1);
         k_copy_selected_blocks<<<grid, k_block_size, 0, ctx.stream()>>>(n_top_k_blocks, r, selected.get(), extra, dst, nbm, n_top_k_blocks);
@@ -690,11 +690,11 @@ static void indexer_select_top_k_bm(ggml_backend_cuda_context & ctx, const float
 #endif
     ggml_cuda_pool_alloc<int> selected(ctx.pool(), nkcols*nrows);
     argsort_f32_i32_cuda_cub(ctx.pool(), score, selected.get(), nkcols, nrows, GGML_SORT_ORDER_DESC, ctx.stream());
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
     int nbl = (n_top_k_blocks + 1 + k_block_size - 1)/k_block_size;
     dim3 grid = dim3(nbl, nrows, 1);
     k_copy_selected_blocks<<<grid, k_block_size, 0, ctx.stream()>>>(n_top_k_blocks, r, selected.get(), extra, dst, nbm, nkcols);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 static __global__ void k_indexer_apply_group_keep(float * __restrict__ score, const int * __restrict__ group_ids,
@@ -822,14 +822,14 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         }
         ggml_cuda_pool_alloc<float> group_score(ctx.pool(), int64_t(n_b)*nrows);
         k_indexer_group_max<<<nrows, k_block_size, 0, ctx.stream()>>>(score, group_score.get(), n_kv, n_b, group_size);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         indexer_select_top_k(ctx, group_score.get(), sorted, out, n_b, nrows, dst->ne[0]);
         if (top_k_out) {
             const int nword = (n_b + 31)/32;
             k_indexer_apply_group_keep<<<nrows, k_block_size, nword*sizeof(unsigned int), ctx.stream()>>>(
                     const_cast<float *>(score), out, n_kv, n_b, group_size, (int) dst->ne[0],
                     dst->nb[1]/sizeof(int));
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             int * out2 = (int *)((char *)top_k_out->data + (size_t)first_row*top_k_out->nb[1]);
             indexer_select_top_k(ctx, score, sorted, out2, n_kv, nrows, top_k_out->ne[0]);
         }
@@ -863,7 +863,7 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             auto to_fp16_cuda = ggml_get_to_fp16_cuda(k->type);
             GGML_ASSERT(to_fp16_cuda);
             to_fp16_cuda(k->data, k_f16.get(), k->ne[0]*k->ne[1], 1, ctx.stream());
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             k_data = k_f16.get();
         }
 
@@ -882,7 +882,7 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             int nrows     = last_row - first_row;
 
             to_fp16_cuda((const float *)q->data + q->ne[0]*q->ne[1]*first_row, q_f16.get(), q->ne[0]*q->ne[1]*nrows, 1, ctx.stream());
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
 
             if (use_mma) {
                 auto q_data = (const half2 *)q_f16.get();
@@ -905,7 +905,7 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                 continue;
             }
 
-            CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(ctx.device), CUBLAS_OP_T, CUBLAS_OP_N,
+            CUBLAS_CHECK_OOM(cublasGemmEx(ctx.cublas_handle(ctx.device), CUBLAS_OP_T, CUBLAS_OP_N,
                     k->ne[1], q->ne[1]*nrows, q->ne[0],
                     &alpha, k_data,       CUDA_R_16F, k->ne[0],
                             q_f16.get(),  CUDA_R_16F, q->ne[0],
@@ -935,7 +935,7 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                             (const int *)c->data,
                             score.get(), n_kv, k->ne[1], q->ne[1], m->nb[1]);
                 }
-                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK_OOM(cudaGetLastError());
             } else {
                 int nblocks = (k->ne[1] + k_block_size - 1)/k_block_size;
                 dim3 grid(nrows, nblocks, 1);
@@ -955,7 +955,7 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                             (const half  *)((const char *)m->data + first_row*m->nb[1]),
                             score.get(), k->ne[1], q->ne[1], m->nb[1]);
                 }
-                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK_OOM(cudaGetLastError());
             }
 
             finish_rows(score.get(), sorted.get(), nrows, first_row);
@@ -991,7 +991,7 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     } else {
         k_f32.alloc(k->ne[0]*k->ne[1]);
         ggml_get_to_fp32_cuda(k->type)(k->data, k_f32.get(), k->ne[1]*k->ne[0], 1, ctx.stream());
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         k_data = k_f32.get();
     }
 
@@ -1004,19 +1004,19 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         auto w_data = (const float *)w->data + first*q->ne[1];
         if (ggml_is_quantized(k->type)) {
             quantize_mmq_q8_1_cuda((const float *)q_data, q_converted.get(), q->ne[0], q->ne[1]*nrows, 1, q_padded, k->type, ctx.stream());
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             mmq_args args{(const char *)k->data, q_converted.get(), kq.get(),
                 k->ne[0], k->ne[1], int64_t(k->nb[1]),
                 q_padded, q->ne[1]*nrows, q->ne[1]*nrows, k->ne[1]};
             ggml_cuda_op_mul_mat_q(ctx, k->type, args);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
         } else {
             // I wonder if it makes sense to use CUBLAS. If we did simple dot products we could fuse the
             // relu, mul, sum_rows all in one kernel, avoiding the k*q intermediate result.
             const float alpha = 1.0f;
             const float beta = 0.0f;
             ctx.cublas_handle(ctx.device, ctx.stream());
-            CUBLAS_CHECK(cublasSgemm(ctx.cublas_handle(ctx.device), CUBLAS_OP_T, CUBLAS_OP_N,
+            CUBLAS_CHECK_OOM(cublasSgemm(ctx.cublas_handle(ctx.device), CUBLAS_OP_T, CUBLAS_OP_N,
                     k->ne[1], q->ne[1]*nrows, q->ne[0],
                     &alpha,     k_data,                k_ld,
                        (const float *)q_data, q->ne[0],
@@ -1032,7 +1032,7 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             k_fused_relu_mul_sum_rows<<<nrows, k_block_size, 0, ctx.stream()>>>(kq.get(), w_data, (const half  *)m_data,
                     score.get(), k->ne[1], q->ne[1], m->nb[1]);
         }
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
 
         finish_rows(score.get(), sorted.get(), nrows, first);
     }

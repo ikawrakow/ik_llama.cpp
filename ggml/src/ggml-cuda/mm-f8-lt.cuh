@@ -159,9 +159,9 @@ struct ggml_cuda_f8_lt_context {
 
     explicit ggml_cuda_f8_lt_context(int device) : device(device) {
         ggml_cuda_set_device(device);
-        CUBLAS_CHECK(cublasLtCreate(&handle));
-        CUDA_CHECK(cudaMalloc(&workspace, workspace_size));
-        CUDA_CHECK(cudaMalloc(&max_scale, sizeof(float)));
+        CUBLAS_CHECK_OOM(cublasLtCreate(&handle));
+        CUDA_CHECK_OOM(cudaMalloc(&workspace, workspace_size));
+        CUDA_CHECK_OOM(cudaMalloc(&max_scale, sizeof(float)));
     }
     ~ggml_cuda_f8_lt_context() {
         ggml_cuda_set_device(device);
@@ -175,38 +175,38 @@ struct ggml_cuda_f8_lt_context {
         auto found = plans.find(shape);
         if (found != plans.end()) return *found->second;
         auto p = std::make_unique<plan>();
-        CUBLAS_CHECK(cublasLtMatmulDescCreate(&p->op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        CUBLAS_CHECK_OOM(cublasLtMatmulDescCreate(&p->op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         const cublasOperation_t trans = CUBLAS_OP_T;
         const int8_t fast = 0;
-        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)));
-        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast, sizeof(fast)));
+        CUBLAS_CHECK_OOM(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)));
+        CUBLAS_CHECK_OOM(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast, sizeof(fast)));
 #if CUDART_VERSION >= 12080
         if (fold) {
             const cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
-            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)));
-            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)));
+            CUBLAS_CHECK_OOM(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)));
+            CUBLAS_CHECK_OOM(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)));
         }
 #endif
-        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p->a, CUDA_R_8F_E4M3, k, m, ggml_cuda_f8_row::row_size(k)));
-        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p->b, CUDA_R_8F_E4M3, k, n, k));
-        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p->d, bf16 ? CUDA_R_16BF : CUDA_R_32F, m, n, ldc));
+        CUBLAS_CHECK_OOM(cublasLtMatrixLayoutCreate(&p->a, CUDA_R_8F_E4M3, k, m, ggml_cuda_f8_row::row_size(k)));
+        CUBLAS_CHECK_OOM(cublasLtMatrixLayoutCreate(&p->b, CUDA_R_8F_E4M3, k, n, k));
+        CUBLAS_CHECK_OOM(cublasLtMatrixLayoutCreate(&p->d, bf16 ? CUDA_R_16BF : CUDA_R_32F, m, n, ldc));
         cublasLtMatmulPreference_t preference;
-        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&preference));
-        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        CUBLAS_CHECK_OOM(cublasLtMatmulPreferenceCreate(&preference));
+        CUBLAS_CHECK_OOM(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                 &workspace_size, sizeof(workspace_size)));
         const uint32_t alignment = 16;
         for (auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
                 CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
-            CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(preference, attr, &alignment, sizeof(alignment)));
+            CUBLAS_CHECK_OOM(cublasLtMatmulPreferenceSetAttribute(preference, attr, &alignment, sizeof(alignment)));
         }
         cublasLtMatmulHeuristicResult_t results[32];
         int count = 0, selected = -1;
         auto status = cublasLtMatmulAlgoGetHeuristic(handle, p->op, p->a, p->b, p->d, p->d, preference, 32, results, &count);
-        if (status != CUBLAS_STATUS_NOT_SUPPORTED) CUBLAS_CHECK(status);
+        if (status != CUBLAS_STATUS_NOT_SUPPORTED) CUBLAS_CHECK_OOM(status);
         auto attribute = [](const cublasLtMatmulAlgo_t & algo, cublasLtMatmulAlgoConfigAttributes_t attr) {
             int value;
             size_t size;
-            CUBLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(&algo, attr, &value, sizeof(value), &size));
+            CUBLAS_CHECK_OOM(cublasLtMatmulAlgoConfigGetAttribute(&algo, attr, &value, sizeof(value), &size));
             return value;
         };
         if (status == CUBLAS_STATUS_SUCCESS && count) {
@@ -231,7 +231,7 @@ struct ggml_cuda_f8_lt_context {
         }
         p->supported = selected >= 0;
         if (p->supported) p->algo = results[selected].algo;
-        CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(preference));
+        CUBLAS_CHECK_OOM(cublasLtMatmulPreferenceDestroy(preference));
         return *plans.emplace(shape, std::move(p)).first->second;
     }
     bool matmul(int m, int k, int n, int ldc, const char * weight, const uint8_t * activation, void * output, cudaStream_t stream,
@@ -243,8 +243,8 @@ struct ggml_cuda_f8_lt_context {
         if (scale) {
             const float * row = max_scale;
             f8_lt_max_scale<<<1,256,0,stream>>>(weight,max_scale,m,k);
-            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &row, sizeof(row)));
-            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale, sizeof(scale)));
+            CUBLAS_CHECK_OOM(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &row, sizeof(row)));
+            CUBLAS_CHECK_OOM(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale, sizeof(scale)));
         }
 #endif
         const float alpha = 1.0f, beta = 0;
@@ -254,7 +254,7 @@ struct ggml_cuda_f8_lt_context {
             p.supported = false;
             return false;
         }
-        CUBLAS_CHECK(status);
+        CUBLAS_CHECK_OOM(status);
         return true;
     }
     bool launch(int m, int k, int n, int ldc, const char * weight, const uint8_t * activation,
@@ -284,8 +284,8 @@ struct ggml_cuda_f8_lt_context {
         if (!matmul(m,k,n,ldc,up,activation,up_out,stream,bf16) || !matmul(m,k,n,ldc,gate,activation,gate_out,stream,bf16)) return false;
         const int bytes = m*sizeof(float);
         if (bytes > shared_limit[bf16]) {
-            if (bf16) CUDA_CHECK(cudaFuncSetAttribute(f8_lt_up_gate<nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-            else CUDA_CHECK(cudaFuncSetAttribute(f8_lt_up_gate<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            if (bf16) CUDA_CHECK_OOM(cudaFuncSetAttribute(f8_lt_up_gate<nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            else CUDA_CHECK_OOM(cudaFuncSetAttribute(f8_lt_up_gate<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
             shared_limit[bf16] = bytes;
         }
         f8_lt_row_scales<<<(m+255)/256,256,0,stream>>>(up,row_scales,m,k);

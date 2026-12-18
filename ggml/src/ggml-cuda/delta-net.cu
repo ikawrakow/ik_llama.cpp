@@ -462,7 +462,7 @@ static void delta_net_f32_cuda(
         }
     }
 
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 
 }
 

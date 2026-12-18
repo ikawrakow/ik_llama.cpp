@@ -818,19 +818,19 @@ GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float
     uint8_t * d_banks;
     int * d_idx, * d_error;
     char * d_y;
-    CUDA_CHECK(cudaMalloc(&d_x, chunk*np*sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_w, chunk*np*sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_q, chunk*np*sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_scales, chunk*nb32*sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_banks, chunk*nb32));
-    CUDA_CHECK(cudaMalloc(&d_idx, chunk*nb32*4*sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_sb_amax, chunk*nb*sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_packed, chunk*nb*sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&d_row_d, chunk*sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_sums, chunk*kKtTries*sizeof(float2)));
-    CUDA_CHECK(cudaMalloc(&d_error, sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_y, chunk*row_bytes));
-    CUDA_CHECK(cudaMemset(d_error, 0, sizeof(int)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_x, chunk*np*sizeof(float)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_w, chunk*np*sizeof(float)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_q, chunk*np*sizeof(float)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_scales, chunk*nb32*sizeof(float)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_banks, chunk*nb32));
+    CUDA_CHECK_OOM(cudaMalloc(&d_idx, chunk*nb32*4*sizeof(int)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_sb_amax, chunk*nb*sizeof(float)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_packed, chunk*nb*sizeof(uint32_t)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_row_d, chunk*sizeof(float)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_sums, chunk*kKtTries*sizeof(float2)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_error, sizeof(int)));
+    CUDA_CHECK_OOM(cudaMalloc(&d_y, chunk*row_bytes));
+    CUDA_CHECK_OOM(cudaMemset(d_error, 0, sizeof(int)));
     if (imatrix) {
         std::vector<float> padded(nslice*np, 0.f);
         for (int64_t is = 0; is < nslice; ++is) {
@@ -856,9 +856,9 @@ GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float
                     std::memcpy(xpad.data() + r*np, src + (r0 + r)*n_per_row, n_per_row*sizeof(float));
                 }
             }
-            CUDA_CHECK(cudaMemcpy(d_x, xpad.data(), nr*np*sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK_OOM(cudaMemcpy(d_x, xpad.data(), nr*np*sizeof(float), cudaMemcpyHostToDevice));
         } else {
-            CUDA_CHECK(cudaMemcpy(d_x, src + r0*n_per_row, nr*np*sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK_OOM(cudaMemcpy(d_x, src + r0*n_per_row, nr*np*sizeof(float), cudaMemcpyHostToDevice));
         }
         const int64_t nsuper = nr*nb;
         const int64_t nblocks = nr*nb32;
@@ -895,19 +895,19 @@ GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float
             k_iq4kt_final_pass<<<warp_grid_super, kKtWarps*WARP_SIZE>>>(d_x, d_w, d_scales, d_banks, d_row_d, d_q, d_y, d_error, nsuper, np, row_bytes, cb);
             k_kt_refit<false><<<(nr + 127)/128, 128>>>(d_x, d_w, d_q, d_row_d, d_y, nr, np, row_bytes, fudge);
         }
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         char * out = (char *)dst + r0*out_row;
         if (!nt) {
-            CUDA_CHECK(cudaMemcpy(out, d_y, nr*row_bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK_OOM(cudaMemcpy(out, d_y, nr*row_bytes, cudaMemcpyDeviceToHost));
         } else {
-            CUDA_CHECK(cudaMemcpy(ypad.data(), d_y, nr*row_bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK_OOM(cudaMemcpy(ypad.data(), d_y, nr*row_bytes, cudaMemcpyDeviceToHost));
             for (int64_t r = 0; r < nr; ++r) {
                 iqk_kt_finish_row(type, ypad.data() + r*row_bytes, out + r*out_row, n_per_row);
             }
         }
     }
     int error = 0;
-    CUDA_CHECK(cudaMemcpy(&error, d_error, sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK_OOM(cudaMemcpy(&error, d_error, sizeof(int), cudaMemcpyDeviceToHost));
     if (error == 1) {
         GGML_ABORT("%s: failed to find solution for an IQ3_KT block", __func__);
     }

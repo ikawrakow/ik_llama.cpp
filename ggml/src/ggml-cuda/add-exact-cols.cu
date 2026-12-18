@@ -147,7 +147,7 @@ int ggml_cuda_aec_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * con
     }
     if (vt == GGML_TYPE_BF16) aec_launch<nv_bfloat16>(p, mode, res_first, nblk, (int)ne1, ctx.stream());
     else aec_launch<float>(p, mode, res_first, nblk, (int)ne1, ctx.stream());
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
     return mode != 0 ? 1 : 0;
 }
 

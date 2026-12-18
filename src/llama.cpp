@@ -8420,6 +8420,12 @@ static void llama_graph_compute(
     if (lctx.moe_cache) lctx.moe_cache->begin_compute(periodic_tg_eligible);
     const ggml_status status = ggml_backend_sched_graph_compute_async(lctx.sched, gf);
     lctx.periodic_tg_completion.arm(periodic_tg_eligible, status == GGML_STATUS_SUCCESS);
+    if (status == GGML_STATUS_ALLOC_FAILED) {
+        throw std::runtime_error("graph allocation failed: out of memory");
+    }
+    if (status != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("graph compute failed");
+    }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(lctx.sched));
 }
@@ -8570,6 +8576,50 @@ static void llama_glm5next_kpool_plan(llama_context & lctx, const llama_batch & 
 // return negative int on error
 //
 static int32_t llama_reserve_scheduler(llama_context & lctx);
+
+// Reduce n_ubatch by ~10%, rounded down to a multiple of 128 when the result
+// is at least 128. There is no artificial floor: small batches may go below
+// 128, but never to 0. Returns 0 if no further reduction is possible.
+static uint32_t llama_next_ubatch(uint32_t n_ubatch, uint32_t min_ubatch) {
+    if (n_ubatch <= min_ubatch) {
+        return 0;
+    }
+    const uint32_t step = std::max<uint32_t>(1, n_ubatch / 10);
+    uint32_t next = n_ubatch > step ? n_ubatch - step : 0;
+    if (next >= 128) {
+        next = (next / 128) * 128;
+    }
+    if (next < min_ubatch) {
+        next = min_ubatch;
+    }
+    if (next >= n_ubatch) {
+        next = n_ubatch / 2;
+        if (next < min_ubatch) {
+            next = min_ubatch;
+        }
+    }
+    return next < n_ubatch ? next : 0;
+}
+
+// Increase a batch size by ~10%, rounded up to a multiple of 128 when the
+// result is at least 128. Returns 0 if no further increase is possible.
+static uint32_t llama_next_batch_up(uint32_t n, uint32_t max) {
+    if (n >= max) {
+        return 0;
+    }
+    const uint32_t step = std::max<uint32_t>(1, n / 10);
+    uint32_t next = n + step;
+    if (next >= 128) {
+        next = ((next + 127) / 128) * 128;
+    }
+    if (next > max) {
+        next = max;
+    }
+    if (next <= n) {
+        next = n + 1;
+    }
+    return next <= max ? next : 0;
+}
 
 static int llama_decode_internal(
          llama_context & lctx,
@@ -9002,13 +9052,17 @@ static int llama_decode_internal(
                         : std::max<uint32_t>(1, model.hparams.dflash_block_size);
                 min_ubatch = std::max<uint32_t>(min_ubatch, qcap);
             }
-            if (lctx.cparams.n_ubatch <= min_ubatch) {
-                return false;
+            if (min_ubatch > 1) {
+                min_ubatch = ((min_ubatch + 127) / 128) * 128;
             }
             const uint32_t old_ubatch = lctx.cparams.n_ubatch;
-            lctx.cparams.n_ubatch = std::max<uint32_t>(min_ubatch, lctx.cparams.n_ubatch / 2);
-            n_ubatch = lctx.cparams.n_ubatch;
-            LLAMA_LOG_WARN("%s: halving n_ubatch %u -> %u\n", __func__, old_ubatch, n_ubatch);
+            const uint32_t next_ubatch = llama_next_ubatch(old_ubatch, min_ubatch);
+            if (next_ubatch == 0) {
+                return false;
+            }
+            lctx.cparams.n_ubatch = next_ubatch;
+            n_ubatch = next_ubatch;
+            LLAMA_LOG_WARN("%s: reducing n_ubatch %u -> %u\n", __func__, old_ubatch, n_ubatch);
             return true;
         };
         if (hparams.causal_attn) {
@@ -9216,11 +9270,33 @@ static int llama_decode_internal(
             llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: graph compute failed: %s\n", __func__, e.what());
-            // A failure in the middle of the graph may have already updated
-            // in-place state (recurrent SSM/conv state, partially written KV rows),
-            // so do not retry the ubatch. Roll back the cell bookkeeping and report
-            // an error to the caller.
+            // A partial direct evaluation may have launched kernels before the
+            // allocation failed. Wait for them before rolling back KV or
+            // resetting the scheduler, otherwise the next attempt can race with
+            // them and hit an illegal memory access.
+            ggml_backend_sched_synchronize(lctx.sched);
+            // A failure during CUDA graph capture happens before any node runs,
+            // so retrying the ubatch is safe. For non-recurrent models a partial
+            // direct evaluation only touched KV cells, which rollback_kv clears.
+            // For recurrent models a partial direct evaluation may have updated
+            // in-place SSM/conv state, so only retry if the failure was during
+            // capture.
+            bool capture_oom = false;
+#ifdef GGML_USE_CUDA
+            capture_oom = ggml_backend_cuda_take_capture_oom();
+#endif
+            const bool is_oom = std::string(e.what()).find("out of memory") != std::string::npos;
+            const bool alloc_failed = std::string(e.what()).find("graph allocation failed") != std::string::npos;
+            if (is_oom && (!kv_self.recurrent || capture_oom || alloc_failed)) {
+                if (halve_ubatch()) {
+                    rollback_kv();
+                    lctx.reset_scheduler();
+                    n_ubatch = lctx.cparams.n_ubatch;
+                    continue;
+                }
+            }
             rollback_kv();
+            lctx.reset_scheduler();
             return -1;
         }
 
@@ -9628,7 +9704,14 @@ static int llama_encode_internal(
 
     llama_set_inputs(lctx, batch);
 
-    llama_graph_compute(lctx, gf, n_threads);
+    try {
+        llama_graph_compute(lctx, gf, n_threads);
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: graph compute failed: %s\n", __func__, e.what());
+        ggml_backend_sched_synchronize(lctx.sched);
+        lctx.reset_scheduler();
+        return -1;
+    }
 
     // extract embeddings
     if (embd) {
@@ -9941,41 +10024,108 @@ static bool get_can_shift(const struct llama_context & lctx) {
     return !no_shift;
 }
 
+static int32_t llama_reserve_scheduler_at(llama_context & lctx, uint32_t n_ubatch) {
+    int n_tokens = (int) std::min(lctx.cparams.n_ctx, n_ubatch);
+    if (llm_arch_is_dflash_family(lctx.model.arch)) {
+        n_tokens = std::min(n_tokens, (int) lctx.model.hparams.dflash_block_size);
+    }
+    if (lctx.cparams.mtp_op_type == MTP_OP_DRAFT_GEN) {
+        n_tokens = 1;
+    }
+    int n_past = lctx.cparams.n_ctx - n_tokens;
+    llama_token token = llama_token_bos(&lctx.model);
+    llama_batch reserve_batch = llama_batch_get_one(&token, n_tokens, n_past, 0);
+    if (llm_arch_is_dsv4(lctx.model.arch) && !llama_prepare_dsv4_graph_inputs(lctx, reserve_batch, false, true)) {
+        return -1;
+    }
+    ggml_cgraph * gf = llm_build_context::llama_build_graph(lctx, reserve_batch, true, lctx.cparams.worst_graph_tokens);
+    if (gf == nullptr) {
+        return -1;
+    }
+    lctx.reset_scheduler();
+    if (ggml_backend_sched_reserve(lctx.sched, gf)) {
+        return 0;
+    }
+    return -1;
+}
+
 static int32_t llama_reserve_scheduler(llama_context & lctx) {
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        int n_tokens = (int) std::min(lctx.cparams.n_ctx, lctx.cparams.n_ubatch);
-        if (llm_arch_is_dflash_family(lctx.model.arch)) {
-            n_tokens = std::min(n_tokens, (int) lctx.model.hparams.dflash_block_size);
-        }
-        if (lctx.cparams.mtp_op_type == MTP_OP_DRAFT_GEN) {
-            n_tokens = 1;
-        }
-        int n_past = lctx.cparams.n_ctx - n_tokens;
-        llama_token token = llama_token_bos(&lctx.model);
-        llama_batch reserve_batch = llama_batch_get_one(&token, n_tokens, n_past, 0);
-        if (llm_arch_is_dsv4(lctx.model.arch) && !llama_prepare_dsv4_graph_inputs(lctx, reserve_batch, false, true)) {
-            return GGML_STATUS_FAILED;
-        }
-        ggml_cgraph * gf = llm_build_context::llama_build_graph(lctx, reserve_batch, true, lctx.cparams.worst_graph_tokens);
-        if (gf == nullptr) {
-            return GGML_STATUS_FAILED;
-        }
-        lctx.reset_scheduler();
-        if (ggml_backend_sched_reserve(lctx.sched, gf)) {
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        if (llama_reserve_scheduler_at(lctx, lctx.cparams.n_ubatch) == 0) {
             return 0;
         }
-        LLAMA_LOG_WARN("%s: failed to allocate compute buffers with n_ubatch=%d, halving\n",
-                __func__, (int) lctx.cparams.n_ubatch);
-        if (lctx.cparams.n_ubatch <= 1) {
+        const uint32_t next_ubatch = llama_next_ubatch(lctx.cparams.n_ubatch, 1);
+        if (next_ubatch == 0) {
             break;
         }
-        lctx.cparams.n_ubatch = std::max<uint32_t>(1, lctx.cparams.n_ubatch / 2);
+        LLAMA_LOG_WARN("%s: failed to allocate compute buffers with n_ubatch=%d, reducing to %u\n",
+                __func__, (int) lctx.cparams.n_ubatch, next_ubatch);
+        lctx.cparams.n_ubatch = next_ubatch;
     }
     lctx.reset_scheduler();
     return -1;
 }
 
+bool llama_try_restore_batch(struct llama_context * ctx) {
+    if (!ctx) {
+        return false;
+    }
+    const uint32_t old_batch  = ctx->cparams.n_batch;
+    const uint32_t old_ubatch = ctx->cparams.n_ubatch;
+    const uint32_t next_batch  = llama_next_batch_up(old_batch,  ctx->n_batch_orig);
+    const uint32_t next_ubatch = llama_next_batch_up(old_ubatch, ctx->n_ubatch_orig);
+    if (next_batch == 0 && next_ubatch == 0) {
+        return false;
+    }
+    // Avoid hammering the allocator on every idle tick while VRAM is still low.
+    const int64_t now_us = ggml_time_us();
+    if (now_us - ctx->last_restore_attempt_us < 5 * 1000 * 1000) {
+        return false;
+    }
+    ctx->last_restore_attempt_us = now_us;
+    const uint32_t try_ubatch = next_ubatch > 0 ? next_ubatch : old_ubatch;
+    if (llama_reserve_scheduler_at(*ctx, try_ubatch) == 0) {
+        if (next_batch > 0) {
+            ctx->cparams.n_batch = next_batch;
+            if (ctx->output_ids.size() < next_batch) {
+                ctx->output_ids.resize(next_batch, -1);
+            }
+        }
+        if (next_ubatch > 0) {
+            ctx->cparams.n_ubatch = next_ubatch;
+        }
+        if (ctx->cparams.n_ubatch > ctx->cparams.n_batch) {
+            ctx->cparams.n_ubatch = ctx->cparams.n_batch;
+        }
+#ifdef GGML_USE_CUDA
+        for (ggml_backend_t backend : ctx->backends) {
+            if (ggml_backend_is_cuda(backend)) {
+                ggml_backend_cuda_reset_graphs(backend);
+            }
+        }
+#endif
+        LLAMA_LOG_INFO("%s: restored n_batch %u -> %u, n_ubatch %u -> %u\n",
+                __func__, old_batch, ctx->cparams.n_batch, old_ubatch, ctx->cparams.n_ubatch);
+        return true;
+    }
+    // A failed reserve may have freed the old compute buffer. Re-reserve at the
+    // current ubatch so the next decode does not have to reallocate it.
+    if (llama_reserve_scheduler_at(*ctx, old_ubatch) != 0) {
+        LLAMA_LOG_WARN("%s: failed to re-reserve n_ubatch=%u after restore attempt\n", __func__, old_ubatch);
+    }
+    return false;
+}
+
+void llama_set_restore_batch(struct llama_context * ctx, uint32_t n_batch, uint32_t n_ubatch) {
+    if (!ctx) {
+        return;
+    }
+    ctx->n_batch_orig = n_batch;
+    ctx->n_ubatch_orig = n_ubatch == 0 ? n_batch : std::min(n_ubatch, n_batch);
+}
+
 static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
+    try {
     bool need_reserve = false;
 
     // apply K-shift if needed
@@ -10058,6 +10208,12 @@ static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
         return llama_reserve_scheduler(lctx);
     }
     return 0;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: failed: %s\n", __func__, e.what());
+        ggml_backend_sched_synchronize(lctx.sched);
+        lctx.reset_scheduler();
+        return -1;
+    }
 }
 
 static void llama_lora_adapter_init_internal(struct llama_model * model, const char * path_lora, struct llama_lora_adapter & adapter) {
@@ -10758,7 +10914,7 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
     }
 }
 
-struct llama_context * llama_init_from_model(
+static struct llama_context * llama_init_from_model_impl(
                  struct llama_model * model,
         struct llama_context_params   params) {
 
@@ -10906,6 +11062,7 @@ struct llama_context * llama_init_from_model(
     }
 
     llama_context * ctx = new llama_context(*model);
+    try {
 
     // add devices to ctx->cparams from model
     for (int i : model->devices) {
@@ -11057,6 +11214,8 @@ struct llama_context * llama_init_from_model(
     if (cparams.n_ubatch < (uint32_t) dflash_rows) {
         cparams.n_ubatch = std::min(cparams.n_batch, (uint32_t) dflash_rows);
     }
+    ctx->n_batch_orig  = cparams.n_batch;
+    ctx->n_ubatch_orig = cparams.n_ubatch;
 
     cparams.n_ctx_orig_yarn  = params.yarn_orig_ctx    != 0 ? params.yarn_orig_ctx    :
                                hparams.n_ctx_orig_yarn != 0 ? hparams.n_ctx_orig_yarn :
@@ -11713,7 +11872,22 @@ struct llama_context * llama_init_from_model(
         }
     }
 
+    } catch (...) {
+        llama_free(ctx);
+        throw;
+    }
     return ctx;
+}
+
+struct llama_context * llama_init_from_model(
+                 struct llama_model * model,
+        struct llama_context_params   params) {
+    try {
+        return llama_init_from_model_impl(model, params);
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: failed to create context: %s\n", __func__, e.what());
+        return nullptr;
+    }
 }
 
 void llama_free(struct llama_context * ctx) {

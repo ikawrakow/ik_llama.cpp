@@ -2111,7 +2111,7 @@ static void launch_fattn_new_mma(
         KV_max.alloc(ntiles_x);
         flash_attn_kv_idx_to_KV_max<<<ntiles_x, WARP_SIZE, 0, main_stream>>>
             ((const int *) kv_idx->data, KV_max.ptr, n_kv, kv_idx->nb[1]/sizeof(int));
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     } else if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int s31 = mask->nb[1] / sizeof(half2);
         const int s33 = mask->nb[3] / sizeof(half2);
@@ -2125,7 +2125,7 @@ static void launch_fattn_new_mma(
         KV_max.alloc(ne_KV_max);
         flash_attn_mask_to_KV_max<ncols1><<<blocks_num_KV_max, block_dim_KV_max, 0, main_stream>>>
             ((const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     const dim3 block_dim(warp_size, nwarps, 1);
@@ -2224,7 +2224,7 @@ static void launch_fattn_new_mma(
         KQV->ne[0], KQV->ne[1], KQV->ne[2], KQV->ne[3],
         get_fattn_rel_bias(dst)
     );
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 
     if (stream_k) {
         if (ntiles_total % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
@@ -2244,7 +2244,7 @@ static void launch_fattn_new_mma(
             <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
             (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
     }
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 
@@ -2291,16 +2291,16 @@ static void launch_fattn_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tens
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)) && !defined(GGML_USE_MUSA)
     static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
     if (!shared_memory_limit_raised[id]) {
-        CUDA_CHECK(cudaFuncSetAttribute(fattn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+        CUDA_CHECK_OOM(cudaFuncSetAttribute(fattn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
         if constexpr (type_KV != GGML_TYPE_F16) {
-            CUDA_CHECK(cudaFuncSetAttribute(f16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+            CUDA_CHECK_OOM(cudaFuncSetAttribute(f16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
         }
         shared_memory_limit_raised[id] = true;
     }
 #endif // !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)) && !defined(GGML_USE_MUSA)
 
     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, f16_kernel, WARP_SIZE*nwarps, nbytes_shared_total));
+    CUDA_CHECK_OOM(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, f16_kernel, WARP_SIZE*nwarps, nbytes_shared_total));
 
     constexpr bool need_f16 = type_KV == GGML_TYPE_F16;
     launch_fattn_new_mma<DV, ncols1, ncols2, is_mla, use_sparse>

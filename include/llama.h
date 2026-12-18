@@ -699,6 +699,12 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ctx      (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
+    // Try to gradually restore n_batch/n_ubatch towards the values the context was
+    // created with after an OOM reduction. Intended to be called when the context is idle.
+    // Returns true if either value was increased.
+    LLAMA_API bool llama_try_restore_batch(struct llama_context * ctx);
+    // Set the target n_batch/n_ubatch values used by llama_try_restore_batch().
+    LLAMA_API void llama_set_restore_batch(struct llama_context * ctx, uint32_t n_batch, uint32_t n_ubatch);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
 
     LLAMA_API enum llama_pooling_type llama_pooling_type(const struct llama_context * ctx);

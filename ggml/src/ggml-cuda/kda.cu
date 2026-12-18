@@ -228,7 +228,7 @@ static void kda_f32_cuda(
         }
     }
 
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 void ggml_cuda_op_kda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

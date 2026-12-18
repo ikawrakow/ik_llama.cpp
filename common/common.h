@@ -35,6 +35,23 @@
 #define DIRECTORY_SEPARATOR '/'
 #endif // _WIN32
 
+// Reduce a batch size by ~10%, rounded down to a multiple of 128 when the
+// result is at least 128. Small batches may go below 128, but never to 0.
+static inline int32_t common_next_batch_size(int32_t n_batch) {
+    if (n_batch <= 1) {
+        return 0;
+    }
+    const int32_t step = n_batch / 10 > 1 ? n_batch / 10 : 1;
+    int32_t next = n_batch > step ? n_batch - step : 0;
+    if (next >= 128) {
+        next = (next / 128) * 128;
+    }
+    if (next >= n_batch) {
+        next = n_batch / 2;
+    }
+    return next > 0 ? next : 0;
+}
+
 #define die(msg)          do { fputs("error: " msg "\n", stderr);                exit(1); } while (0)
 #define die_fmt(fmt, ...) do { fprintf(stderr, "error: " fmt "\n", __VA_ARGS__); exit(1); } while (0)
 

@@ -320,12 +320,12 @@ int main(int argc, char ** argv) {
                     return 1;
                 }
 
-                LOG("%s : failed to decode the batch, retrying with n_batch = %d\n", __func__, n_batch / 2);
+                LOG("%s : failed to decode the batch, retrying with n_batch = %d\n", __func__, common_next_batch_size(n_batch));
 
                 n_cache_miss += 1;
 
                 // retry with half the batch size to try to find a free slot in the KV cache
-                n_batch /= 2;
+                n_batch = common_next_batch_size(n_batch);
                 i -= n_batch;
 
                 continue;

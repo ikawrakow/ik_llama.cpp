@@ -459,7 +459,7 @@ static void ssm_scan_ssd_f32_cuda(
         dim3 grid(n_head, n_seq);
         ssm_ssd_prepare_dt_kernel<SSM_SSD_DT_BLOCK, SSM_SSD_DT_MAX_ITEMS><<<grid, SSM_SSD_DT_BLOCK, 0, stream>>>(
             src2_d, dt_sp, cs, n_head, n_tok, dt_stride_tok, dt_stride_seq);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     // Step 2: initialize running state from src0[ids[s]]
@@ -469,7 +469,7 @@ static void ssm_scan_ssd_f32_cuda(
         dim3 grid((state_size + BLOCK - 1) / BLOCK, n_seq);
         ssm_ssd_init_state_kernel<BLOCK><<<grid, BLOCK, 0, stream>>>(
             src0_d, src6_d, s_cur, state_size, s0_stride_seq);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     // Step 3: chunked SSD loop
@@ -499,12 +499,12 @@ static void ssm_scan_ssd_f32_cuda(
             float *      CB_s = CB + s * chunk_len * chunk_len * n_group;
 
             if (n_group == 1) {
-                CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                CUBLAS_CHECK_OOM(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     chunk_len, chunk_len, d_state,
                     &alpha_one, C_s, lda_C_src, B_s, ldb_B_src,
                     &beta_zero, CB_s, (int)chunk_len));
             } else {
-                CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                CUBLAS_CHECK_OOM(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     chunk_len, chunk_len, d_state,
                     &alpha_one,
                     C_s, CUDA_R_32F, lda_C_src, d_state,
@@ -533,7 +533,7 @@ static void ssm_scan_ssd_f32_cuda(
                 chunk_len, head_dim, n_head, n_group, d_state, A_stride,
                 x_stride_tok, x_stride_seq, B_stride_tok, B_stride_seq, C_stride_tok, C_stride_seq,
                 chunk_offset, n_tok);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
         }
 
         // 3c: dst = S_cur^T @ C_scaled (state contribution)
@@ -544,7 +544,7 @@ static void ssm_scan_ssd_f32_cuda(
             for (int64_t s = 0; s < n_seq; s++) {
                 float * dst_chunk = dst_d + s * d_inner * n_tok + chunk_offset * d_inner;
 
-                CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                CUBLAS_CHECK_OOM(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     head_dim, chunk_len, d_state,
                     &alpha_one,
                     s_cur    + s * stride_S  * n_head, CUDA_R_32F, d_state, stride_S,
@@ -564,7 +564,7 @@ static void ssm_scan_ssd_f32_cuda(
 
             for (int64_t s = 0; s < n_seq; s++) {
                 float * dst_chunk = dst_d + s * d_inner * n_tok + chunk_offset * d_inner;
-                CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                CUBLAS_CHECK_OOM(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                     head_dim, chunk_len, chunk_len,
                     &alpha_one,
                     X_dt       + s * stride_X_h * n_head, matmul_dtype, head_dim, stride_X_h,
@@ -585,7 +585,7 @@ static void ssm_scan_ssd_f32_cuda(
                 s_cur, cs, src3_d,
                 d_state, head_dim, n_head,
                 chunk_offset, chunk_len, n_tok, A_stride);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
 
             // cuBLAS with beta=1: s_cur = B_weighted @ X_dt^T + 1.0 * s_cur (already scaled)
             const int64_t stride_Bw = d_state * chunk_len;
@@ -594,7 +594,7 @@ static void ssm_scan_ssd_f32_cuda(
 
             for (int64_t s = 0; s < n_seq; s++) {
                 // X_dt is d-fastest {hd, C}, read as OP_T to get {C, hd}
-                CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                CUBLAS_CHECK_OOM(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                     d_state, head_dim, chunk_len,
                     &alpha_one,
                     B_weighted + s * stride_Bw * n_head, matmul_dtype, d_state, stride_Bw,

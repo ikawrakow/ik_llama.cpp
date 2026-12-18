@@ -107,9 +107,9 @@ static void copy_missing_tensors(ggml_backend_cuda_context & ctx, ggml_tensor * 
         isrc = (isrc + 1)%nhave;
         //printf("%s: copying from device %d to device %d: %p -> %p\n", __func__, j, i, dst->src[j]->data, dst->src[i]->data);
         ggml_cuda_set_device(j);
-        CUDA_CHECK(cudaMemcpyPeerAsync(dst->src[i]->data, all_ctx[i]->device, dst->src[j]->data, all_ctx[j]->device,
+        CUDA_CHECK_OOM(cudaMemcpyPeerAsync(dst->src[i]->data, all_ctx[i]->device, dst->src[j]->data, all_ctx[j]->device,
                             size, all_ctx[j]->stream()));
-        CUDA_CHECK(cudaEventRecord(all_ctx[j]->copy_event, all_ctx[j]->stream()));
+        CUDA_CHECK_OOM(cudaEventRecord(all_ctx[j]->copy_event, all_ctx[j]->stream()));
     }
     isrc = 0;
     for (int ii = 0; ii < ncopy; ++ii) {
@@ -117,7 +117,7 @@ static void copy_missing_tensors(ggml_backend_cuda_context & ctx, ggml_tensor * 
         int j = idx[isrc];
         isrc = (isrc + 1)%nhave;
         ggml_cuda_set_device(i);
-        CUDA_CHECK(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event, 0));
+        CUDA_CHECK_OOM(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event, 0));
     }
     ggml_cuda_set_device(ctx.device);
 }
@@ -289,10 +289,10 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
             if (!this_ctx->copy_event || !this_ctx->compute_event || size_per_device > this_ctx->copy_size) {
                 ggml_cuda_set_device(this_ctx->device);
                 if (!this_ctx->copy_event) {
-                    CUDA_CHECK(cudaEventCreateWithFlags(&this_ctx->copy_event, cudaEventDisableTiming));
+                    CUDA_CHECK_OOM(cudaEventCreateWithFlags(&this_ctx->copy_event, cudaEventDisableTiming));
                 }
                 if (!this_ctx->compute_event) {
-                    CUDA_CHECK(cudaEventCreateWithFlags(&this_ctx->compute_event, cudaEventDisableTiming));
+                    CUDA_CHECK_OOM(cudaEventCreateWithFlags(&this_ctx->compute_event, cudaEventDisableTiming));
                 }
                 if (size_per_device > this_ctx->copy_size) {
                     if (this_ctx->copy_buffer) {
@@ -312,12 +312,12 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
                 auto this_size  = (this_nelem / tt.blck_size) * tt.type_size;
                 ggml_cuda_set_device(all_ctx[peer]->device);
                 if (stage > 0) {
-                    CUDA_CHECK(cudaStreamWaitEvent(all_ctx[peer]->stream(), all_ctx[i]->compute_event, 0));
+                    CUDA_CHECK_OOM(cudaStreamWaitEvent(all_ctx[peer]->stream(), all_ctx[i]->compute_event, 0));
                 }
-                CUDA_CHECK(cudaMemcpyPeerAsync(all_ctx[i]->copy_buffer, all_ctx[i]->device,
+                CUDA_CHECK_OOM(cudaMemcpyPeerAsync(all_ctx[i]->copy_buffer, all_ctx[i]->device,
                             (const char *)dst->src[peer]->data + ichunk*size_per_device, all_ctx[peer]->device,
                             this_size, all_ctx[peer]->stream()));
-                CUDA_CHECK(cudaEventRecord(all_ctx[peer]->copy_event, all_ctx[peer]->stream()));
+                CUDA_CHECK_OOM(cudaEventRecord(all_ctx[peer]->copy_event, all_ctx[peer]->stream()));
                 ichunk = (ichunk + 1)%nhave;
             }
             ichunk = stage;
@@ -326,7 +326,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
                 int peer = idx[(ii+1)%nhave];
                 auto this_nelem = std::min(nelem_per_device, nelem - ichunk*nelem_per_device);
                 ggml_cuda_set_device(all_ctx[i]->device);
-                CUDA_CHECK(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[peer]->copy_event, 0));
+                CUDA_CHECK_OOM(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[peer]->copy_event, 0));
                 int num_blocks = (this_nelem + CUDA_REDUCE_BLOCK_SIZE - 1)/CUDA_REDUCE_BLOCK_SIZE;
                 if (dst->type == GGML_TYPE_F16) {
                     k_add<half, CUDA_REDUCE_BLOCK_SIZE><<<num_blocks, CUDA_REDUCE_BLOCK_SIZE, 0, all_ctx[i]->stream()>>>(this_nelem,
@@ -342,7 +342,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
                     k_add<float, CUDA_REDUCE_BLOCK_SIZE><<<num_blocks, CUDA_REDUCE_BLOCK_SIZE, 0, all_ctx[i]->stream()>>>(this_nelem,
                             (const float *)all_ctx[i]->copy_buffer, (float *)dst->src[i]->data + ichunk*nelem_per_device);
                 }
-                CUDA_CHECK(cudaEventRecord(all_ctx[i]->compute_event, all_ctx[i]->stream()));
+                CUDA_CHECK_OOM(cudaEventRecord(all_ctx[i]->compute_event, all_ctx[i]->stream()));
                 ichunk = (ichunk + 1)%nhave;
             }
         }
@@ -355,19 +355,19 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
                 auto this_size  = (this_nelem / tt.blck_size) * tt.type_size;
                 ggml_cuda_set_device(all_ctx[peer]->device);
                 if (stage == 0) {
-                    CUDA_CHECK(cudaStreamWaitEvent(all_ctx[peer]->stream(), all_ctx[i]->compute_event, 0));
+                    CUDA_CHECK_OOM(cudaStreamWaitEvent(all_ctx[peer]->stream(), all_ctx[i]->compute_event, 0));
                 }
-                CUDA_CHECK(cudaMemcpyPeerAsync((char *)dst->src[i]->data + ichunk*size_per_device, all_ctx[i]->device,
+                CUDA_CHECK_OOM(cudaMemcpyPeerAsync((char *)dst->src[i]->data + ichunk*size_per_device, all_ctx[i]->device,
                             (const char *)dst->src[peer]->data + ichunk*size_per_device, all_ctx[peer]->device,
                             this_size, all_ctx[peer]->stream()));
-                CUDA_CHECK(cudaEventRecord(all_ctx[peer]->copy_event, all_ctx[peer]->stream()));
+                CUDA_CHECK_OOM(cudaEventRecord(all_ctx[peer]->copy_event, all_ctx[peer]->stream()));
                 ichunk = (ichunk + 1)%nhave;
             }
             for (int ii = 0; ii < nhave; ++ii) {
                 int i = idx[ii];
                 int peer = idx[(ii+1)%nhave];
                 ggml_cuda_set_device(all_ctx[i]->device);
-                CUDA_CHECK(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[peer]->copy_event, 0));
+                CUDA_CHECK_OOM(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[peer]->copy_event, 0));
             }
         }
         ggml_cuda_set_device(ctx.device);
@@ -383,7 +383,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
             GGML_ASSERT(ggml_are_same_shape(dst, dst->src[i]));
             ggml_cuda_set_device(i);
             if (!all_ctx[i]->copy_event) {
-                CUDA_CHECK(cudaEventCreateWithFlags(&all_ctx[i]->copy_event, cudaEventDisableTiming));
+                CUDA_CHECK_OOM(cudaEventCreateWithFlags(&all_ctx[i]->copy_event, cudaEventDisableTiming));
             }
         }
         auto nelem = ggml_nelements(dst);
@@ -396,10 +396,10 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
             task.ptrs[0] = (char *)dst->src[i]->data;
             int j = idx[2*ii+1];
             ggml_cuda_set_device(j);
-            CUDA_CHECK(cudaEventRecord(all_ctx[j]->copy_event, all_ctx[j]->stream()));
+            CUDA_CHECK_OOM(cudaEventRecord(all_ctx[j]->copy_event, all_ctx[j]->stream()));
             task.ptrs[1] = (char *)dst->src[j]->data;
             ggml_cuda_set_device(i);
-            CUDA_CHECK(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event));
+            CUDA_CHECK_OOM(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event));
             if (dst->type == GGML_TYPE_F16) {
                 k_reduce_add_T<half, CUDA_REDUCE_BLOCK_SIZE, 2><<<nblocks, CUDA_REDUCE_BLOCK_SIZE, 0, all_ctx[i]->stream()>>>(task);
             } else {
@@ -409,7 +409,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
         for (int ii = 0; ii < nhave/2; ++ii) {
             int i = idx[2*ii+0];
             ggml_cuda_set_device(i);
-            CUDA_CHECK(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
+            CUDA_CHECK_OOM(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
         }
         for (int ii = 0; ii < nhave/2; ++ii) {
             int i = idx[2*ii+1];
@@ -421,7 +421,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
             int j = idx[(2*ii+2)%nhave];
             task.ptrs[1] = (char *)dst->src[j]->data;
             ggml_cuda_set_device(i);
-            CUDA_CHECK(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event));
+            CUDA_CHECK_OOM(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event));
             if (dst->type == GGML_TYPE_F16) {
                 k_reduce_add_T<half, CUDA_REDUCE_BLOCK_SIZE, 2><<<nblocks, CUDA_REDUCE_BLOCK_SIZE, 0, all_ctx[i]->stream()>>>(task);
             } else {
@@ -431,13 +431,13 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
         for (int ii = 0; ii < nhave/2; ++ii) {
             int i = idx[2*ii+1];
             ggml_cuda_set_device(i);
-            CUDA_CHECK(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
+            CUDA_CHECK_OOM(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
         }
         for (int ii = 0; ii < nhave/2; ++ii) {
             int i = idx[(2*ii+2)%nhave];
             ggml_cuda_set_device(i);
             int j = idx[2*ii+1];
-            CUDA_CHECK(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event));
+            CUDA_CHECK_OOM(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event));
         }
         ggml_cuda_set_device(ctx.device);
         if (ncopy > 0) {
@@ -453,9 +453,9 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
             GGML_ASSERT(ggml_are_same_shape(dst, dst->src[i]));
             ggml_cuda_set_device(i);
             if (!all_ctx[i]->copy_event) {
-                CUDA_CHECK(cudaEventCreateWithFlags(&all_ctx[i]->copy_event, cudaEventDisableTiming));
+                CUDA_CHECK_OOM(cudaEventCreateWithFlags(&all_ctx[i]->copy_event, cudaEventDisableTiming));
             }
-            CUDA_CHECK(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
+            CUDA_CHECK_OOM(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
         }
         //printf("Recorded events\n");
         auto nelem = ggml_nelements(dst);
@@ -475,7 +475,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
             for (int jj = 0; jj < nhave; ++jj) {
                 if (jj == ii) continue;
                 int j = idx[jj];
-                CUDA_CHECK(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event));
+                CUDA_CHECK_OOM(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event));
                 task.ptrs[k++] = (char *)dst->src[j]->data + ii*nelem_per_device*elem_size;
             }
             int nblock = (this_nelem + CUDA_REDUCE_BLOCK_SIZE - 1)/CUDA_REDUCE_BLOCK_SIZE;
@@ -513,7 +513,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
         for (int ii = 0; ii < nhave; ++ii) {
             int i = idx[ii];
             ggml_cuda_set_device(i);
-            CUDA_CHECK(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
+            CUDA_CHECK_OOM(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
         }
         //printf("Recorded events again\n");
         for (int ii = 0; ii < nhave; ++ii) {
@@ -522,7 +522,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
             for (int jj = 0; jj < nhave; ++jj) {
                 if (jj == ii) continue;
                 int j = idx[jj];
-                CUDA_CHECK(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event));
+                CUDA_CHECK_OOM(cudaStreamWaitEvent(all_ctx[i]->stream(), all_ctx[j]->copy_event));
             }
         }
         ggml_cuda_set_device(ctx.device);
@@ -546,11 +546,11 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
         GGML_ASSERT(ggml_are_same_shape(dst, dst->src[i]));
         if (i == ctx.device) continue;
         ggml_cuda_set_device(i);
-        CUDA_CHECK(cudaMemcpyPeerAsync(ptr, ctx.device, dst->src[i]->data, i, nbytes, all_ctx[i]->stream()));
+        CUDA_CHECK_OOM(cudaMemcpyPeerAsync(ptr, ctx.device, dst->src[i]->data, i, nbytes, all_ctx[i]->stream()));
         if (!all_ctx[i]->copy_event) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&all_ctx[i]->copy_event, cudaEventDisableTiming));
+            CUDA_CHECK_OOM(cudaEventCreateWithFlags(&all_ctx[i]->copy_event, cudaEventDisableTiming));
         }
-        CUDA_CHECK(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
+        CUDA_CHECK_OOM(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
         ptr += nbytes;
     }
     auto nelem = ggml_nelements(dst);
@@ -560,7 +560,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
     for (int ii = 0; ii < nhave; ++ii) {
         int i = idx[ii];
         if (i == ctx.device) continue;
-        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), all_ctx[i]->copy_event, 0));
+        CUDA_CHECK_OOM(cudaStreamWaitEvent(ctx.stream(), all_ctx[i]->copy_event, 0));
         if (dst->type == GGML_TYPE_F16) {
             k_add<half, CUDA_REDUCE_BLOCK_SIZE><<<num_blocks, CUDA_REDUCE_BLOCK_SIZE, 0, ctx.stream()>>>(nelem, (const half *)ptr, (half *)dst->data);
         } else if (dst->type == GGML_TYPE_BF16) {
@@ -575,22 +575,22 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
         ptr += nbytes;
     }
     if (!ctx.copy_event) {
-        CUDA_CHECK(cudaEventCreateWithFlags(&ctx.copy_event, cudaEventDisableTiming));
+        CUDA_CHECK_OOM(cudaEventCreateWithFlags(&ctx.copy_event, cudaEventDisableTiming));
     }
-    CUDA_CHECK(cudaEventRecord(ctx.copy_event, ctx.stream()));
+    CUDA_CHECK_OOM(cudaEventRecord(ctx.copy_event, ctx.stream()));
     for (int ii = 0; ii < nhave; ++ii) {
         int i = idx[ii];
         if (i == ctx.device) continue;
         ggml_cuda_set_device(i);
-        CUDA_CHECK(cudaStreamWaitEvent(all_ctx[i]->stream(), ctx.copy_event, 0));
-        CUDA_CHECK(cudaMemcpyPeerAsync(dst->src[i]->data, i, dst->data, ctx.device, nbytes, all_ctx[i]->stream()));
-        CUDA_CHECK(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
+        CUDA_CHECK_OOM(cudaStreamWaitEvent(all_ctx[i]->stream(), ctx.copy_event, 0));
+        CUDA_CHECK_OOM(cudaMemcpyPeerAsync(dst->src[i]->data, i, dst->data, ctx.device, nbytes, all_ctx[i]->stream()));
+        CUDA_CHECK_OOM(cudaEventRecord(all_ctx[i]->copy_event, all_ctx[i]->stream()));
     }
     ggml_cuda_set_device(ctx.device);
     for (int ii = 0; ii < nhave; ++ii) {
         int i = idx[ii];
         if (i == ctx.device) continue;
-        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), all_ctx[i]->copy_event, 0));
+        CUDA_CHECK_OOM(cudaStreamWaitEvent(ctx.stream(), all_ctx[i]->copy_event, 0));
     }
     if (ncopy > 0) {
         copy_missing_tensors(ctx, dst, nhave, ncopy, idx, copy_idx);

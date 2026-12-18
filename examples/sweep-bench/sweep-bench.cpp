@@ -124,15 +124,19 @@ int main(int argc, char ** argv) {
 
     llama_context_params ctx_params = common_context_params_to_llama(params);
 
+    const int32_t orig_n_batch  = params.n_batch;
+    const int32_t orig_n_ubatch = params.n_ubatch;
     llama_context * ctx = llama_init_from_model(model, ctx_params);
     if (ctx == NULL) {
         // Retry with smaller batch sizes so the compute buffers need less GPU memory.
-        for (int attempt = 0; attempt < 4 && ctx == NULL; ++attempt) {
-            if (params.n_batch <= 1 && params.n_ubatch <= 1) {
+        for (int attempt = 0; attempt < 128 && ctx == NULL; ++attempt) {
+            const int32_t next_batch  = common_next_batch_size(params.n_batch);
+            const int32_t next_ubatch = common_next_batch_size(params.n_ubatch);
+            if (next_batch == 0 && next_ubatch == 0) {
                 break;
             }
-            params.n_batch  = std::max(1, params.n_batch  / 2);
-            params.n_ubatch = std::max(1, params.n_ubatch / 2);
+            if (next_batch > 0)  params.n_batch  = next_batch;
+            if (next_ubatch > 0) params.n_ubatch = next_ubatch;
             fprintf(stderr, "%s: context creation failed, retrying with n_batch=%d n_ubatch=%d\n",
                     __func__, params.n_batch, params.n_ubatch);
             ctx_params = common_context_params_to_llama(params);
@@ -144,6 +148,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr , "%s: error: failed to create the llama_context\n" , __func__);
         return 1;
     }
+    llama_set_restore_batch(ctx, orig_n_batch, orig_n_ubatch);
 
     const bool use_checkpoint = common_speculative_needs_checkpoint(model);
 
@@ -172,9 +177,13 @@ int main(int argc, char ** argv) {
             };
 
             int ret = llama_decode(ctx, batch_view);
-            for (int attempt = 0; ret > 0 && attempt < 4; ++attempt) {
+            for (int attempt = 0; ret > 0 && attempt < 128; ++attempt) {
+                const int32_t next_batch = common_next_batch_size(n_batch);
+                if (next_batch == 0) {
+                    break;
+                }
                 LOG_TEE("failed to decode the batch, n_batch = %d, ret = %d; retrying with smaller batch\n", n_batch, ret);
-                n_batch = std::max(1, n_batch / 2);
+                n_batch = next_batch;
                 n_tokens = std::min(n_batch, (int32_t) (batch.n_tokens - i));
                 batch_view.n_tokens = n_tokens;
                 ret = llama_decode(ctx, batch_view);

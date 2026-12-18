@@ -331,7 +331,7 @@ static void sgemm(ggml_backend_cuda_context & ctx, cublasOperation_t ta, cublasO
         int m, int n, int k, float alpha, const float * A, int lda,
         const float * B, int ldb, float beta, float * C, int ldc) {
     ctx.cublas_handle(ctx.device, ctx.stream());
-    CUBLAS_CHECK(cublasSgemm(ctx.cublas_handle(ctx.device), ta, tb, m, n, k,
+    CUBLAS_CHECK_OOM(cublasSgemm(ctx.cublas_handle(ctx.device), ta, tb, m, n, k,
             &alpha, A, lda, B, ldb, &beta, C, ldc));
 }
 
@@ -340,7 +340,7 @@ static void hgemm_f32acc(ggml_backend_cuda_context & ctx, cublasOperation_t ta, 
         int m, int n, int k, float alpha, const half * A, int lda,
         const half * B, int ldb, float beta, float * C, int ldc) {
     ctx.cublas_handle(ctx.device, ctx.stream());
-    CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(ctx.device), ta, tb, m, n, k,
+    CUBLAS_CHECK_OOM(cublasGemmEx(ctx.cublas_handle(ctx.device), ta, tb, m, n, k,
             &alpha, A, CUDA_R_16F, lda, B, CUDA_R_16F, ldb,
             &beta,  C, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
@@ -350,7 +350,7 @@ static void sgemm_strided_batched(ggml_backend_cuda_context & ctx, cublasOperati
         const float * B, int ldb, int64_t stride_b, float beta, float * C, int ldc,
         int64_t stride_c, int batch_count) {
     ctx.cublas_handle(ctx.device, ctx.stream());
-    CUBLAS_CHECK(cublasSgemmStridedBatched(ctx.cublas_handle(ctx.device), ta, tb, m, n, k,
+    CUBLAS_CHECK_OOM(cublasSgemmStridedBatched(ctx.cublas_handle(ctx.device), ta, tb, m, n, k,
             &alpha, A, lda, stride_a, B, ldb, stride_b, &beta, C, ldc, stride_c, batch_count));
 }
 
@@ -360,7 +360,7 @@ static void hgemm_f32acc_strided_batched(
         const half * B, int ldb, int64_t stride_b, float beta, float * C, int ldc,
         int64_t stride_c, int batch_count) {
     ctx.cublas_handle(ctx.device, ctx.stream());
-    CUBLAS_CHECK(cublasGemmStridedBatchedEx(ctx.cublas_handle(ctx.device), ta, tb, m, n, k,
+    CUBLAS_CHECK_OOM(cublasGemmStridedBatchedEx(ctx.cublas_handle(ctx.device), ta, tb, m, n, k,
             &alpha, A, CUDA_R_16F, lda, stride_a, B, CUDA_R_16F, ldb, stride_b,
             &beta, C, CUDA_R_32F, ldc, stride_c, batch_count,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -475,7 +475,7 @@ static void ggml_cuda_op_latent_attn_indexed(ggml_backend_cuda_context & ctx, gg
             k_latent_gather_rows_indexed<float><<<rows*topk, nth, 0, stream>>>(
                     (const char *) cache->data, cache->nb[1], (const int32_t *) indices->data,
                     indices_nb1_i, gathered_f32.get(), Dk, topk, first, rows);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
 
             if (P > 0) {
                 sgemm(ctx, CUBLAS_OP_T, CUBLAS_OP_N, P, cols, Dk, scale,
@@ -498,7 +498,7 @@ static void ggml_cuda_op_latent_attn_indexed(ggml_backend_cuda_context & ctx, gg
                         (const char *) cache->data, cache->nb[1], (const int32_t *) indices->data,
                         indices_nb1_i, gathered_f16.get(), Dk, topk, first, rows);
             }
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
 
             if (P > 0) {
                 hgemm_f32acc(ctx, CUBLAS_OP_T, CUBLAS_OP_N, P, cols, Dk, scale,
@@ -519,7 +519,7 @@ static void ggml_cuda_op_latent_attn_indexed(ggml_backend_cuda_context & ctx, gg
                     scores.get(), w_f16.get(), q_restore.get(), mask ? (const float *) mask->data : nullptr,
                     (const int32_t *) indices->data, M, P, H, first, mask_nb1_f, indices_nb1_i);
         }
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
 
         if (!f16) {
             sgemm_strided_batched(ctx, CUBLAS_OP_N, CUBLAS_OP_N, dv, H, topk, 1.0f,
@@ -544,7 +544,7 @@ static void ggml_cuda_op_latent_attn_indexed(ggml_backend_cuda_context & ctx, gg
         const int64_t ne = (int64_t) dv*cols;
         k_latent_copy_out_indexed<<<(ne + nth - 1)/nth, nth, 0, stream>>>(
                 outbuf.get(), (float *) dst->data, dv, H, first, rows, dst_nb1_f, dst_nb2_f);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 }
 
@@ -596,7 +596,7 @@ void ggml_cuda_op_latent_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     } else {
         cache_deq.alloc(Dk*N);
         ggml_get_to_fp16_cuda(cache->type)(cache->data, cache_deq.get(), N, Dk, stream);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         cache_h = cache_deq.get();
         cache_stride = Dk;
     }
@@ -657,7 +657,7 @@ void ggml_cuda_op_latent_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         } else {
             k_latent_pack_q_scaled<<<cwn, sm_nth, sm_shmem, stream>>>(
                     qtile, q_f16.get(), q_restore.get(), Dk, 1, 0, cwn, Dk, 0, false);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             if (P > 0) hgemm_f32acc(ctx, CUBLAS_OP_T, CUBLAS_OP_N, P, cwn, Dk, scale,
                                     pk_h, Dk, q_f16.get(), Dk, 0.0f, scores.get(), PN);
             hgemm_f32acc(ctx, CUBLAS_OP_T, CUBLAS_OP_N, N, cwn, Dk, scale,
@@ -674,7 +674,7 @@ void ggml_cuda_op_latent_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                     scores.get(), w_f32.get(), nullptr,
                     mask ? (const float *) mask->data : nullptr, PN, P, T, c0, mask_nb1_f);
         }
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
 
         // ---- values: out = cacheV @ W_cache (+ prefix_v^T @ W_prefix) ----
         if (!f16) {
@@ -692,7 +692,7 @@ void ggml_cuda_op_latent_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         }
 
         // ---- copy tile -> dst (both column-major [Dv, .] contiguous) ----
-        CUDA_CHECK(cudaMemcpyAsync((float *) dst->data + c0*dv, outbuf.get(),
+        CUDA_CHECK_OOM(cudaMemcpyAsync((float *) dst->data + c0*dv, outbuf.get(),
                 (size_t) dv*cwn*sizeof(float), cudaMemcpyDeviceToDevice, stream));
     }
 }

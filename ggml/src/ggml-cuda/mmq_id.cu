@@ -382,7 +382,7 @@ void compute_row_ids(const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst,
                     ne02, ne12, n_expert_used, ne11, si1, sis1, stream);
             break;
     }
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
@@ -421,7 +421,7 @@ void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
         const size_t size_alloc = ggml_backend_buffer_get_alloc_size(src0_full->buffer, src0_full);
         if (size_alloc > size_data) {
             GGML_ASSERT(ggml_is_contiguously_allocated(src0_full));
-            CUDA_CHECK(cudaMemsetAsync((char *) src0_full->data + size_data, 0, size_alloc - size_data, stream));
+            CUDA_CHECK_OOM(cudaMemsetAsync((char *) src0_full->data + size_data, 0, size_alloc - size_data, stream));
         }
     }
 
@@ -446,7 +446,7 @@ void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
                                           + get_mmq_x_max_host(cc)*sizeof(block_q8_1_mmq);
             src1_q8_1.alloc(nbytes_src1_q8_1);
             quantize_mmq_q8_1_cuda(src1_d, src1_q8_1.get(), ne10, ne11, 1, ne10_padded, src0->type, stream);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             src1_quantized_data = src1_q8_1.get();
         }
 
@@ -526,7 +526,7 @@ void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
                     ne02, ne12, n_expert_used, ne11, si1, sis1, stream);
                 break;
         }
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     const int64_t ne11_flat = ne12*n_expert_used;
@@ -557,7 +557,7 @@ void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
         const int64_t s13 = src1->nb[3] / ts_src1;
         quantize_mmq_q8_1_cuda_id(src1_d, ids_src1, src1_q8_1, src0->type,
             ne10, s11, s12, s13, ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     const int64_t s12 = ne11*ne10_padded * sizeof(block_q8_1)/(QK8_1*sizeof(int));

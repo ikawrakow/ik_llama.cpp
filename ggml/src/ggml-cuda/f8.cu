@@ -271,7 +271,7 @@ static int ggml_cuda_mul_mat_f8_reuse(ggml_backend_cuda_context & ctx, const ggm
                     (float *)cgraph->nodes[ia]->data, stream, narrow.get(), fixed_down > 0) :
              lt.launch(down->src[0]->ne[1], m, cols, down->ne[0], (const char *)down->src[0]->data,
                     codes.get(), out_scales.get(), (float *)down->data, stream, fixed_down > 0))) {
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             return ia >= 0 ? ia : id;
         }
     }
@@ -295,7 +295,7 @@ static int ggml_cuda_mul_mat_f8_reuse(ggml_backend_cuda_context & ctx, const ggm
                     out_scales.get(), out, stream, other) ||
              launch_f8_tma_dense<6>(m, down->ne[0], cols, (const char *)down->src[0]->data, down->src[0]->nb[1], codes.get(),
                     out_scales.get(), out, stream, other))) {
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             return ia >= 0 ? ia : id;
         }
     }
@@ -311,7 +311,7 @@ static int ggml_cuda_mul_mat_f8_reuse(ggml_backend_cuda_context & ctx, const ggm
                 codes.get(), out_scales.get(), m, m);
         launch_f8_w8a8(down->src[0], m, down->ne[0], cols, down->ne[0], (const char *)down->src[0]->data,
                 codes.get(), (float *)down->data, out_scales.get(), stream);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         return id;
     }
     for (;;) {
@@ -327,7 +327,7 @@ static int ggml_cuda_mul_mat_f8_reuse(ggml_backend_cuda_context & ctx, const ggm
                 if (lt.launch_add(weight->ne[1], n, cols, dst->ne[0], (const char *)weight->data,
                         activations.get(), scales.get(), (float *)dst->data, (const float *)other_of(cgraph->nodes[ia], dst)->data,
                         (float *)cgraph->nodes[ia]->data, stream, narrow.get(), fixed > 0)) {
-                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK_OOM(cudaGetLastError());
                     return ia;
                 }
             }
@@ -340,7 +340,7 @@ static int ggml_cuda_mul_mat_f8_reuse(ggml_backend_cuda_context & ctx, const ggm
             if (ia >= 0 && launch_f8_w8a8(weight, n, weight->ne[1], cols, dst->ne[0],
                         (const char *)weight->data, activations.get(), (float *)cgraph->nodes[ia]->data, scales.get(), stream,
                         (const float *)other_of(cgraph->nodes[ia], dst)->data)) {
-                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK_OOM(cudaGetLastError());
                 return ia;
             }
             launch_f8_w8a8(weight, n, weight->ne[1], cols, dst->ne[0],
@@ -354,7 +354,7 @@ static int ggml_cuda_mul_mat_f8_reuse(ggml_backend_cuda_context & ctx, const ggm
             }
             ggml_cuda_op_mul_mat(ctx, weight, src1, dst, ggml_cuda_op_mul_mat_f8_e4m3<true>, nullptr);
         }
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         if (!cgraph) break;
         const int next = f8_next(cgraph, node_n);
         if (next >= cgraph->n_nodes || !compatible(cgraph->nodes[next], src1) || f8_lt_supported(ctx, cgraph->nodes[next]) != use_lt) break;
@@ -405,7 +405,7 @@ static int ggml_cuda_mul_mat_f8_exact(ggml_backend_cuda_context & ctx, const ggm
         } else {
             launch_f8_pp<ggml_cuda_f8_block>(cc, n, w->ne[1], cols, dst->ne[0], (const char *)w->data, activations.get(), (float *)dst->data, stream);
         }
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         const int next = f8_next(cgraph, node_n);
         if (next >= cgraph->n_nodes || !compatible(cgraph->nodes[next])) break;
         node_n = next;
@@ -564,7 +564,7 @@ static bool ggml_cuda_mul_mat_f8_id_impl(ggml_backend_cuda_context & ctx, const 
                 src->ne[0], ids->ne[0], src->ne[1], src->nb[1], src->nb[2]);
         run(nullptr);
     }
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
     return true;
 }
 
@@ -603,7 +603,7 @@ bool ggml_cuda_mul_mat_id_f8(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     else if (src0->type == GGML_TYPE_F8_E4M3_B128) launch(mul_mat_vec_f8_e4m3_id<true>);
     else if (aligned) launch(mul_mat_vec_f8_e4m3_id<false, true>);
     else launch(mul_mat_vec_f8_e4m3_id<false>);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
     return true;
 }
 
@@ -676,12 +676,12 @@ int ggml_cuda_moe_up_gate_f8(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         nv_bfloat16 * narrow = sum && cc >= 1200 ? narrow_data.alloc(ggml_nelements(fused)) : nullptr;
         if (fused && ggml_cuda_mul_mat_f8_id(ctx, src0_1, src1, ids, dst, src0_2, dst->src[4], dst->src[5], nullptr, fused,
                     narrow ? &narrow : nullptr)) {
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             if (!narrow) return i + 1;
             const int n = ggml_nelements(sum);
             f8_moe_sum<<<(n + 255)/256, 256, 0, ctx.stream()>>>(fused->ne[1], sum->ne[0], n, narrow, (const float *)sum->src[1]->data,
                     add ? (const float *)residual->data : nullptr, (float *)(add ? add : sum)->data);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             return add ? i + 3 : i + 2;
         }
         ggml_cuda_pool_alloc<float> up(ctx.pool(), ggml_nelements(dst));
@@ -697,7 +697,7 @@ int ggml_cuda_moe_up_gate_f8(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                 ggml_fused_mul_unary(ctx, unary, ggml_nelements(dst), (const float *)dst->data, up.get(),
                         (float *)dst->data, *(const float *)(dst->op_params + 1));
             }
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             if (down && ggml_cuda_mul_mat_f8_id(ctx, next->src[0], next->src[1], ids, next,
                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &routing_data)) return i + 1;
             return i;
@@ -726,7 +726,7 @@ int ggml_cuda_moe_up_gate_f8(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             else if (src0_1->type == GGML_TYPE_F8_E4M3_B128) launch(mul_mat_vec_f8_e4m3_up_gate_id<true>);
             else if (aligned) launch(mul_mat_vec_f8_e4m3_up_gate_id<false, true>);
             else launch(mul_mat_vec_f8_e4m3_up_gate_id<false>);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             return i;
         }
     }

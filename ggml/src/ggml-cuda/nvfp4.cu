@@ -395,12 +395,12 @@ void nvfp4_input::quantize(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     r.alloc(n);
     ggml_cuda_quantize_nvfp4((const float *) src1->data, q.get(), s.get(), r.get(), k, kp, n,
             src1->nb[1]/sizeof(float), scale, ctx.stream());
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 void nvfp4_input::mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, float * dst) {
     ggml_cuda_gemm_nvfp4(src0->data, q.get(), s.get(), r.get(), dst, src0->ne[1], n, k, src0->nb[1], ctx.stream());
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 bool ggml_cuda_nvfp4_same_input_scale(const ggml_tensor * a, const ggml_tensor * b) {
@@ -439,7 +439,7 @@ void ggml_cuda_up_gate_nvfp4(ggml_backend_cuda_context & ctx, const ggml_tensor 
     nvfp4_input input(ctx, src1, ggml_get_input_scale(up));
     ggml_cuda_gemm_nvfp4_glu(up->data, gate->data, input.q.get(), input.s.get(), input.r.get(), (float *) dst->data,
             up->ne[1], input.n, input.k, up->nb[1], limit, ctx.stream());
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 void ggml_cuda_gemm_nvfp4_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
@@ -449,7 +449,7 @@ void ggml_cuda_gemm_nvfp4_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const nvfp4_routing<true> routing = { ids_src, ids_dst, bounds, src0->nb[2] };
     if (fused) dispatch_nvfp4_id<true>(src0, gate, src1, dst, input, routing, alpha, limit, ctx.stream());
     else dispatch_nvfp4_id<false>(src0, gate, src1, dst, input, routing, alpha, limit, ctx.stream());
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 #else
     GGML_UNUSED(ctx); GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst);
     GGML_UNUSED(ids_src); GGML_UNUSED(ids_dst); GGML_UNUSED(bounds); GGML_UNUSED(input);

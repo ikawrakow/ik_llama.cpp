@@ -249,7 +249,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context & ctx,
             return d < l + nbytes && l < d + ggml_nbytes(t);
         };
         if (overlaps(weights) || overlaps(ids)) {
-            CUDA_CHECK(cudaMemcpyAsync(logits_copy.alloc(ggml_nelements(logits->src[0])), logits_d, nbytes, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK_OOM(cudaMemcpyAsync(logits_copy.alloc(ggml_nelements(logits->src[0])), logits_d, nbytes, cudaMemcpyDeviceToDevice, stream));
             logits_d = logits_copy.get();
         }
     }
@@ -432,7 +432,7 @@ void ggml_cuda_op_topk_moe_sqrtsp(ggml_backend_cuda_context & ctx,
             return d < l + nbytes && l < d + ggml_nbytes(t);
         };
         if (overlaps(weights) || overlaps(ids) || (scale_node && overlaps(scale_node))) {
-            CUDA_CHECK(cudaMemcpyAsync(logits_copy.alloc(ggml_nelements(logits)), logits_d, nbytes, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK_OOM(cudaMemcpyAsync(logits_copy.alloc(ggml_nelements(logits)), logits_d, nbytes, cudaMemcpyDeviceToDevice, stream));
             logits_d = logits_copy.get();
         }
     }

@@ -88,7 +88,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             Mi.data  = idx_mask.alloc(ggml_nelements(&Mi));
             k_index_to_mask<<<ggml_nrows(&Mi), 256, 0, ctx.stream()>>>((const int *)kv_idx->data, (half *)Mi.data,
                     kv_idx->ne[0], kv_idx->nb[1]/sizeof(int), Mi.ne[0]);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
             idx_dst = *dst;
             idx_dst.src[3] = &Mi;
             dst  = &idx_dst;

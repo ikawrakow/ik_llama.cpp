@@ -17,14 +17,21 @@ struct ggml_graph_node_properties {
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
+        // Destructors must not throw; clear any sticky error instead of aborting.
         if (instance != nullptr) {
-            CUDA_CHECK(cudaGraphExecDestroy(instance));
+            if (cudaGraphExecDestroy(instance) != cudaSuccess) {
+                cudaGetLastError();
+            }
         }
         if (graph != nullptr) {
-            CUDA_CHECK(cudaGraphDestroy(graph));
+            if (cudaGraphDestroy(graph) != cudaSuccess) {
+                cudaGetLastError();
+            }
         }
         if (dest_ptrs_d != nullptr) {
-            CUDA_CHECK(cudaFree(dest_ptrs_d));
+            if (cudaFree(dest_ptrs_d) != cudaSuccess) {
+                cudaGetLastError();
+            }
         }
     }
     uint64_t uid = 0;

@@ -3756,6 +3756,9 @@ bool server_context::slots_idle(){
 
         if (all_idle) {
             LOG_INFO("all slots are idle", {});
+            if (ctx) {
+                llama_try_restore_batch(ctx);
+            }
             if (system_prompt.empty() && clean_kv_cache) {
                 kv_cache_clear();
             }
@@ -5319,8 +5322,12 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 }
                 break; // break loop of n_batch
             }
-            // retry with half the batch size to try to find a free slot in the KV cache
-            n_batch /= 2;
+            // retry with a smaller batch size to try to find a free slot in the KV cache
+            const int32_t next_batch = common_next_batch_size(n_batch);
+            if (next_batch == 0) {
+                break;
+            }
+            n_batch = next_batch;
             i -= n_batch;
 
             LOG_WARNING("failed to find free space in the KV cache, retrying with smaller batch size - try increasing it via the context size or enable defragmentation", {

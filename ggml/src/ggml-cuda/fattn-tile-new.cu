@@ -735,12 +735,12 @@ static void launch_fattn_tile_new(ggml_backend_cuda_context & ctx, ggml_tensor *
         KV_max.alloc(ntiles_x);
         flash_attn_tile_new_mask_to_KV_max<ncols1><<<blocks_num_KV_max, block_dim_KV_max, 0, main_stream>>>
             ((const half2 *) mask->data, KV_max.ptr, K->ne[1]/FATTN_KQ_STRIDE, s31, s33);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     const dim3 block_dim(WARP_SIZE, nwarps, 1);
     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x*block_dim.y, 0));
+    CUDA_CHECK_OOM(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x*block_dim.y, 0));
 
     // parallel_blocks must not be larger than what the tensor size allows:
     int parallel_blocks = std::min(std::max((nsm*max_blocks_per_sm) / ntiles_total, 1), ntiles_KV);
@@ -791,7 +791,7 @@ static void launch_fattn_tile_new(ggml_backend_cuda_context & ctx, ggml_tensor *
         nb21, nb22, nb23,
         mask->nb[1]
     );
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 
     if (parallel_blocks > 1) {
         const dim3 block_dim_combine(DV, 1, 1);
@@ -801,7 +801,7 @@ static void launch_fattn_tile_new(ggml_backend_cuda_context & ctx, ggml_tensor *
         flash_attn_tile_new_combine_results<DV>
             <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
             (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 }
 

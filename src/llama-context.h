@@ -441,6 +441,9 @@ struct llama_context {
     const struct llama_model & model;
 
     struct llama_cparams        cparams;
+    uint32_t                    n_batch_orig = 0;
+    uint32_t                    n_ubatch_orig = 0;
+    int64_t                     last_restore_attempt_us = 0;
     struct llama_sampling       sampling;
     struct llama_kv_cache       kv_self;
     struct llama_context      * mtp_target_ctx   = nullptr;

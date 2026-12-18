@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 
 #if defined(GGML_USE_HIPBLAS)
 #define GGML_COMMON_DECL_HIP
@@ -83,6 +84,18 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
 
 #define CUDA_CHECK(err) CUDA_CHECK_GEN(err, cudaSuccess, cudaGetErrorString)
 
+// Like CUDA_CHECK, but turn an out-of-memory error into an exception so the
+// decode path can report it instead of aborting the process.
+#define CUDA_CHECK_OOM(err)                                                         \
+     do {                                                                           \
+        auto err_oom_ = (err);                                                      \
+        if (err_oom_ == cudaErrorMemoryAllocation || err_oom_ == cudaErrorUnknown) { \
+            cudaGetLastError();                                                     \
+            throw std::runtime_error("CUDA out of memory");                         \
+        }                                                                           \
+        CUDA_CHECK(err_oom_);                                                       \
+    } while (0)
+
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
     static const char * cublas_get_error_str(const cublasStatus_t err) {
         return cublasGetStatusString(err);
@@ -106,6 +119,15 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
 
 #define CUBLAS_CHECK(err) CUDA_CHECK_GEN(err, CUBLAS_STATUS_SUCCESS, cublas_get_error_str)
 
+#define CUBLAS_CHECK_OOM(err)                                                       \
+     do {                                                                           \
+        auto err_oom_ = (err);                                                      \
+        if (err_oom_ == CUBLAS_STATUS_ALLOC_FAILED) {                               \
+            throw std::runtime_error("cuBLAS out of memory");                       \
+        }                                                                           \
+        CUBLAS_CHECK(err_oom_);                                                     \
+    } while (0)
+
 #if !defined(GGML_USE_HIPBLAS)
 static const char * cu_get_error_str(CUresult err) {
     const char * err_str;
@@ -113,6 +135,15 @@ static const char * cu_get_error_str(CUresult err) {
     return err_str;
 }
 #define CU_CHECK(err) CUDA_CHECK_GEN(err, CUDA_SUCCESS, cu_get_error_str)
+
+#define CU_CHECK_OOM(err)                                                           \
+     do {                                                                           \
+        auto err_oom_ = (err);                                                      \
+        if (err_oom_ == CUDA_ERROR_OUT_OF_MEMORY) {                                 \
+            throw std::runtime_error("CUDA out of memory");                         \
+        }                                                                           \
+        CU_CHECK(err_oom_);                                                         \
+    } while (0)
 #endif
 
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
@@ -121,7 +152,7 @@ static const char * cu_get_error_str(CUresult err) {
             static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = { false };                         \
             const int   id                                                = ggml_cuda_get_device();            \
             if (!shared_memory_limit_raised[id]) {                                                             \
-                CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes)); \
+                CUDA_CHECK_OOM(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes)); \
                 shared_memory_limit_raised[id] = true;                                                         \
             }                                                                                                  \
         } while (0)
@@ -1056,6 +1087,7 @@ struct ggml_backend_cuda_context {
     bool  dsv4_hc     = true; // fused HC rms_norm + mixes GEMM (+ Sinkhorn epilogue). Use -cuda dsv4-hc=0 to disable
 #ifdef USE_CUDA_GRAPH
     bool use_cuda_graph = true;
+    bool disable_cuda_graphs_due_to_oom = false;
     int  max_graphs = 0;
 
     ggml_cuda_graph * cur_graph = nullptr;
@@ -1075,7 +1107,7 @@ struct ggml_backend_cuda_context {
     cudaStream_t stream(int device, int stream) {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
-            CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+            CUDA_CHECK_OOM(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
         }
         return streams[device][stream];
     }
@@ -1087,8 +1119,8 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handle(int device) {
         if (cublas_handles[device] == nullptr) {
             ggml_cuda_set_device(device);
-            CUBLAS_CHECK(cublasCreate(&cublas_handles[device]));
-            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device], CUBLAS_TF32_TENSOR_OP_MATH));
+            CUBLAS_CHECK_OOM(cublasCreate(&cublas_handles[device]));
+            CUBLAS_CHECK_OOM(cublasSetMathMode(cublas_handles[device], CUBLAS_TF32_TENSOR_OP_MATH));
         }
         return cublas_handles[device];
     }
@@ -1101,7 +1133,7 @@ struct ggml_backend_cuda_context {
     // memory nodes to captured CUDA graphs. Bind a per-(device, stream) workspace instead.
     cublasHandle_t cublas_handle(int device, cudaStream_t stream) {
         cublasHandle_t handle = cublas_handle(device);
-        CUBLAS_CHECK(cublasSetStream(handle, stream));
+        CUBLAS_CHECK_OOM(cublasSetStream(handle, stream));
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2))
         for (int is = 0; is < GGML_CUDA_MAX_STREAMS; ++is) {
             if (streams[device][is] != stream) {
@@ -1110,9 +1142,9 @@ struct ggml_backend_cuda_context {
             const size_t size = ggml_cuda_info().devices[device].cc >= 900 ? (size_t) 32 << 20 : (size_t) 4 << 20;
             if (cublas_workspaces[device][is] == nullptr) {
                 ggml_cuda_set_device(device);
-                CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][is], size));
+                CUDA_CHECK_OOM(cudaMalloc(&cublas_workspaces[device][is], size));
             }
-            CUBLAS_CHECK(cublasSetWorkspace(handle, cublas_workspaces[device][is], size));
+            CUBLAS_CHECK_OOM(cublasSetWorkspace(handle, cublas_workspaces[device][is], size));
             break;
         }
 #endif
@@ -1122,11 +1154,11 @@ struct ggml_backend_cuda_context {
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES];
 
-    static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(int device);
+    static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(int device, cudaStream_t stream);
 
     ggml_cuda_pool & pool(int device) {
         if (pools[device] == nullptr) {
-            pools[device] = new_pool_for_device(device);
+            pools[device] = new_pool_for_device(device, stream(device, 0));
         }
         return *pools[device];
     }

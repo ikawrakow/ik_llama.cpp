@@ -912,7 +912,7 @@ static bool launch_f8_tma(int K, int M, int cols, const char * x, const char * x
     static int limit[GGML_CUDA_MAX_DEVICES] = {};
     const int id = ggml_cuda_get_device();
     if (bytes > limit[id]) {
-        CUDA_CHECK(cudaFuncSetAttribute((mul_mat_f8_tma<RN, UG, BLK, ADD>), cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        CUDA_CHECK_OOM(cudaFuncSetAttribute((mul_mat_f8_tma<RN, UG, BLK, ADD>), cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
         limit[id] = bytes;
     }
     mul_mat_f8_tma<RN, UG, BLK, ADD><<<cg > 0 ? dim3(cg, (M/128)*(((cols+BN-1)/BN+cg-1)/cg)) : dim3(M/128, (cols+BN-1)/BN+routing.experts), 256, bytes, stream>>>(K, M, expert_rows, x, xg, z, zb,
