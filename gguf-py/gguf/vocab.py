@@ -675,7 +675,7 @@ class MistralVocab(Vocab):
 
         # Find the tokenizer files
         all_files = [f.as_posix() for f in base_path.glob("**/*") if f.is_file()]
-        valid_tokenizer_files = _filter_valid_tokenizer_files(all_files)
+        valid_tokenizer_files = dict(_filter_valid_tokenizer_files(all_files))
 
         if len(valid_tokenizer_files) == 0:
             raise ValueError(f"No tokenizer file found in the directory: {base_path}")
@@ -689,10 +689,10 @@ class MistralVocab(Vocab):
                 f"Multiple tokenizer files found in {base_path}. Using {tokenizer_file}"
             )
         else:
-            tokenizer_file = valid_tokenizer_files[0]
+            tokenizer_file = next(iter(valid_tokenizer_files))
 
         self.tokenizer = MistralTokenizer.from_file(
-            base_path / tokenizer_file
+            valid_tokenizer_files[tokenizer_file]
         ).instruct_tokenizer.tokenizer
         self.tokenizer_type = (
             MistralTokenizerType.tekken
