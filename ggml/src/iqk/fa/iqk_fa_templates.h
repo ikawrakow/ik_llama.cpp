@@ -230,6 +230,7 @@ struct HelperF16 final : public BaseHelper {
         v1 = F16::load(dr, i + 0);
         v2 = F16::load(dr, i + 1);
     }
+    inline F16::Data load(int l, int i) const { return F16::load(Base::lblock(l), i); }
 };
 
 template <int D> struct block_q8_KV {
@@ -1069,6 +1070,7 @@ struct FlashQKV {
 
     template <typename VHelper, typename FMS>
     inline void accumulate_qkv_1(const VHelper& vh, const FMS& fms) {
+        constexpr int n_step = D/F16::block_size;
         static_assert(q_step == FMS::q_step);
         typename F16::Data vq[D/F16::block_size];
         if (fms.need_scaling[0] == 2) {
@@ -1086,19 +1088,31 @@ struct FlashQKV {
             auto vs1 = F16::set1(fms.cache[l + 1]);
             auto vs2 = F16::set1(fms.cache[l + 2]);
             auto vs3 = F16::set1(fms.cache[l + 3]);
-            for (int i = 0; i < D/F16::block_size; i += 2) {
-                vh.load(l+0, i, v0, v1);
-                vq[i+0] = F16::fmadd(vq[i+0], v0, vs0);
-                vq[i+1] = F16::fmadd(vq[i+1], v1, vs0);
-                vh.load(l+1, i, v0, v1);
-                vq[i+0] = F16::fmadd(vq[i+0], v0, vs1);
-                vq[i+1] = F16::fmadd(vq[i+1], v1, vs1);
-                vh.load(l+2, i, v0, v1);
-                vq[i+0] = F16::fmadd(vq[i+0], v0, vs2);
-                vq[i+1] = F16::fmadd(vq[i+1], v1, vs2);
-                vh.load(l+3, i, v0, v1);
-                vq[i+0] = F16::fmadd(vq[i+0], v0, vs3);
-                vq[i+1] = F16::fmadd(vq[i+1], v1, vs3);
+            for (int i = 0; i < n_step/2; ++i) {
+                vh.load(l+0, 2*i, v0, v1);
+                vq[2*i+0] = F16::fmadd(vq[2*i+0], v0, vs0);
+                vq[2*i+1] = F16::fmadd(vq[2*i+1], v1, vs0);
+                vh.load(l+1, 2*i, v0, v1);
+                vq[2*i+0] = F16::fmadd(vq[2*i+0], v0, vs1);
+                vq[2*i+1] = F16::fmadd(vq[2*i+1], v1, vs1);
+                vh.load(l+2, 2*i, v0, v1);
+                vq[2*i+0] = F16::fmadd(vq[2*i+0], v0, vs2);
+                vq[2*i+1] = F16::fmadd(vq[2*i+1], v1, vs2);
+                vh.load(l+3, 2*i, v0, v1);
+                vq[2*i+0] = F16::fmadd(vq[2*i+0], v0, vs3);
+                vq[2*i+1] = F16::fmadd(vq[2*i+1], v1, vs3);
+            }
+            if constexpr (2*(n_step/2) < n_step) {
+                static_assert(std::is_same_v<VHelper, HelperF16>);
+                constexpr int last = n_step - 1;
+                v0 = vh.load(l+0, last);
+                vq[last] = F16::fmadd(vq[last], v0, vs0);
+                v0 = vh.load(l+1, last);
+                vq[last] = F16::fmadd(vq[last], v0, vs1);
+                v0 = vh.load(l+2, last);
+                vq[last] = F16::fmadd(vq[last], v0, vs2);
+                v0 = vh.load(l+3, last);
+                vq[last] = F16::fmadd(vq[last], v0, vs3);
             }
         }
         for (int i = 0; i < D/F16::block_size; ++i) F16::store(qkv_cache + F16::block_size*i, vq[i]);
@@ -1109,6 +1123,7 @@ struct FlashQKV {
     template <typename VHelper, typename FMS>
     inline void accumulate_qkv(const VHelper& vh, const FMS& fms) {
         static_assert(q_step == FMS::q_step);
+        constexpr int n_step = D/F16::block_size;
         if constexpr (q_step == 1) {
             accumulate_qkv_1(vh, fms);
             return;
@@ -1126,7 +1141,7 @@ struct FlashQKV {
             }
         }
 #ifdef __AVX512F__
-        if constexpr ((D/F16::block_size)%4 == 0) {
+        if constexpr (n_step%4 == 0) {
             typename F16::Data v[16];
             typename F16::Data vs[4];
             for (int i = 0; i < D/F16::block_size; i += 4) {
@@ -1162,7 +1177,8 @@ struct FlashQKV {
 #ifdef __AVX2__
         typename F16::Data vs[4];
 #endif
-        for (int i = 0; i < D/F16::block_size; i += 2) {
+        for (int ii = 0; ii < n_step/2; ++ii) {
+            int i = 2*ii;
             for (int l = 0; l < k_step; l += 4) {
                 vh.load(l+0, i, v[0], v[4]);
                 vh.load(l+1, i, v[1], v[5]);
@@ -1194,11 +1210,39 @@ struct FlashQKV {
                 }
             }
         }
+        if constexpr (2*(n_step/2) < n_step) {
+            static_assert(std::is_same_v<VHelper, HelperF16>);
+            constexpr int last = n_step - 1;
+            for (int l = 0; l < k_step; l += 4) {
+                v[0] = vh.load(l+0, last);
+                v[1] = vh.load(l+1, last);
+                v[2] = vh.load(l+2, last);
+                v[3] = vh.load(l+3, last);
+                for (int j = 0; j < q_step; ++j) {
+                    auto R = qkv_cache + D*j;
+                    auto s = F16::load(R + F16::block_size*last);
+#ifdef __AVX2__
+                    F16::set4(fms.cache + k_step*j + l, vs);
+                    for (int k = 0; k < 4; ++k) {
+                        s = F16::fmadd(s, v[k+0], vs[k]);
+                    }
+#else
+                    auto vs = F16::set4(fms.cache + k_step*j + l);
+                    s = F16::fmadd_lane0(s, v[0], vs);
+                    s = F16::fmadd_lane1(s, v[1], vs);
+                    s = F16::fmadd_lane2(s, v[2], vs);
+                    s = F16::fmadd_lane3(s, v[3], vs);
+#endif
+                    F16::store(R + F16::block_size*last, s);
+                }
+            }
+        }
     }
 
     template <typename VHelper, typename FMS>
     inline void accumulate_qkv(int nq1, const VHelper& vh, const FMS& fms) {
         static_assert(q_step == FMS::q_step);
+        constexpr int n_step = D/F16::block_size;
         if (nq1 == 1) {
             accumulate_qkv_1(vh, fms);
             return;
@@ -1216,7 +1260,8 @@ struct FlashQKV {
                 }
             }
         }
-        for (int i = 0; i < D/F16::block_size; i += 2) {
+        for (int ii = 0; ii < n_step/2; ++ii) {
+            int i = 2*ii;
             for (int l = 0; l < k_step; l += 4) {
                 vh.load(l+0, i, v[0], v[4]);
                 vh.load(l+1, i, v[1], v[5]);
@@ -1237,6 +1282,26 @@ struct FlashQKV {
                     s2 = F16::fmadd_lane3(s2, v[7], vs);
                     F16::store(R + F16::block_size*(i+0), s1);
                     F16::store(R + F16::block_size*(i+1), s2);
+                }
+            }
+        }
+        if constexpr (2*(n_step/2) < n_step) {
+            static_assert(std::is_same_v<VHelper, HelperF16>);
+            constexpr int last = n_step - 1;
+            for (int l = 0; l < k_step; l += 4) {
+                v[0] = vh.load(l+0, last);
+                v[1] = vh.load(l+1, last);
+                v[2] = vh.load(l+2, last);
+                v[3] = vh.load(l+3, last);
+                for (int j = 0; j < nq1; ++j) {
+                    auto R = qkv_cache + D*j;
+                    auto s = F16::load(R + F16::block_size*last);
+                    auto vs = F16::set4(fms.cache + k_step*j + l);
+                    s = F16::fmadd_lane0(s, v[0], vs);
+                    s = F16::fmadd_lane1(s, v[1], vs);
+                    s = F16::fmadd_lane2(s, v[2], vs);
+                    s = F16::fmadd_lane3(s, v[3], vs);
+                    F16::store(R + F16::block_size*last, s);
                 }
             }
         }
@@ -2429,6 +2494,8 @@ IQK_FA_CASE(iqk_fa_192_192);
 IQK_FA_CASE(iqk_fa_256_256);
 IQK_FA_CASE(iqk_fa_128_128);
 IQK_FA_CASE(iqk_fa_96_96);
+IQK_FA_CASE(iqk_fa_80_80);
+IQK_FA_CASE(iqk_fa_72_72);
 IQK_FA_CASE(iqk_fa_64_64);
 
 #endif

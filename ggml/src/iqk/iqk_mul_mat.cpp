@@ -1609,6 +1609,8 @@ static inline bool iqk_fa_shape_supported(int Dk, int Dv) {
            (Dk == 256 && Dv == 256) ||
            (Dk == 128 && Dv == 128) ||
            (Dk ==  96 && Dv ==  96) ||
+           (Dk ==  80 && Dv ==  80) ||
+           (Dk ==  72 && Dv ==  72) ||
            (Dk ==  64 && Dv ==  64);
 }
 
@@ -1871,6 +1873,16 @@ bool iqk_flash_attn_impl(int int_type_k,         // type of k
 
     if (Dk == 96 && Dv == 96) {
         return iqk_fa_96_96(int_type_k, int_type_v, nq1, nk1, stride_q, stride_k, stride_v, stride_m, stride_qkv,
+                q, k, v, mask, scale, softcap, qkv, sinksf, sink_stride, M, S);
+    }
+
+    if (Dk == 80 && Dv == 80) {
+        return iqk_fa_80_80(int_type_k, int_type_v, nq1, nk1, stride_q, stride_k, stride_v, stride_m, stride_qkv,
+                q, k, v, mask, scale, softcap, qkv, sinksf, sink_stride, M, S);
+    }
+
+    if (Dk == 72 && Dv == 72) {
+        return iqk_fa_72_72(int_type_k, int_type_v, nq1, nk1, stride_q, stride_k, stride_v, stride_m, stride_qkv,
                 q, k, v, mask, scale, softcap, qkv, sinksf, sink_stride, M, S);
     }
 

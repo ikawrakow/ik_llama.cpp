@@ -190,6 +190,7 @@ if (GGML_IQK_MUL_MAT)
                             iqk/fa/iqk_fa_256_256.cpp
                             iqk/fa/iqk_fa_128_128.cpp
                             iqk/fa/iqk_fa_96_96.cpp
+                            iqk/fa/iqk_fa_80_80.cpp
                             iqk/fa/iqk_fa_64_64.cpp
                             iqk/iqk_gemm_floats.cpp
                             iqk/iqk_gemm_kquants.cpp
