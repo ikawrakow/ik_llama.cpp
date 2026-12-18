@@ -128,6 +128,12 @@ llama_test(test-ngram-cache)
 llama_build(test-mamba2.cpp)
 llama_test(test-mamba2)
 
+if (GGML_IQK_MUL_MAT)
+    llama_build(test-delta-net.cpp)
+    target_include_directories(test-delta-net PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    llama_test(test-delta-net)
+endif()
+
 # build test-tokenizer-0 target once and add many tests
 add_executable(test-tokenizer-0 test-tokenizer-0.cpp)
 target_link_libraries(test-tokenizer-0 PRIVATE common)
