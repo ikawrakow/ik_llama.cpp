@@ -396,8 +396,6 @@ static void indexer_score_bm_cuda(const half2 * q, const ggml_tensor * k, const 
     CUDA_CHECK(cudaGetLastError());
 }
 
-#if !defined(GGML_USE_MUSA)
-
 static __device__ __forceinline__ uint32_t topk_float_to_key(float x) {
     const uint32_t b = __float_as_uint(x) == 0x80000000u ? 0u : __float_as_uint(x);
     return b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
@@ -426,6 +424,8 @@ static __device__ __forceinline__ int topk_block_exclusive_sum(int v, int * scra
     __syncthreads();
     return before + sum - v;
 }
+
+#if !defined(GGML_USE_MUSA)
 
 // radix select of the k largest values per row, sorted by value (-0 equal to +0), lower column first on ties
 template <int block_size>
@@ -651,49 +651,114 @@ static __global__ void k_copy_selected_blocks(int n_top_k_blocks, int r, const i
     }
 }
 
+template <int block_size>
+static __global__ void k_indexer_partial_blocks(const float * score, const int * selected, const int * extra,
+        const half * bias, int * dst, int n_blocks, int nneed, int r, int n_kv, int stride_sel, size_t nbm, size_t nbias) {
+    const int row = blockIdx.x;
+    extra = (const int *)((const char *)extra + row*nbm);
+    if (!extra[r-1]) return;
+
+    const int tid = threadIdx.x;
+    const int limit = nneed*r;
+    score += row*n_blocks;
+    selected += row*stride_sel;
+    bias = (const half *)((const char *)bias + row*nbias);
+    dst += row*(limit + r - 1);
+
+    __shared__ uint64_t keys[block_size];
+    __shared__ int scratch[block_size/WARP_SIZE];
+    uint64_t cutoff = 0;
+    int n = 0;
+    // First find the worst selected key, then the best key below each cutoff
+    for (int pass = 0; n < limit; ++pass) {
+        uint64_t best = pass == 0 ? ~uint64_t(0) : 0;
+        for (int i = tid; i < (pass == 0 ? nneed : n_blocks); i += block_size) {
+            const int b = pass == 0 ? selected[i] : i;
+            const uint64_t key = (uint64_t(topk_float_to_key(score[b])) << 32) | uint32_t(~b);
+            if (pass == 0 ? key < best : key < cutoff && key > best) best = key;
+        }
+        keys[tid] = best;
+        __syncthreads();
+        for (int step = block_size/2; step > 0; step /= 2) {
+            if (tid < step) {
+                const uint64_t other = keys[tid + step];
+                if (pass == 0 ? other < keys[tid] : other > keys[tid]) keys[tid] = other;
+            }
+            __syncthreads();
+        }
+        cutoff = keys[0];
+        if (!cutoff) break;
+        const int b = ~uint32_t(cutoff);
+        const int count = pass == 0 ? limit : r;
+        for (int i = 0; i < count && n < limit; i += block_size) {
+            const int j = i + tid;
+            const int cell = j >= count ? n_kv : pass == 0 ? dst[j] : b*r + j;
+            const bool keep = cell < n_kv && bias[cell] == __float2half(0.0f);
+            int total;
+            const int pos = n + topk_block_exclusive_sum<block_size>(keep, scratch, total);
+            if (keep && pos < limit) dst[pos] = cell;
+            n += total;
+        }
+        if (score[b] == -INFINITY) break;
+    }
+    // -inf ties are taken in cell order, as in the cellwise selection
+    for (int i = 0; i < n_kv && n < limit; i += block_size) {
+        const int cell = i + tid;
+        const bool keep = cell < n_kv && bias[cell] == __float2half(-INFINITY);
+        int total;
+        const int pos = n + topk_block_exclusive_sum<block_size>(keep, scratch, total);
+        if (keep && pos < limit) dst[pos] = cell;
+        n += total;
+    }
+}
+
 static void indexer_select_top_k_bm(ggml_backend_cuda_context & ctx, const float * score, int * dst, const int32_t * extra,
-        int nkcols, int nrows, int n_top_k_cells, int r, size_t nbm) {
+        int nkcols, int nrows, int n_top_k_cells, int r, size_t nbm, const half * bias, size_t nbias, int n_kv) {
     constexpr int k_block_size = 256;
     int n_top_k_blocks = n_top_k_cells/r;
+    auto copy_blocks = [&](const int * selected, int stride_sel) {
+        int nbl = (n_top_k_blocks + 1 + k_block_size - 1)/k_block_size;
+        dim3 grid = dim3(nbl, nrows, 1);
+        k_copy_selected_blocks<<<grid, k_block_size, 0, ctx.stream()>>>(n_top_k_blocks, r, selected, extra, dst, nbm, stride_sel);
+        CUDA_CHECK(cudaGetLastError());
+        k_indexer_partial_blocks<k_block_size><<<nrows, k_block_size, 0, ctx.stream()>>>(score, selected, extra, bias, dst,
+                nkcols, n_top_k_blocks, r, n_kv, stride_sel, nbm, nbias);
+        CUDA_CHECK(cudaGetLastError());
+    };
 #if !defined(GGML_USE_MUSA)
     constexpr int max_sorted = 4096; // P*8 bytes of shared memory
     int P = 1;
     while (P < n_top_k_blocks) P *= 2;
-    // a single row is faster on the CUB radix sort when CUB is available;
+    // the partial-block pass needs the lower block index first on ties: radix select, else the one-row CUB radix sort;
     // on HIP (no CUB), argsort_f32_i32_cuda_cub falls back to shared-memory bitonic sort
     // which fails with hipErrorInvalidConfiguration once ncols > 1024.
-#if defined(GGML_USE_HIPBLAS)
-    const bool use_radix_select = (nrows >= 1 && P <= max_sorted);
-#else
-    const bool use_radix_select = (nrows > 1 && P <= max_sorted);
-#endif
-    if (use_radix_select) {
+    if (P <= max_sorted) {
         ggml_cuda_pool_alloc<int> selected(ctx.pool(), n_top_k_blocks*nrows);
         k_topk_select<512><<<nrows, 512, P*sizeof(uint64_t), ctx.stream()>>>(score, selected.get(), nkcols, n_top_k_blocks, P);
         CUDA_CHECK(cudaGetLastError());
-        int nbl = (n_top_k_blocks + 1 + k_block_size - 1)/k_block_size;
-        dim3 grid = dim3(nbl, nrows, 1);
-        k_copy_selected_blocks<<<grid, k_block_size, 0, ctx.stream()>>>(n_top_k_blocks, r, selected.get(), extra, dst, nbm, n_top_k_blocks);
-        return;
-    }
-#endif
-#ifdef CUB_TOP_K_AVAILABLE
-    if (nrows == 1 && nkcols >= 2*n_top_k_blocks) {
-        ggml_cuda_pool_alloc<int> selected(ctx.pool(), n_top_k_blocks*nrows);
-        cub_topk_select(ctx, nkcols, n_top_k_blocks, score, selected.get());
-        CUDA_CHECK(cudaGetLastError());
-        int nbl = (n_top_k_blocks + 1 + k_block_size - 1)/k_block_size;
-        dim3 grid = dim3(nbl, nrows, 1);
-        k_copy_selected_blocks<<<grid, k_block_size, 0, ctx.stream()>>>(n_top_k_blocks, r, selected.get(), extra, dst, nbm, n_top_k_blocks);
+        copy_blocks(selected.get(), n_top_k_blocks);
         return;
     }
 #endif
     ggml_cuda_pool_alloc<int> selected(ctx.pool(), nkcols*nrows);
-    argsort_f32_i32_cuda_cub(ctx.pool(), score, selected.get(), nkcols, nrows, GGML_SORT_ORDER_DESC, ctx.stream());
-    CUDA_CHECK(cudaGetLastError());
-    int nbl = (n_top_k_blocks + 1 + k_block_size - 1)/k_block_size;
-    dim3 grid = dim3(nbl, nrows, 1);
-    k_copy_selected_blocks<<<grid, k_block_size, 0, ctx.stream()>>>(n_top_k_blocks, r, selected.get(), extra, dst, nbm, nkcols);
+    for (int row = 0; row < nrows; ++row) {
+        argsort_f32_i32_cuda_cub(ctx.pool(), score + row*nkcols, selected.get() + row*nkcols, nkcols, 1, GGML_SORT_ORDER_DESC, ctx.stream());
+        CUDA_CHECK(cudaGetLastError());
+    }
+    copy_blocks(selected.get(), nkcols);
+}
+
+static void indexer_score_cells(cudaStream_t stream, const float * kq, const float * w, const char * m, ggml_type mtype,
+        const int * c, float * score, int n_kv, int nkcol, int nhead, size_t nbm, int nrows) {
+    constexpr int k_block_size = 256;
+    const dim3 grid(nrows, (n_kv + k_block_size - 1)/k_block_size, 1);
+    if (mtype == GGML_TYPE_F32) {
+        k_fused_relu_mul_sum_rows_3<<<grid, k_block_size, 0, stream>>>(kq, w, (const float *)m, c, score, n_kv, nkcol, nhead, nbm);
+    } else if (mtype == GGML_TYPE_I32) {
+        k_fused_relu_mul_sum_rows_3<<<grid, k_block_size, 0, stream>>>(kq, w, (const int *)m, c, score, n_kv, nkcol, nhead, nbm);
+    } else {
+        k_fused_relu_mul_sum_rows_3<<<grid, k_block_size, 0, stream>>>(kq, w, (const half *)m, c, score, n_kv, nkcol, nhead, nbm);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -809,12 +874,15 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             GGML_ASSERT(top_k_out->ne[1] == q->ne[2] && top_k_out->ne[0] <= n_kv);
         }
     }
+    bool block_scores = false;
     auto finish_rows = [&](const float * score, int * sorted, int nrows, int first_row) {
         int * out = (int *)((char *)dst->data + first_row*dst->nb[1]);
         if (!select_groups) {
-            if (c && bm) {
+            if (block_scores) {
                 int nbmask = (k->ne[1] + 31)/32;
-                indexer_select_top_k_bm(ctx, score, out, (const int *)((const char *)bm->data + first_row*bm->nb[1]) + nbmask, k->ne[1], nrows, n_top_k, group_size, bm->nb[1]);
+                auto extra = (const int *)((const char *)bm->data + first_row*bm->nb[1]) + nbmask;
+                auto bias = (const half *)((const char *)m->data + first_row*m->nb[1]);
+                indexer_select_top_k_bm(ctx, score, out, extra, k->ne[1], nrows, n_top_k, group_size, bm->nb[1], bias, m->nb[1], n_kv);
             } else {
                 indexer_select_top_k(ctx, score, sorted, out, n_kv, nrows, dst->ne[0]);
             }
@@ -838,7 +906,8 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if ((k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) && q->type == GGML_TYPE_F32) {
         const bool use_mma = new_mma_available(ggml_cuda_info().devices[ctx.device].cc) && q->ne[0] == 128 && q->ne[1] <= 64 &&
             (!c || (ratio > 1 && (q->ne[2] >= indexer_score_rows_per_block || k->ne[1] <= 262144)));
-        bool needs_sorted = needs_sorted_array(n_kv, q->ne[2], dst->ne[0], select_groups);
+        const bool block_route = use_mma && c && bm && !select_groups;
+        bool needs_sorted = !block_route && needs_sorted_array(n_kv, q->ne[2], dst->ne[0], select_groups);
         constexpr size_t k_max_buf_size = 1 << 29; //28;
         size_t per_row = (use_mma ? 0 : k->ne[1]*q->ne[1]*sizeof(float)) + size_t(n_kv)*((needs_sorted ? sizeof(int) : 0) + sizeof(float)) + q->ne[0]*q->ne[1]*sizeof(half);
         int max_rows = (k_max_buf_size + per_row - 1)/per_row;
@@ -853,6 +922,8 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         ggml_cuda_pool_alloc<int>   sorted(ctx.pool());
         if (needs_sorted) {
             sorted.alloc(int64_t(n_kv)*max_rows);
+        } else if (!block_route && (max_rows == 1 || q->ne[2] % max_rows == 1) && needs_sorted_array(n_kv, 1, dst->ne[0], select_groups)) {
+            sorted.alloc(n_kv);
         }
         ggml_cuda_pool_alloc<half>  q_f16(ctx.pool(), q->ne[0]*q->ne[1]*max_rows);
         ggml_cuda_pool_alloc<half>  k_f16(ctx.pool());
@@ -890,6 +961,7 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                 if (c && bm) {
                     auto bm_data = (const uint32_t *)((const char *)bm->data + first_row*bm->nb[1]);
                     indexer_score_bm_cuda(q_data, k, w_data, bm_data, score.get(), bm->nb[1], nrows, q->ne[1], ctx.stream());
+                    block_scores = true;
                 } else {
                     const int r = c ? ratio : 1;
                     auto m_data = (const char *)m->data + first_row*m->nb[1];
@@ -914,28 +986,8 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
             if (c) {
-                int nblocks = (n_kv + k_block_size - 1)/k_block_size;
-                dim3 grid(nrows, nblocks, 1);
-                if (m->type == GGML_TYPE_F32) {
-                    k_fused_relu_mul_sum_rows_3<<<grid, k_block_size, 0, ctx.stream()>>>(kq.get(),
-                            (const float *)w->data + first_row*q->ne[1],
-                            (const float *)((const char *)m->data + first_row*m->nb[1]),
-                            (const int *)c->data,
-                            score.get(), n_kv, k->ne[1], q->ne[1], m->nb[1]);
-                } else if (m->type == GGML_TYPE_I32) {
-                    k_fused_relu_mul_sum_rows_3<<<grid, k_block_size, 0, ctx.stream()>>>(kq.get(),
-                            (const float *)w->data + first_row*q->ne[1],
-                            (const int   *)((const char *)m->data + first_row*m->nb[1]),
-                            (const int *)c->data,
-                            score.get(), n_kv, k->ne[1], q->ne[1], m->nb[1]);
-                } else {
-                    k_fused_relu_mul_sum_rows_3<<<grid, k_block_size, 0, ctx.stream()>>>(kq.get(),
-                            (const float *)w->data + first_row*q->ne[1],
-                            (const half  *)((const char *)m->data + first_row*m->nb[1]),
-                            (const int *)c->data,
-                            score.get(), n_kv, k->ne[1], q->ne[1], m->nb[1]);
-                }
-                CUDA_CHECK(cudaGetLastError());
+                indexer_score_cells(ctx.stream(), kq.get(), (const float *)w->data + first_row*q->ne[1],
+                        (const char *)m->data + first_row*m->nb[1], m->type, (const int *)c->data, score.get(), n_kv, k->ne[1], q->ne[1], m->nb[1], nrows);
             } else {
                 int nblocks = (k->ne[1] + k_block_size - 1)/k_block_size;
                 dim3 grid(nrows, nblocks, 1);
@@ -1022,7 +1074,9 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                        (const float *)q_data, q->ne[0],
                     &beta,      kq.get(),     k->ne[1]));
         }
-        if (m->type == GGML_TYPE_F32) {
+        if (c) {
+            indexer_score_cells(ctx.stream(), kq.get(), w_data, m_data, m->type, (const int *)c->data, score.get(), n_kv, k->ne[1], q->ne[1], m->nb[1], nrows);
+        } else if (m->type == GGML_TYPE_F32) {
             k_fused_relu_mul_sum_rows<<<nrows, k_block_size, 0, ctx.stream()>>>(kq.get(), w_data, (const float *)m_data,
                     score.get(), k->ne[1], q->ne[1], m->nb[1]);
         } else if (m->type == GGML_TYPE_I32) {
