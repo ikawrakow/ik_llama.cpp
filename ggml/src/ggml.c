@@ -5139,6 +5139,9 @@ static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size 
 struct ggml_numa_node {
     uint32_t cpus[GGML_NUMA_MAX_CPUS]; // hardware threads on this node
     uint32_t n_cpus;
+#if defined(__gnu_linux__)
+    cpu_set_t allowed; // node CPUs within the inherited affinity
+#endif
 };
 
 struct ggml_numa_nodes {
@@ -5148,9 +5151,10 @@ struct ggml_numa_nodes {
     uint32_t total_cpus; // hardware threads on system
     uint32_t current_node; // node on which main process is executing
 #if defined(__gnu_linux__)
-    cpu_set_t cpuset; // cpuset from numactl
-#else
-    uint32_t cpuset; // no NUMA support outside of Linux at this time. Use a portable datatype
+    cpu_set_t cpuset; // inherited at NUMA initialization
+    uint32_t allowed_nodes[GGML_NUMA_MAX_NODES]; // physical node IDs for distribute
+    uint32_t n_allowed_nodes;
+    bool omp_bound;
 #endif
 };
 
@@ -5235,21 +5239,6 @@ inline static void ggml_critical_section_end(void) {
     atomic_flag_clear(&g_state_critical);
 }
 
-#if defined(__gnu_linux__)
-static cpu_set_t ggml_get_numa_affinity(void) {
-    cpu_set_t cpuset;
-    pthread_t thread;
-    thread = pthread_self();
-    CPU_ZERO(&cpuset);
-    pthread_getaffinity_np(thread, sizeof(cpu_set_t), &cpuset);
-    return cpuset;
-}
-#else
-static uint32_t ggml_get_numa_affinity(void) {
-    return 0; // no NUMA support
-}
-#endif
-
 void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     if (g_state.numa.n_nodes > 0) {
         fprintf(stderr, "ggml_numa_init: NUMA already initialized\n");
@@ -5277,7 +5266,16 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 
     GGML_PRINT_DEBUG("numa strategy %u\n",g_state.numa.numa_strategy);
 
-    g_state.numa.cpuset = ggml_get_numa_affinity();
+    rv = pthread_getaffinity_np(pthread_self(), sizeof(g_state.numa.cpuset), &g_state.numa.cpuset);
+    if (rv) {
+        GGML_PRINT("warning: cannot determine NUMA CPU affinity: %s\n", strerror(rv));
+        return;
+    }
+#if defined(GGML_USE_OPENMP) && _OPENMP >= 201511
+    // With multiple bound places the initial thread's mask describes only its own place.
+    // Leave worker placement to the runtime instead of confining the team to that mask.
+    g_state.numa.omp_bound = omp_get_proc_bind() != omp_proc_bind_false && omp_get_num_places() > 1;
+#endif
 
     // enumerate nodes
     while (g_state.numa.n_nodes < GGML_NUMA_MAX_NODES) {
@@ -5310,7 +5308,8 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     getcpu_ret = syscall(SYS_getcpu, &current_cpu, &g_state.numa.current_node);
 #endif
 
-    if (g_state.numa.n_nodes < 1 || g_state.numa.total_cpus < 1 || getcpu_ret != 0) {
+    if (g_state.numa.n_nodes < 1 || g_state.numa.total_cpus < 1 || getcpu_ret != 0 ||
+            g_state.numa.current_node >= g_state.numa.n_nodes) {
         g_state.numa.n_nodes = 0;
         return;
     }
@@ -5321,15 +5320,24 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
         struct ggml_numa_node * node = &g_state.numa.nodes[n];
         GGML_PRINT_DEBUG("CPUs on node %u:", n);
         node->n_cpus = 0;
+        CPU_ZERO(&node->allowed);
         for (uint32_t c = 0; c < g_state.numa.total_cpus; ++c) {
             rv = snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/cpu%u", n, c);
             GGML_ASSERT(rv > 0 && (unsigned)rv < sizeof(path));
             if (stat(path, &st) == 0) {
                 node->cpus[node->n_cpus++] = c;
+                if (CPU_ISSET(c, &g_state.numa.cpuset)) {
+                    CPU_SET(c, &node->allowed);
+                }
                 GGML_PRINT_DEBUG(" %u", c);
             }
         }
         GGML_PRINT_DEBUG("\n");
+        if (CPU_COUNT(&node->allowed)) {
+            g_state.numa.allowed_nodes[g_state.numa.n_allowed_nodes++] = n;
+        } else if (numa_flag == GGML_NUMA_STRATEGY_SHARD && !g_state.numa.omp_bound && g_state.numa.n_nodes == 2) {
+            GGML_ABORT("--numa shard needs at least one allowed CPU on node %u", n);
+        }
     }
 
     if (ggml_is_numa()) {
@@ -31195,73 +31203,34 @@ typedef int ggml_lock_t;
 // Android's libc implementation "bionic" does not support setting affinity
 #if defined(__gnu_linux__)
 static void set_numa_thread_affinity(int thread_n, int n_threads) {
-    if (!ggml_is_numa()) {
+    const struct ggml_numa_nodes * numa = &g_state.numa;
+    if (!ggml_is_numa() || numa->omp_bound || !numa->n_allowed_nodes) {
         return;
     }
 
-    int node_num;
-    int rv;
-    size_t setsize = CPU_ALLOC_SIZE(g_state.numa.total_cpus);
-
-    switch(g_state.numa.numa_strategy) {
-        case GGML_NUMA_STRATEGY_DISTRIBUTE:
-            // run thread on node_num thread_n / (threads per node)
-            node_num = thread_n % g_state.numa.n_nodes;
-            break;
+    const cpu_set_t * mask;
+    switch (numa->numa_strategy) {
+        case GGML_NUMA_STRATEGY_DISTRIBUTE: {
+            const uint32_t node = numa->allowed_nodes[thread_n % numa->n_allowed_nodes];
+            mask = &numa->nodes[node].allowed;
+        } break;
         case GGML_NUMA_STRATEGY_ISOLATE:
-            // run thread on current_node
-            node_num = g_state.numa.current_node;
+            mask = &numa->nodes[numa->current_node].allowed;
             break;
         case GGML_NUMA_STRATEGY_SHARD:
-            // block split, as ggml_numa_node_for_thread() for data access
-            node_num = ggml_numa_node_for_thread(thread_n, n_threads);
+            mask = &numa->nodes[ggml_numa_node_for_thread(thread_n, n_threads)].allowed;
             break;
         case GGML_NUMA_STRATEGY_NUMACTL:
-            // use the cpuset that numactl gave us
-            rv = pthread_setaffinity_np(pthread_self(), setsize, &g_state.numa.cpuset);
-            if (rv) {
-                fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n",strerror(rv));
-            }
-            return;
+            mask = &numa->cpuset;
+            break;
         default:
             return;
     }
 
-    struct ggml_numa_node * node = &g_state.numa.nodes[node_num];
-
-    cpu_set_t * cpus = CPU_ALLOC(g_state.numa.total_cpus);
-    CPU_ZERO_S(setsize, cpus);
-    for (size_t i = 0; i < node->n_cpus; ++i) {
-        CPU_SET_S(node->cpus[i], setsize, cpus);
-    }
-
-    rv = pthread_setaffinity_np(pthread_self(), setsize, cpus);
-    if (rv) {
-            fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n", strerror(rv));
-    }
-
-    CPU_FREE(cpus);
-}
-
-static void clear_numa_thread_affinity(void) {
-    if (!ggml_is_numa()) {
-        return;
-    }
-
-    size_t setsize = CPU_ALLOC_SIZE(g_state.numa.total_cpus);
-
-    cpu_set_t * cpus = CPU_ALLOC(g_state.numa.total_cpus);
-    CPU_ZERO_S(setsize, cpus);
-    for (unsigned i = 0; i < g_state.numa.total_cpus; ++i) {
-        CPU_SET_S(i, setsize, cpus);
-    }
-
-    int rv = pthread_setaffinity_np(pthread_self(), setsize, cpus);
+    const int rv = pthread_setaffinity_np(pthread_self(), sizeof(*mask), mask);
     if (rv) {
         fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n", strerror(rv));
     }
-
-    CPU_FREE(cpus);
 }
 
 // pin worker `thread_n` to its assigned logical CPU (no-op without affinity)
@@ -31297,7 +31266,6 @@ static void set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_
 // TODO: Windows etc.
 // (the linux implementation may also work on BSD, someone should test)
 static void set_numa_thread_affinity(int thread_n, int n_threads) { UNUSED(thread_n); UNUSED(n_threads); }
-static void clear_numa_thread_affinity(void) {}
 static void set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) { UNUSED(cplan); UNUSED(thread_n); }
 #endif
 
@@ -31886,7 +31854,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     // the calling thread is worker 0 and gets pinned below; remember its affinity
     cpu_set_t saved_affinity;
     const bool restore_affinity =
-        cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0 &&
+        (ggml_is_numa() || (cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0)) &&
         pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
 #endif
 
@@ -31984,9 +31952,6 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         ggml_numa_barrier_release();
     }
 
-    // don't leave affinity set on the main thread
-    clear_numa_thread_affinity();
-
 #if defined(__gnu_linux__)
     if (restore_affinity) {
         pthread_setaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity);
@@ -32047,7 +32012,6 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
             }
         }
     }
-    clear_numa_thread_affinity();
 #if defined(__gnu_linux__)
     if (restore_affinity) {
         pthread_setaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity);
