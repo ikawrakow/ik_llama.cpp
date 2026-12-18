@@ -609,8 +609,6 @@ struct clip_graph {
     ggml_context * ctx0;
     ggml_cgraph * gf;
 
-    mutable ggml_tensor * the_mask = nullptr;
-
     clip_graph(clip_ctx * ctx, const clip_image_f32 & img) :
             ctx(ctx),
             model(ctx->model),
@@ -1458,6 +1456,8 @@ struct clip_graph {
         ggml_tensor * deepstack_features = nullptr;
         const int merge_factor = hparams.n_merge > 0 ? hparams.n_merge * hparams.n_merge : 4; // default 2x2=4 for qwen3vl
 
+        ggml_tensor * the_mask = nullptr;
+
         // loop over layers
         for (int il = 0; il < n_layer; il++) {
             auto & layer = model.layers[il];
@@ -1498,7 +1498,7 @@ struct clip_graph {
                 cb(Kcur, "Kcur_rope", il);
 
                 cur = build_attn(layer.o_w, layer.o_b,
-                    Qcur, Kcur, Vcur, nullptr, kq_scale, il);
+                    Qcur, Kcur, Vcur, nullptr, kq_scale, il, &the_mask);
                 cb(cur, "attn_out", il);
             }
 
@@ -3286,7 +3286,7 @@ private:
             ggml_tensor * v_cur,
             ggml_tensor * kq_mask,
             float kq_scale,
-            int il) const {
+            int il, ggml_tensor ** the_mask = nullptr) const {
         constexpr int k_fa_padding = 256;
         static const std::vector<std::pair<int,int>> k_supported_heads_cpu = {
             {64, 64}, {96, 96}, {128, 128}, {192, 192}, {256, 256}, {512, 512},
@@ -3390,10 +3390,12 @@ private:
                 v = pad_tensor(v, Dpad, true);
 
                 if (k->ne[1] > nkv) {
-                    if (!the_mask) {
-                        the_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
+                    auto new_mask = the_mask ? *the_mask : nullptr;
+                    if (!new_mask) {
+                        new_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
+                        if (the_mask) *the_mask = new_mask;
                     }
-                    kq_mask = the_mask;
+                    kq_mask = new_mask;
                 }
 
                 cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
@@ -3417,10 +3419,12 @@ private:
                 k = pad_tensor(k, k->ne[0], true);
                 v = pad_tensor(v, v->ne[0], true);
                 if (k->ne[1] > nkv) {
-                    if (!the_mask) {
-                        the_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
+                    auto new_mask = the_mask ? *the_mask : nullptr;
+                    if (!new_mask) {
+                        new_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
+                        if (the_mask) *the_mask = new_mask;
                     }
-                    kq_mask = the_mask;
+                    kq_mask = new_mask;
                 }
             }
 
