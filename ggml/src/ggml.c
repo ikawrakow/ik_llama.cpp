@@ -11186,8 +11186,21 @@ struct ggml_tensor * ggml_indexer_topk(
     result->src[3] = mask;
     result->src[4] = blk_idx;
     result->src[5] = top_k_out;
+    result->src[6] = NULL;
+    result->src[7] = NULL;
+    result->op_params[3] = 0;
 
     return result;
+}
+
+void ggml_indexer_topk_set_block_keep(
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * blk_ids,
+            int                   block_size) {
+    GGML_ASSERT(a->op == GGML_OP_INDEXER_TOPK);
+    GGML_ASSERT(blk_ids == NULL || (blk_ids->type == GGML_TYPE_I32 && block_size > 0));
+    a->src[7] = blk_ids;
+    a->op_params[3] = block_size;
 }
 
 

@@ -752,6 +752,26 @@ static __global__ void k_indexer_group_max(const float * __restrict__ score, flo
     }
 }
 
+static __global__ void k_indexer_apply_block_keep(float * __restrict__ score, const int32_t * __restrict__ ids,
+        int n_kv, int n_blocks, int block_size, int n_ids, size_t ids_nb1) {
+    extern __shared__ uint32_t bits[];
+    const int row = blockIdx.x;
+    const int n_words = (n_blocks + 31)/32;
+    for (int i = threadIdx.x; i < n_words; i += blockDim.x) bits[i] = 0u;
+    __syncthreads();
+    const int32_t * row_ids = (const int32_t *)((const char *)ids + row*ids_nb1);
+    for (int j = threadIdx.x; j < n_ids; j += blockDim.x) {
+        const int b = row_ids[j];
+        if (b >= 0 && b < n_blocks) atomicOr(&bits[b >> 5], 1u << (b & 31));
+    }
+    __syncthreads();
+    float * s = score + (size_t)row*n_kv;
+    for (int col = threadIdx.x; col < n_kv; col += blockDim.x) {
+        const int b = col / block_size;
+        if ((bits[b >> 5] & (1u << (b & 31))) == 0u) s[col] = -INFINITY;
+    }
+}
+
 void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     auto op = ggml_unary_op(dst->op_params[0]);
     GGML_ASSERT(op == GGML_UNARY_OP_RELU);
@@ -763,6 +783,8 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const bool select_groups = dst->op_params[2] != 0;
     auto c = select_groups ? nullptr : dst->src[4];
     auto bm = dst->src[6];
+    auto bk = dst->src[7];
+    const int bk_block_size = (int) dst->op_params[3];
     if (bm) {
         GGML_ASSERT(c);
         int n_blocks = k->ne[1];
@@ -796,6 +818,12 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     GGML_ASSERT(m->type == GGML_TYPE_F32 || m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_is_contiguous(w));
+    if (bk) {
+        GGML_ASSERT(!c);
+        GGML_ASSERT(bk->type == GGML_TYPE_I32);
+        GGML_ASSERT(bk_block_size > 0 && n_kv % bk_block_size == 0);
+        GGML_ASSERT(bk->ne[1] == q->ne[2]);
+    }
 
     constexpr int k_block_size = 256;
 
@@ -810,6 +838,15 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         }
     }
     auto finish_rows = [&](const float * score, int * sorted, int nrows, int first_row) {
+        if (bk) {
+            const int n_bk_blocks = n_kv / bk_block_size;
+            const int n_bk_words = (n_bk_blocks + 31)/32;
+            k_indexer_apply_block_keep<<<nrows, k_block_size, n_bk_words*sizeof(uint32_t), ctx.stream()>>>(
+                    const_cast<float *>(score),
+                    (const int32_t *)((const char *)bk->data + first_row*bk->nb[1]),
+                    n_kv, n_bk_blocks, bk_block_size, (int) bk->ne[0], bk->nb[1]);
+            CUDA_CHECK(cudaGetLastError());
+        }
         int * out = (int *)((char *)dst->data + first_row*dst->nb[1]);
         if (!select_groups) {
             if (c && bm) {

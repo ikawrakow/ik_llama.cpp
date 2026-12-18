@@ -864,7 +864,8 @@ static ggml_tensor * dsv4_build_lid_top_k_shared(
         ggml_tensor * indexer_weights,
         ggml_tensor * indexer_mask,
         std::vector<dsv4_mask_view> & mask_views,
-        int n_top_k, const llm_build_cb & cb) {
+        int n_top_k, const llm_build_cb & cb,
+        ggml_tensor * blk_keep = nullptr, int blk_size = 0) {
     const int64_t n_stream = indexer_k->ne[3];
     const int64_t n_tokens = indexer_q->ne[1];
 
@@ -890,6 +891,14 @@ static ggml_tensor * dsv4_build_lid_top_k_shared(
 
         ggml_tensor * cur = ggml_indexer_topk(ctx0, k, q, w, mask, nullptr,
                 GGML_UNARY_OP_RELU, n_top_k, 0, false, nullptr);
+        if (blk_keep) {
+            ggml_tensor * bk = blk_keep;
+            if (n_stream > 1) {
+                bk = ggml_view_2d(ctx0, blk_keep, blk_keep->ne[0], n_tokens, blk_keep->nb[1],
+                        s*n_tokens*blk_keep->nb[1]);
+            }
+            ggml_indexer_topk_set_block_keep(cur, bk, blk_size);
+        }
         if (selected) {
             selected = ggml_concat(ctx0, selected, cur, 1);
             cb(selected, "top_k", s);
@@ -1430,9 +1439,6 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
             extra_k = dsv4_comp_get_k(ctx0, cache, extra_ctx, n_embd_head, cache->ne[1]/n_stream);
             cb(extra_k, "extra_k", il);
         }
-        if (cparams.flash_attn) {
-            extra_mask = dsv4_pad_mask_tokens(ctx0, extra_mask, n_tokens);
-        }
         raw_k = dsv4_repeat_streams(ctx0, raw_k, extra_k->ne[3]);
         if (!cparams.flash_attn && !raw_compacted) {
             raw_mask = dsv4_build_raw_mask_view(llm, mask_views, KQ_mask,
@@ -1464,6 +1470,9 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
             kv_idx = ggml_mask_to_index_topk(ctx0, raw_mask, top_k, n_visible, n_idx);
             cb(kv_idx, (tag + "_kv_idx").c_str(), il);
         } else {
+            if (cparams.flash_attn) {
+                extra_mask = dsv4_pad_mask_tokens(ctx0, extra_mask, n_tokens);
+            }
             kq_mask = ggml_concat(ctx0, raw_mask, extra_mask, 0);
             cb(kq_mask, (tag + "_kq_mask").c_str(), il);
         }
@@ -2389,9 +2398,6 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
             extra_k = dsv4_comp_get_k(ctx0, cache, extra_ctx, n_embd_head, cache->ne[1]/n_stream);
             cb(extra_k, "extra_k", il);
         }
-        if (cparams.flash_attn) {
-            extra_mask = dsv4_pad_mask_tokens(ctx0, extra_mask, n_tokens);
-        }
         raw_k = dsv4_repeat_streams(ctx0, raw_k, extra_k->ne[3]);
         if (!cparams.flash_attn && !raw_compacted) {
             raw_mask = dsv4_build_raw_mask_view(llm, mask_views, KQ_mask,
@@ -2422,6 +2428,9 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
             kv_idx = ggml_mask_to_index_topk(ctx0, raw_mask, top_k, n_visible, n_idx);
             cb(kv_idx, (tag + "_kv_idx").c_str(), il);
         } else {
+            if (cparams.flash_attn) {
+                extra_mask = dsv4_pad_mask_tokens(ctx0, extra_mask, n_tokens);
+            }
             kq_mask = ggml_concat(ctx0, raw_mask, extra_mask, 0);
             cb(kq_mask, (tag + "_kq_mask").c_str(), il);
         }
@@ -2704,7 +2713,11 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
 
     const bool is_cand_source = cand_carry != nullptr && cand_pin != nullptr &&
             hparams.dsv4_candidate_source_layer >= 0 && il == hparams.dsv4_candidate_source_layer;
-    if (cand_carry != nullptr && *cand_carry != nullptr && !is_cand_source) {
+    const bool have_cand = cand_carry != nullptr && *cand_carry != nullptr && !is_cand_source;
+    const bool cand_is_ids = have_cand && (*cand_carry)->type == GGML_TYPE_I32 &&
+            hparams.dsv4_compress_ratios[il] == hparams.dsv4_hca_ratio;
+    ggml_tensor * blk_keep = cand_is_ids ? *cand_carry : nullptr;
+    if (have_cand && !cand_is_ids) {
         lid_mask = ggml_add(ctx0, lid_mask, dsv4_expand_cand_keep(ctx0, *cand_carry, n_lid, cb, il));
         llm.cb(lid_mask, "lid_mask_cand", il);
         n_visible = nullptr;
@@ -2730,7 +2743,7 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
                 (int) std::min<int64_t>((int64_t) hparams.dsv4_candidate_topk_blocks, n_b),
                 (int) cand_block, cb, il);
         ggml_build_forward_expand(gf, block_ids);
-        *cand_carry = dsv4_build_candidate_keep_from_ids(ctx0, block_ids, n_b, cb, il);
+        *cand_carry = block_ids;
         llm.cb(top_k_out, "lid_top_k", il);
         return top_k_out;
     }
@@ -2738,13 +2751,23 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
     if ((!is_cand_source || use_fused_block) && llm.cparams.fused_idx_topk && n_lid > n_top_k) {
         ggml_tensor * lid_visible = n_visible ? dsv4_get_mask_view(ctx0, mask_views, n_visible, 1, n_tokens, n_stream) : lid_mask;
         if (ggml_tensor * selected = dsv4_build_lid_top_k_shared(ctx0,
-                    indexer_k, indexer_q, indexer_weights, lid_visible, mask_views, (int) n_top_k, cb)) {
+                    indexer_k, indexer_q, indexer_weights, lid_visible, mask_views, (int) n_top_k, cb,
+                    blk_keep, blk_keep ? (int) hparams.dsv4_candidate_block_size : 0)) {
             if (selected) {
                 ggml_build_forward_expand(gf, selected);
                 llm.cb(selected, "lid_top_k", il);
                 return selected;
             }
         }
+    }
+
+    if (cand_is_ids) {
+        // fused path not taken: materialize the dense keep mask for the fallback
+        ggml_tensor * keep = dsv4_build_candidate_keep_from_ids(ctx0, blk_keep,
+                n_lid / (int) hparams.dsv4_candidate_block_size, cb, il);
+        lid_mask = ggml_add(ctx0, lid_mask, dsv4_expand_cand_keep(ctx0, keep, n_lid, cb, il));
+        llm.cb(lid_mask, "lid_mask_cand", il);
+        n_visible = nullptr;
     }
 
     const int64_t n_tok_dim = indexer_q->ne[1];
