@@ -90,6 +90,162 @@ struct BaseHelper {
 
 };
 
+#ifdef __AVX512F__
+struct F16Data_AVX512 {
+    using Data = __m512;
+    constexpr static int block_size = 16;
+    //constexpr static int num_registers = 32;
+    //constexpr static int q_step = 8;
+    static inline Data zero() { return _mm512_setzero_ps(); }
+    static inline Data load(const char * ptr, int i) { return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)ptr + i)); }
+    static inline Data set1(float val) { return _mm512_set1_ps(val); }
+    static inline Data mul(Data v1, Data v2) { return _mm512_mul_ps(v1, v2); }
+    static inline Data sub(Data v1, Data v2) { return _mm512_sub_ps(v1, v2); }
+    static inline Data load(const float * ptr) { return _mm512_loadu_ps(ptr); }
+    static inline void store(float * ptr, Data data) { _mm512_storeu_ps(ptr, data); }
+    static inline Data fmadd(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, v2, prev); }
+    static inline float reduce_max(Data data) { return _mm512_reduce_max_ps(data); }
+    static inline float reduce_add(Data data) { return _mm512_reduce_add_ps(data); }
+    static inline Data max(Data v1, Data v2) { return _mm512_max_ps(v1, v2); }
+    static inline Data add(Data v1, Data v2) { return _mm512_add_ps(v1, v2); }
+    static inline Data set4(const float * ptr) {
+        auto v128 = _mm_loadu_ps(ptr);
+        auto v256 = _mm256_set_m128(v128, v128);
+        return _mm512_insertf32x8(_mm512_castps256_ps512(v256), v256, 1);
+    }
+    static inline void set4(const float * ptr, Data * vs) {
+        auto v = set4(ptr);
+        vs[0] = _mm512_shuffle_ps(v, v, 0x00);
+        vs[1] = _mm512_shuffle_ps(v, v, 0x55);
+        vs[2] = _mm512_shuffle_ps(v, v, 0xaa);
+        vs[3] = _mm512_shuffle_ps(v, v, 0xff);
+    }
+    static inline Data fmadd_lane0(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, _mm512_shuffle_ps(v2, v2, 0x00), prev); }
+    static inline Data fmadd_lane1(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, _mm512_shuffle_ps(v2, v2, 0x55), prev); }
+    static inline Data fmadd_lane2(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, _mm512_shuffle_ps(v2, v2, 0xaa), prev); }
+    static inline Data fmadd_lane3(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, _mm512_shuffle_ps(v2, v2, 0xff), prev); }
+};
+#endif
+
+#ifdef __AVX2__
+struct F16Data_AVX2 {
+    using Data = __m256;
+    constexpr static int block_size = 8;
+    //constexpr static int num_registers = 16;
+    //constexpr static int q_step = 8;
+    static inline Data zero() { return _mm256_setzero_ps(); }
+    static inline Data load(const char * ptr, int i) { return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)ptr + i)); }
+    static inline Data set1(float val) { return _mm256_set1_ps(val); }
+    static inline Data mul(Data v1, Data v2) { return _mm256_mul_ps(v1, v2); }
+    static inline Data load(const float * ptr) { return _mm256_loadu_ps(ptr); }
+    static inline Data sub(Data v1, Data v2) { return _mm256_sub_ps(v1, v2); }
+    static inline void store(float * ptr, Data data) { _mm256_storeu_ps(ptr, data); }
+    static inline Data fmadd(Data prev, Data v1, Data v2) { return _mm256_fmadd_ps(v1, v2, prev); }
+    static inline float reduce_max(Data data) { return hmax_float_8(data); }
+    static inline float reduce_add(Data data) { return hsum_float_8(data); }
+    static inline Data max(Data v1, Data v2) { return _mm256_max_ps(v1, v2); }
+    static inline Data add(Data v1, Data v2) { return _mm256_add_ps(v1, v2); }
+    static inline Data set4(const float * ptr) {
+        auto v128 = _mm_loadu_ps(ptr);
+        return _mm256_set_m128(v128, v128);
+    }
+    static inline void set4(const float * ptr, Data * vs) {
+        auto v = set4(ptr);
+        vs[0] = _mm256_shuffle_ps(v, v, 0x00);
+        vs[1] = _mm256_shuffle_ps(v, v, 0x55);
+        vs[2] = _mm256_shuffle_ps(v, v, 0xaa);
+        vs[3] = _mm256_shuffle_ps(v, v, 0xff);
+    }
+    static inline Data fmadd_lane0(Data prev, Data v1, Data v2) { return _mm256_fmadd_ps(v1, _mm256_shuffle_ps(v2, v2, 0x00), prev); }
+    static inline Data fmadd_lane1(Data prev, Data v1, Data v2) { return _mm256_fmadd_ps(v1, _mm256_shuffle_ps(v2, v2, 0x55), prev); }
+    static inline Data fmadd_lane2(Data prev, Data v1, Data v2) { return _mm256_fmadd_ps(v1, _mm256_shuffle_ps(v2, v2, 0xaa), prev); }
+    static inline Data fmadd_lane3(Data prev, Data v1, Data v2) { return _mm256_fmadd_ps(v1, _mm256_shuffle_ps(v2, v2, 0xff), prev); }
+};
+#endif
+
+#ifdef __aarch64__
+struct F16Data_NEON {
+    using Data = float16x8_t;
+    constexpr static int block_size = 8;
+    //constexpr static int num_registers = 32;
+    //constexpr static int q_step = 8;
+    static inline Data zero() { return vdupq_n_f16(0); }
+    static inline Data load(const char * ptr, int i) { return vld1q_f16((const float16_t *)ptr + block_size*i); }
+    static inline Data load(const float16_t * ptr, int i) { return vld1q_f16(ptr + block_size*i); }
+    static inline Data load(const float16_t * ptr) { return vld1q_f16(ptr); }
+    static inline Data load(const float * ptr) {
+        auto val1 = vld1q_f32(ptr);
+        auto val2 = vld1q_f32(ptr+4);
+        return vcombine_f16(vcvt_f16_f32(val1), vcvt_f16_f32(val2));
+    }
+    static inline Data set1(float val) { return vdupq_n_f16(val); }
+    static inline Data mul(Data v1, Data v2) { return vmulq_f16(v1, v2); }
+    static inline Data sub(Data v1, Data v2) { return vsubq_f16(v1, v2); }
+    static inline void store(float * ptr, Data data) {
+        vst1q_f32(ptr+0, vcvt_f32_f16(vget_low_f16(data)));
+        vst1q_f32(ptr+4, vcvt_f32_f16(vget_high_f16(data)));
+    }
+    static inline void store(float16_t * ptr, Data data) { vst1q_f16(ptr, data); }
+    static inline void store(float * ptr, float32x4_t data) { vst1q_f32(ptr, data); }
+    static inline Data fmadd(Data prev, Data v1, Data v2) { return vfmaq_f16(prev, v1, v2); }
+    static inline float reduce_max(Data data) { return vmaxvq_f16(data); }
+    static inline float reduce_add(Data data) {
+        auto sum = vadd_f16(vget_low_f16(data), vget_high_f16(data));
+        return vaddvq_f32(vcvt_f32_f16(sum));
+    }
+    static inline Data max(Data v1, Data v2) { return vmaxq_f16(v1, v2); }
+    static inline Data add(Data v1, Data v2) { return vaddq_f16(v1, v2); }
+    static inline float16x4_t set4(const float * ptr) {
+        auto val32 = vld1q_f32(ptr);
+        return vcvt_f16_f32(val32);
+    }
+    static inline Data fmadd_lane0(Data prev, Data v1, float16x4_t v2) { return vfmaq_lane_f16(prev, v1, v2, 0); }
+    static inline Data fmadd_lane1(Data prev, Data v1, float16x4_t v2) { return vfmaq_lane_f16(prev, v1, v2, 1); }
+    static inline Data fmadd_lane2(Data prev, Data v1, float16x4_t v2) { return vfmaq_lane_f16(prev, v1, v2, 2); }
+    static inline Data fmadd_lane3(Data prev, Data v1, float16x4_t v2) { return vfmaq_lane_f16(prev, v1, v2, 3); }
+};
+#endif
+
+template <typename BaseData>
+struct F16Helper final : public BaseData {
+    constexpr static int block_size = BaseData::block_size;
+    using Data = BaseData::Data;
+    template <int k_step> static inline float reduce_max(const Data * data) {
+        return reduce_T<k_step, &BaseData::max, &BaseData::reduce_max>(data);
+    }
+    template <int k_step> static inline float reduce_add(const Data * data) {
+        return reduce_T<k_step, &BaseData::add, &BaseData::reduce_add>(data);
+    }
+    template <int k_step, Data (*Op_combine)(Data, Data), float (*Op)(Data)>
+    static float reduce_T(const Data * data) {
+        float result;
+        if constexpr (k_step/block_size == 1) {
+            result = Op(data[0]);
+        }
+        else if constexpr (k_step/block_size == 2) {
+            result = Op(Op_combine(data[0], data[1]));
+        }
+        else {
+            auto vmax = Op_combine(data[0], data[1]);
+            for (int l = 2; l < k_step/block_size; ++l) vmax = Op_combine(vmax, data[l]);
+            result = Op(vmax);
+        }
+        return result;
+    }
+};
+
+#ifdef __AVX512__
+using F16 = F16Helper<F16Data_AVX512>;
+using F16S = F16Helper<F16Data_AVX2>;
+#endif
+#ifdef __AVX2__
+using F16 = F16Helper<F16Data_AVX2>;
+#endif
+#ifdef __aarch64__
+using F16 = F16Helper<F16Data_NEON>;
+#endif
+
+/*
 struct F16 {
 #ifdef __AVX512F__
     using Data = __m512;
@@ -219,18 +375,19 @@ struct F16 {
         return result;
     }
 };
+*/
 
 struct HelperF16 final : public BaseHelper {
     using Base = BaseHelper;
     HelperF16(const char * data, int stride) : Base(data, stride) {}
 
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         //auto dr = (const ggml_half *)Base::lblock(l1);
         auto dr = Base::lblock(l1);
         v1 = F16::load(dr, i + 0);
         v2 = F16::load(dr, i + 1);
     }
-    inline F16::Data load(int l, int i) const { return F16::load(Base::lblock(l), i); }
+    inline typename F16::Data load(int l, int i) const { return F16::load(Base::lblock(l), i); }
 };
 
 template <int D> struct block_q8_KV {
@@ -248,7 +405,7 @@ struct HelperQ8KV final : public BaseHelper {
     HelperQ8KV(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         auto q8 = (const block_q8_KV<D> *)Base::lblock(l1);
 #ifdef __aarch64__
         auto vd = F16::set1(q8->d);
@@ -282,7 +439,7 @@ struct HelperQ80 final : public BaseHelper {
     HelperQ80(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         int j = F16::block_size*i;
         auto dl = (const block_q8_0 *)Base::lblock(l1) + j/QK8_0;
 #ifdef __aarch64__
@@ -573,7 +730,7 @@ struct HelperQ40 final : public BaseHelper {
     HelperQ40(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         int j = F16::block_size*i;
         auto dl = (const block_q4_0 *)Base::lblock(l1) + j/QK4_0;
 #ifdef __aarch64__
@@ -622,7 +779,7 @@ struct HelperQ41 final : public BaseHelper {
     HelperQ41(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         int j = F16::block_size*i;
         auto dl = (const block_q4_1 *)Base::lblock(l1) + j/QK4_1;
 #ifdef __aarch64__
@@ -671,7 +828,7 @@ struct HelperIQ4nl final : public BaseHelper {
 #endif
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         int j = F16::block_size*i;
         auto dl = (const block_iq4_nl *)Base::lblock(l1) + j/QK4_0;
 #ifdef __aarch64__
@@ -720,7 +877,7 @@ struct HelperQ60 final : public BaseHelper {
     HelperQ60(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         int j = F16::block_size*i;
         auto dl = (const block_q6_0 *)Base::lblock(l1) + j/QK6_0;
 #ifdef __aarch64__
@@ -837,7 +994,7 @@ struct FlashMS {
         S[j] += vaddvq_f32(vsum);
     }
 #else
-    inline void update_S(int j, F16::Data * vk) {
+    inline void update_S(int j, typename F16::Data * vk) {
         auto vm = F16::set1(M[j]);
         for (int l = 0; l < k_step/F16::block_size; ++l) {
             vk[l] = v_expf(F16::sub(vk[l], vm));
@@ -932,7 +1089,7 @@ struct FlashMS {
         return vmaxvq_f32(vmax);
     }
 #else
-    inline float load_and_scale(int j, F16::Data * vk) {
+    inline float load_and_scale(int j, typename F16::Data * vk) {
         if (softcap <= 0.0f) {
             for (int l = 0; l < k_step/F16::block_size; ++l) vk[l] = F16::mul(vscale, F16::load(cache + k_step*j + F16::block_size*l));
         } else {
@@ -961,8 +1118,8 @@ struct FlashMS {
         return _mm512_or_ps(_mm512_and_ps(mf, val), _mm512_andnot_ps(mf, vinf));
     }
 #endif
-    inline float load_apply_mask_and_scale(int j, F16::Data * vk, const char * mask) {
-        if (bias) {
+    inline float load_apply_mask_and_scale(int j, typename F16::Data * vk, const char * mask) {
+        if constexpr (!std::is_same_v<Bias, NoRelBias>) {
             load_and_scale(j, vk);
             float values[k_step];
             load_bias(j, values);
@@ -1018,12 +1175,12 @@ struct FlashMS {
         if (M[j] > -INFINITY) update_S(j, vk);
     }
 #else
-    inline void update_M_S(int j, F16::Data * vk) {
+    inline void update_M_S(int j, typename F16::Data * vk) {
         float smax = load_and_scale(j, vk);
         update_M(j, smax);
         if (M[j] > -INFINITY) update_S(j, vk);
     }
-    inline void update_M_S(int j, F16::Data * vk, const char * mask) {
+    inline void update_M_S(int j, typename F16::Data * vk, const char * mask) {
         float smax = load_apply_mask_and_scale(j, vk, mask);
         update_M(j, smax);
         if (M[j] > -INFINITY) update_S(j, vk);
@@ -1035,7 +1192,7 @@ struct FlashMS {
     float S[q_step], M[q_step];
     int need_scaling[q_step];
     float vms[q_step];
-    const F16::Data vscale;
+    const typename F16::Data vscale;
     const float  softcap;
     const ggml_half h_inf;
 
@@ -1420,7 +1577,7 @@ struct FlashQKfp32 {
         DataInfo info{fms.cache, (const char *)q, k_step, stride_q*sizeof(q_float), 0, 1, nullptr};
         iqk_gemm_default_floats(D, q_step, kh.block, kh.stride, info, k_step);
 #ifdef __AVX2__
-        F16::Data vk[k_step/F16::block_size];
+        typename F16::Data vk[k_step/F16::block_size];
 #else
         float32x4_t vk[k_step/4];
 #endif
@@ -1439,7 +1596,7 @@ struct FlashQKfp32 {
         DataInfo info{fms.cache, (const char *)q, k_step, stride_q*sizeof(q_float), 0, 1, nullptr};
         iqk_gemm_default_floats(D, nq, kh.block, kh.stride, info, k_step);
 #ifdef __AVX2__
-        F16::Data vk[k_step/F16::block_size];
+        typename F16::Data vk[k_step/F16::block_size];
 #else
         float32x4_t vk[k_step/4];
 #endif
@@ -1484,7 +1641,7 @@ struct FlashQKfp32 {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
 #else
-        F16::Data vk[k_step/F16::block_size];
+        typename F16::Data vk[k_step/F16::block_size];
         for (int j = 0; j < q_step; ++j) {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
@@ -1508,7 +1665,7 @@ struct FlashQKfp32 {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
 #else
-        F16::Data vk[k_step/F16::block_size];
+        typename F16::Data vk[k_step/F16::block_size];
         for (int j = 0; j < nq; ++j) {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
@@ -2093,7 +2250,7 @@ struct FlashQKbf16 {
         perf.accum_nolock(1, t1);
         t1 = Perf::cur_time();
 #endif
-        F16::Data vk[k_step/16];
+        typename F16::Data vk[k_step/16];
         for (int j = 0; j < q_step; ++j) {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
@@ -2121,7 +2278,7 @@ struct FlashQKbf16 {
                 }
             }
         }
-        F16::Data vk[k_step/16];
+        typename F16::Data vk[k_step/16];
         for (int j = 0; j < nq; ++j) {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
