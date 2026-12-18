@@ -10770,6 +10770,13 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
     }
 }
 
+static void llama_set_op_offload(llama_context & lctx, int op, bool on_or_off) {
+    if (op < 0 || op >= int(GGML_OP_COUNT) || op == GGML_OP_MUL_MAT_ID) {
+        lctx.offload_mul_mat_id = on_or_off;
+    }
+    ggml_backend_sched_set_op_offload(lctx.sched, ggml_op(op), on_or_off);
+}
+
 struct llama_context * llama_init_from_model(
                  struct llama_model * model,
         struct llama_context_params   params) {
@@ -11693,7 +11700,7 @@ struct llama_context * llama_init_from_model(
                 LLAMA_LOG_INFO("XXXXXXXXXXXXXXXXXXXXX Setting offload policy for op %s to %s\n",
                         ggml_op_name(ggml_op(op)), on_off ? "ON" : "OFF");
             }
-            ggml_backend_sched_set_op_offload(ctx->sched, ggml_op(op), on_off);
+            llama_set_op_offload(*ctx, op, on_off);
         }
     }
 
@@ -17023,7 +17030,7 @@ void llama_set_offload_policy(struct llama_context * lctx, int op, bool on_or_of
     if (!lctx || !lctx->sched) return;
     const char * op_name = op < 0 || op >= int(GGML_OP_COUNT) ? "all ops" : ggml_op_name(ggml_op(op));
     LLAMA_LOG_INFO("XXXXXXXXXXXXXXXXXXXXXXXXXXXX offload(%s) = %d\n", op_name, on_or_off);
-    ggml_backend_sched_set_op_offload(lctx->sched, ggml_op(op), on_or_off);
+    llama_set_op_offload(*lctx, op, on_or_off);
 }
 
 void llama_set_draft_input_hidden_state(struct llama_context * ctx, const float * hidden_state) {

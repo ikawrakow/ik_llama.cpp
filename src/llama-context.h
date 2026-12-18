@@ -504,6 +504,7 @@ struct llama_context {
     // memory buffers used to evaluate the model
     std::vector<uint8_t> buf_compute_meta;
     ggml_backend_sched_t sched = nullptr;
+    bool offload_mul_mat_id = true;
 
     static bool sched_copy_moe_cache(ggml_backend_t backend, const ggml_tensor * src,
             ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_copy_phase phase, void * user_data);
