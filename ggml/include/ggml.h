@@ -3109,14 +3109,19 @@ extern "C" {
     GGML_API struct ggml_cplan ggml_graph_plan   (const struct ggml_cgraph * cgraph, int n_threads /*= GGML_DEFAULT_N_THREADS*/);
     GGML_API enum ggml_status  ggml_graph_compute(      struct ggml_cgraph * cgraph, struct ggml_cplan * cplan);
 
-    // Copy host memory ranges in parallel with the thread team and CPU placement of the last
-    // ggml_graph_compute call. Call from the thread that runs ggml_graph_compute.
-    // Returns false (nothing copied) if no such team exists (no OpenMP, or a single thread).
     struct ggml_host_copy_range {
         void       * dst;
         const void * src;
         size_t       bytes;
     };
+    // Copy host memory ranges with up to n_threads OpenMP workers. On Linux, worker ith uses
+    // cpu_affinity[ith % n_cpu_affinity] as a best-effort placement hint when an affinity list is
+    // provided. Without OpenMP or with n_threads <= 1, returns false without copying so the caller
+    // can copy serially.
+    GGML_API bool              ggml_parallel_host_copy_n(const struct ggml_host_copy_range * items, int n_items,
+                                       int n_threads, const int32_t * cpu_affinity, int n_cpu_affinity);
+    // Use the last successful graph team on this calling thread. A failed or single-thread
+    // graph clears the parallel fallback. Use an explicit backend for cross-thread copies.
     GGML_API bool              ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_items);
     // same as ggml_graph_compute() but the work data is allocated as a part of the context
     // note: the drawback of this API is that you must have ensured that the context has enough memory for the work data

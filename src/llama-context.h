@@ -359,7 +359,7 @@ struct llama_kv_cache {
     // Per-step checkpoint: allocate, restore step k's full state (SSM + conv) to cache
     // n_threads: batch threads, used by --numa shard to place checkpoints by writer head range
     bool per_step_alloc(const llama_model & model, int max_tokens, int n_threads = 0);
-    bool per_step_restore(ggml_backend_sched_t sched, llama_ckpt_data ckpt_type, int step, uint32_t slot);
+    bool per_step_restore(ggml_backend_sched_t sched, ggml_backend_t backend_cpu, llama_ckpt_data ckpt_type, int step, uint32_t slot);
 
     ~llama_kv_cache() {
 #ifdef GGML_NUMA_SHARD

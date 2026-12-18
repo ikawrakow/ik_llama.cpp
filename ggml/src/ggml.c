@@ -31271,9 +31271,8 @@ static void set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_
     }
 
     if (thread_n == 0 && cplan->n_threads > cplan->n_cpu_affinity) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
+        static atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set(&warned)) {
             fprintf(stderr, "warning: n_threads (%d) exceeds the %d CPUs in the affinity list, threads are stacked\n",
                     cplan->n_threads, cplan->n_cpu_affinity);
         }
@@ -31868,11 +31867,20 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     return 0;
 }
 
-// thread team of the last ggml_graph_compute, reused by ggml_parallel_host_copy
-#define GGML_HC_MAX_AFFINITY 1024
-static int     g_hc_n_threads = 0;
-static int     g_hc_n_aff     = 0;
-static int32_t g_hc_aff[GGML_HC_MAX_AFFINITY];
+#ifdef GGML_USE_OPENMP
+// Compatibility for callers that run and copy on the same thread. The plan
+// may go out of scope before the copy, so retain the CPU IDs by value.
+#ifdef _MSC_VER
+static __declspec(thread)
+#else
+static _Thread_local
+#endif
+struct {
+    int n_threads;
+    int n_aff;
+    int32_t affinity[GGML_MAX_CPU_AFFINITY];
+} last_host_team;
+#endif
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_numa_shard_check_graph(cgraph);
@@ -31909,11 +31917,6 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
-        g_hc_n_aff = 0;
-        if (cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0 && cplan->n_cpu_affinity <= GGML_HC_MAX_AFFINITY) {
-            memcpy(g_hc_aff, cplan->cpu_affinity, (size_t) cplan->n_cpu_affinity * sizeof(int32_t));
-            g_hc_n_aff = cplan->n_cpu_affinity;
-        }
 //#if IK_PRINT_TIMING
 //        int64_t tim1 = ggml_time_us();
 //#endif
@@ -31935,7 +31938,6 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             };
             ggml_graph_compute_thread(&worker);
         }
-        g_hc_n_threads = n_threads;
 //#if IK_PRINT_TIMING
 //        int64_t tim2 = ggml_time_us();
 //        printf("%s(...): %d us\n", __func__, (int)(tim2-tim1));
@@ -31993,20 +31995,45 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
 #endif
 
+#ifdef GGML_USE_OPENMP
+    last_host_team.n_threads = state_shared.ec == GGML_STATUS_SUCCESS ? n_threads : 0;
+    last_host_team.n_aff = 0;
+    if (last_host_team.n_threads > 1 && cplan->cpu_affinity &&
+            cplan->n_cpu_affinity > 0 && cplan->n_cpu_affinity <= GGML_MAX_CPU_AFFINITY) {
+        last_host_team.n_aff = cplan->n_cpu_affinity;
+        memcpy(last_host_team.affinity, cplan->cpu_affinity, last_host_team.n_aff * sizeof(int32_t));
+    }
+#endif
     return state_shared.ec;
 }
 
 bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_items) {
+#ifdef GGML_USE_OPENMP
+    return ggml_parallel_host_copy_n(items, n_items, last_host_team.n_threads,
+                                     last_host_team.affinity, last_host_team.n_aff);
+#else
+    UNUSED(items);
+    UNUSED(n_items);
+    return false;
+#endif
+}
+
+bool ggml_parallel_host_copy_n(const struct ggml_host_copy_range * items, int n_items,
+                               int n_threads, const int32_t * cpu_affinity, int n_cpu_affinity) {
 #if defined(GGML_USE_OPENMP)
-    const int nt = g_hc_n_threads;
+    const int nt = n_threads;
     if (nt <= 1 || n_items <= 0) {
         return false;
     }
     // --numa shard: each node's threads copy that node's share of every range
     const bool shard = ggml_numa_shard_active();
 #if defined(__gnu_linux__)
+    const int n_aff = cpu_affinity != NULL && n_cpu_affinity > 0 ? n_cpu_affinity : 0;
     cpu_set_t saved_affinity;
     const bool restore_affinity = pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
+#else
+    UNUSED(cpu_affinity);
+    UNUSED(n_cpu_affinity);
 #endif
     #pragma omp parallel num_threads(nt)
     {
@@ -32018,8 +32045,8 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
         const int  n_nodes = split ? ggml_numa_node_count() : 1;
         set_numa_thread_affinity(ith, nth);
 #if defined(__gnu_linux__)
-        if (g_hc_n_aff > 0) {
-            const int cpu = g_hc_aff[ith % g_hc_n_aff];
+        if (n_aff > 0) {
+            const int cpu = cpu_affinity[ith % n_aff];
             if (cpu >= 0 && cpu < CPU_SETSIZE && sched_getcpu() != cpu) {
                 cpu_set_t mask;
                 CPU_ZERO(&mask);
@@ -32057,6 +32084,9 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
 #else
     UNUSED(items);
     UNUSED(n_items);
+    UNUSED(n_threads);
+    UNUSED(cpu_affinity);
+    UNUSED(n_cpu_affinity);
     return false;
 #endif
 }

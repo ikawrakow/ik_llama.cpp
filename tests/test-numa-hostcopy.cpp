@@ -70,6 +70,11 @@ int main() {
 
     const std::vector<size_t> lens = { 1, 3, 4097, ((size_t) 1 << 20) + 5 };
 
+    if (omp_get_thread_limit() < 2) {
+        printf("test-numa-hostcopy: skipped, needs at least two OpenMP workers\n");
+        return 77;
+    }
+
     // full teams, even and odd
     run_graph(4);
     assert(copy_ok(lens));
@@ -81,7 +86,8 @@ int main() {
     bool ok = false;
     #pragma omp parallel num_threads(2)
     {
-        #pragma omp single
+        // Only the thread that ran run_graph() has its saved team.
+        #pragma omp master
         {
             int inner = 0;
             #pragma omp parallel num_threads(2)
