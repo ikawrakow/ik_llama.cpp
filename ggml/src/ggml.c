@@ -29341,6 +29341,7 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                 } else if (fusion && i + 1 < cgraph->n_nodes &&
                         cgraph->nodes[i+1]->op == GGML_OP_MUL_MAT &&
                         cgraph->nodes[i+1]->src[1] == tensor &&
+                        tensor->src[1] == NULL &&
                         tensor->ne[0] < 8 &&
                         tensor->type == GGML_TYPE_F32 &&
                         cgraph->nodes[i+1]->src[0]->type == GGML_TYPE_F32) {
