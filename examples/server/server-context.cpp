@@ -4207,10 +4207,28 @@ static std::list<server_prompt_checkpoint>::iterator select_checkpoint_victim(
             if (resident_only && it->data.empty()) {
                 continue;
             }
-            if (keep_prompt_end && it->prompt_end) {
+            if (keep_prompt_end && (it->prompt_end || it->is_lcp_root)) {
                 continue;
             }
             return it;
+        }
+        // Fallback when all checkpoints are protected: evict the newest non-root entry
+        // or newest secondary root, preserving the primary root at ckpts.begin()
+        if (!keep_prompt_end) {
+            for (auto it = ckpts.rbegin(); it != ckpts.rend(); ++it) {
+                if (resident_only && it->data.empty()) {
+                    continue;
+                }
+                if (!it->is_lcp_root) {
+                    return std::prev(it.base());
+                }
+            }
+            for (auto it = ckpts.rbegin(); it != ckpts.rend(); ++it) {
+                if (resident_only && it->data.empty()) {
+                    continue;
+                }
+                return std::prev(it.base());
+            }
         }
         return ckpts.end();
     };
@@ -4280,13 +4298,12 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
             : (size_t)params_base.ctx_checkpoints_n;
 
         if (is_lcp && slot.server_cached_prompt.checkpoints.size() >= effective_cap &&
-            !slot.server_cached_prompt.checkpoints.back().prompt_end) {
+            !slot.server_cached_prompt.checkpoints.back().prompt_end &&
+            !slot.server_cached_prompt.checkpoints.back().is_lcp_root) {
             auto & cur = slot.server_cached_prompt.checkpoints.back();
             server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
             cur.prompt_end = prompt_end;
-            if (mark_lcp_root) {
-                cur.is_lcp_root = true;
-            }
+            cur.is_lcp_root = mark_lcp_root;
             slot.checkpoint_pos = pos_max;
         } else {
             while (slot.server_cached_prompt.checkpoints.size() >= effective_cap) {
@@ -4298,6 +4315,17 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
                     // protect the prompt-end and LCP-root checkpoints; evict the first unprotected entry instead
                     it = std::find_if(slot.server_cached_prompt.checkpoints.begin(), slot.server_cached_prompt.checkpoints.end(),
                         [](const server_prompt_checkpoint & ckpt) { return !ckpt.prompt_end && !ckpt.is_lcp_root; });
+                    if (it == slot.server_cached_prompt.checkpoints.end()) {
+                        for (auto rit = slot.server_cached_prompt.checkpoints.rbegin(); rit != slot.server_cached_prompt.checkpoints.rend(); ++rit) {
+                            if (!rit->is_lcp_root) {
+                                it = std::prev(rit.base());
+                                break;
+                            }
+                        }
+                        if (it == slot.server_cached_prompt.checkpoints.end() && !slot.server_cached_prompt.checkpoints.empty()) {
+                            it = std::prev(slot.server_cached_prompt.checkpoints.end());
+                        }
+                    }
                 }
                 if (it == slot.server_cached_prompt.checkpoints.end()) {
                     break;
@@ -4311,9 +4339,7 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
             auto & cur = slot.server_cached_prompt.checkpoints.emplace_back();
             server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
             cur.prompt_end = prompt_end;
-            if (mark_lcp_root) {
-                cur.is_lcp_root = true;
-            }
+            cur.is_lcp_root = mark_lcp_root;
             slot.checkpoint_pos = pos_max;
         }
         auto & cur = slot.server_cached_prompt.checkpoints.back();

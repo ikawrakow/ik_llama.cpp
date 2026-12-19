@@ -1106,6 +1106,15 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
     auto it_best = states.end();
     // LCP of the new prompt against the selected entry's tokens (updated together with it_best)
     size_t lcp_best_len = lcp_best.first;
+    // Highest usable checkpoint <= lcp_best_len in the current best candidate
+    size_t best_ckpt_pos = 0;
+    if (use_lcp) {
+        for (const auto & ckpt : prompt.checkpoints) {
+            if ((size_t) ckpt.n_tokens <= lcp_best.first && (size_t) ckpt.n_tokens > best_ckpt_pos) {
+                best_ckpt_pos = (size_t) ckpt.n_tokens;
+            }
+        }
+    }
     // token count of the selected entry (slot prompt initially), used for the "prefer shorter" tie-breaker
     size_t best_tokens_size = prompt_tokens.size();
 
@@ -1120,8 +1129,16 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         }
         const auto lcp_cur = tokens.get_common_prefix(ctx, tokens_new_ex);
         const float f_keep_cur = float(lcp_cur.first) / tokens.size();
-        const bool matches_ckpt_root = use_lcp && !it->checkpoints.empty() &&
-            (int64_t) lcp_cur.first >= it->checkpoints.front().n_tokens;
+
+        size_t cur_ckpt_pos = 0;
+        if (use_lcp) {
+            for (const auto & ckpt : it->checkpoints) {
+                if ((size_t) ckpt.n_tokens <= lcp_cur.first && (size_t) ckpt.n_tokens > cur_ckpt_pos) {
+                    cur_ckpt_pos = (size_t) ckpt.n_tokens;
+                }
+            }
+        }
+        const bool matches_ckpt_root = use_lcp && (cur_ckpt_pos > 0);
         if (f_keep_cur < min_reusable_fraction && !matches_ckpt_root) {
             continue;
         }
@@ -1130,16 +1147,33 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
             // Boost score by matched prefix fraction in new prompt so long cached subagents (e.g. 85k) still match via pinned root checkpoint.
             // The boost must not beat the current best match (e.g. the slot's own base match), otherwise long entries win over a good prompt already restored.
             const float new_prefix_frac = float(lcp_cur.first) / std::max<size_t>(1, tokens_new_ex.size());
-            sim_cur = std::min(std::max(sim_cur, new_prefix_frac), sim_best);
+            sim_cur = std::max(sim_cur, std::min(new_prefix_frac, sim_best));
         }
-        // Prefer the shorter cached entry when similarities are equal or close (small tolerance),
-        // so short subagents reuse short entries instead of touching longer sessions
-        const bool sim_close = use_lcp && std::fabs(sim_cur - sim_best) < 0.01f;
-        if (sim_best < sim_cur || (sim_close && tokens.size() < best_tokens_size)) {
+
+        bool is_better = false;
+        if (use_lcp) {
+            const bool sim_close = std::fabs(sim_cur - sim_best) < 0.01f;
+            if (sim_cur > sim_best + 0.01f) {
+                is_better = true;
+            } else if (sim_close) {
+                if (lcp_cur.first != lcp_best_len) {
+                    is_better = lcp_cur.first > lcp_best_len;
+                } else if (cur_ckpt_pos != best_ckpt_pos) {
+                    is_better = cur_ckpt_pos > best_ckpt_pos;
+                } else {
+                    is_better = tokens.size() < best_tokens_size;
+                }
+            }
+        } else {
+            is_better = (sim_best < sim_cur);
+        }
+
+        if (is_better) {
             f_keep_best = f_keep_cur;
             sim_best = sim_cur;
             it_best = it;
             lcp_best_len = lcp_cur.first;
+            best_ckpt_pos = cur_ckpt_pos;
             best_tokens_size = tokens.size();
         }
     }
