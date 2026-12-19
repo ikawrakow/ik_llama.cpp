@@ -1316,6 +1316,10 @@ static inline bool ggml_backend_sched_offload_enabled(ggml_backend_sched_t sched
     return sched->op_offload[int_op >> 5] & (1u << (int_op & 31));
 }
 
+bool ggml_backend_sched_get_op_offload(ggml_backend_sched_t sched, enum ggml_op op) {
+    return ggml_backend_sched_offload_enabled(sched, op);
+}
+
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
 #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
 #define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]

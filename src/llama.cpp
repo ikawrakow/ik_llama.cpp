@@ -10056,6 +10056,16 @@ static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
     return 0;
 }
 
+static bool llama_buft_is_cuda(ggml_backend_buffer_type_t buft) {
+#ifdef GGML_USE_CUDA
+    for (int i = 0; i < ggml_backend_cuda_get_device_count(); ++i) {
+        if (buft == ggml_backend_cuda_buffer_type(i)) return true;
+    }
+#endif
+    GGML_UNUSED(buft);
+    return false;
+}
+
 static void llama_lora_adapter_init_internal(struct llama_model * model, const char * path_lora, struct llama_lora_adapter & adapter) {
     LLAMA_LOG_INFO("%s: loading lora adapter from '%s' ...\n", __func__, path_lora);
 
@@ -10107,6 +10117,7 @@ static void llama_lora_adapter_init_internal(struct llama_model * model, const c
 
     // contexts for each buffer type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    std::map<ggml_backend_buffer_type_t, std::pair<ggml_context *, ggml_backend_buffer_type_t>> b_dev_map;
     auto get_ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
@@ -10169,8 +10180,8 @@ static void llama_lora_adapter_init_internal(struct llama_model * model, const c
             ggml_free(ctx);
             throw std::runtime_error("LoRA tensor '" + name + "' does not exist in base model");
         }
-        struct ggml_context * dev_ctx = get_ctx_for_buft(ggml_backend_buffer_get_type(
-                model_tensor->buffer ? model_tensor->buffer : model_tensor->view_src->buffer));
+        auto * model_buf = model_tensor->buffer ? model_tensor->buffer : model_tensor->view_src->buffer;
+        struct ggml_context * dev_ctx = get_ctx_for_buft(ggml_backend_buffer_get_type(model_buf));
         // validate tensor shape
         if (model_tensor->ne[0] != w.a->ne[0] || model_tensor->ne[1] != w.b->ne[1] ||
             model_tensor->ne[2] > w.a->ne[2] || model_tensor->ne[2] > w.b->ne[2]) {
@@ -10185,7 +10196,22 @@ static void llama_lora_adapter_init_internal(struct llama_model * model, const c
         }
         // save tensor to adapter
         struct ggml_tensor * tensor_a = ggml_dup_tensor(dev_ctx, w.a);
-        struct ggml_tensor * tensor_b = ggml_dup_tensor(dev_ctx, w.b);
+        auto * b_ctx = dev_ctx;
+        for (const auto & layer : model->layers) {
+            if (layer.ffn_down_exps != model_tensor) continue;
+            const auto * gate_inp = layer.ffn_gate_inp;
+            if (model->arch != LLM_ARCH_STEP5 && gate_inp && !gate_inp->extra && ggml_backend_buffer_is_host(model_buf) && llama_buft_is_cuda(ggml_backend_buffer_get_type(gate_inp->buffer))) {
+                auto & entry = b_dev_map[ggml_backend_buffer_get_type(gate_inp->buffer)];
+                if (!entry.first) {
+                    struct ggml_init_params params = { n_tensors*ggml_tensor_overhead(), NULL, true };
+                    entry = { ggml_init(params), ggml_backend_buffer_get_type(model_buf) };
+                    adapter.ctxs.push_back(entry.first);
+                }
+                b_ctx = entry.first;
+            }
+            break;
+        }
+        struct ggml_tensor * tensor_b = ggml_dup_tensor(b_ctx, w.b);
         ggml_set_name(tensor_a, w.a->name);
         ggml_set_name(tensor_b, w.b->name);
         adapter.ab_map[name] = llama_lora_weight(tensor_a, tensor_b);
@@ -10206,6 +10232,29 @@ static void llama_lora_adapter_init_internal(struct llama_model * model, const c
             }
             LLAMA_LOG_INFO("%s: %10s LoRA buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
             adapter.ctxs.push_back(ctx_dev);
+            adapter.bufs.push_back(buf);
+        }
+        for (auto & [buft, entry] : b_dev_map) {
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(entry.first, buft);
+            if (buf) {
+                // the B products then run with their weights, also between the CPU-pinned A products of stacked adapters
+                ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            } else {
+                LLAMA_LOG_WARN("%s: no %s memory for the routed lora_b, keeping it in %s\n", __func__,
+                        ggml_backend_buft_name(buft), ggml_backend_buft_name(entry.second));
+                // a failed allocation frees its buffers but leaves the tensors pointing into them
+                for (auto * t = ggml_get_first_tensor(entry.first); t; t = ggml_get_next_tensor(entry.first, t)) {
+                    t->data = nullptr;
+                    t->buffer = nullptr;
+                }
+                buf = ggml_backend_alloc_ctx_tensors_from_buft(entry.first, entry.second);
+            }
+            if (!buf) {
+                gguf_free(ctx_gguf);
+                ggml_free(ctx);
+                throw std::runtime_error("failed to allocate buffer for lora adapter\n");
+            }
+            LLAMA_LOG_INFO("%s: %10s LoRA buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
             adapter.bufs.push_back(buf);
         }
     }

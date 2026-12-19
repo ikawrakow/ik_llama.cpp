@@ -1382,7 +1382,12 @@ static ggml_tensor * build_mm_id(llama_context & lctx, ggml_context * ctx0, ggml
 }
 
 static ggml_tensor * add_lora_mm_id(llama_context & lctx, ggml_context * ctx0, ggml_tensor * res,
-        ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids) {
+        ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids, ggml_tensor ** delta = nullptr) {
+    ggml_tensor * base = res;
+    while (base->view_src || base->op == GGML_OP_ADD_ID || base->op == GGML_OP_ADD) {
+        base = base->view_src ? base->view_src : base->src[0];
+    }
+    int n_match = -1;
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
         if (lora == nullptr) {
@@ -1394,6 +1399,7 @@ static ggml_tensor * add_lora_mm_id(llama_context & lctx, ggml_context * ctx0, g
         const int S = ids->ne[0], T = ids->ne[1], E = lora->a->ne[2];
         const int K = lora->a->ne[0], r = lora->a->ne[1], M = lora->b->ne[1];
         // a: [K, r, E], b: [r, M, E], cur: [K, C, T] with C = 1 or S, ids: [S, T].
+        const bool b_host = ggml_backend_buffer_is_host(lora->b->buffer);
         bool cpu_factors = false;
         for (auto * backend : lctx.backends) {
             if (backend == lctx.backend_cpu) continue;
@@ -1402,12 +1408,33 @@ static ggml_tensor * add_lora_mm_id(llama_context & lctx, ggml_context * ctx0, g
             if (!cpu_factors) break;
         }
         ggml_tensor * ab_cur;
-        if (!cpu_factors || ggml_row_size(lora->a->type, K*r) != lora->a->nb[2] || ggml_row_size(lora->b->type, r*M) != lora->b->nb[2] ||
+        if (!cpu_factors || !b_host || ggml_row_size(lora->a->type, K*r) != lora->a->nb[2] || ggml_row_size(lora->b->type, r*M) != lora->b->nb[2] ||
             2*sizeof(float)*S*T*ggml_blck_size(lora->a->type) >= E*ggml_type_size(lora->a->type)) {
             const bool scale_first = lora->b->type == GGML_TYPE_F32;
             ab_cur = ggml_mul_mat_id(ctx0, lora->a, cur, ids);
             ab_cur->op_params[10] = 1; // thin CUDA kernel
-            if (scale_first) ab_cur = ggml_scale(ctx0, ab_cur, scale);
+            // with stacked adapters a host B product between CPU-pinned A products runs on the CPU
+            bool a_on_cpu = cpu_factors;
+            if (a_on_cpu && b_host) {
+                if (n_match < 0) {
+                    n_match = 0;
+                    for (auto & other : lctx.lora_adapters) n_match += other.first->get_weight(w) != nullptr;
+                }
+                a_on_cpu = n_match == 1;
+            }
+            if (a_on_cpu && ggml_backend_sched_get_op_offload(lctx.sched, GGML_OP_MUL_MAT_ID)) {
+                for (auto * backend : lctx.backends) {
+                    if (backend != lctx.backend_cpu && ggml_backend_supports_op(backend, base) && ggml_backend_offload_op(backend, base)) {
+                        a_on_cpu = false;
+                        break;
+                    }
+                }
+            }
+            if (a_on_cpu) ggml_backend_sched_set_tensor_backend(lctx.sched, ab_cur, lctx.backend_cpu);
+            if (scale_first) {
+                ab_cur = ggml_scale(ctx0, ab_cur, scale);
+                if (a_on_cpu) ggml_backend_sched_set_tensor_backend(lctx.sched, ab_cur, lctx.backend_cpu);
+            }
             ab_cur = ggml_mul_mat_id(ctx0, lora->b, ab_cur, ids);
             ab_cur->op_params[10] = 1;
             if (!scale_first) ab_cur = ggml_scale(ctx0, ab_cur, scale);
@@ -1424,7 +1451,11 @@ static ggml_tensor * add_lora_mm_id(llama_context & lctx, ggml_context * ctx0, g
             ggml_backend_sched_set_tensor_backend(lctx.sched, a, lctx.backend_cpu);
             ggml_backend_sched_set_tensor_backend(lctx.sched, b, lctx.backend_cpu);
         }
-        res = ggml_add(ctx0, res, ab_cur);
+        if (delta) {
+            *delta = *delta ? ggml_add(ctx0, *delta, ab_cur) : ab_cur;
+        } else {
+            res = ggml_add(ctx0, res, ab_cur);
+        }
     }
     return res;
 }
@@ -2618,10 +2649,13 @@ llm_expert_gating_func_type   gating_op,
     }
     cb(par, "ffn_moe_gate_par", il);
 
-    ggml_tensor * experts = llm_build_lora_mm_id(lctx, ctx, down_exps, par, selected_experts, cached_down, cache_ids); // [n_embd, n_expert_used, n_tokens]
+    // expert weighting and sum are linear in the down result
+    ggml_tensor * lora_delta = nullptr;
+    ggml_tensor * experts = build_mm_id(lctx, ctx, down_exps, par, selected_experts, cached_down, cache_ids, down_exps, true); // [n_embd, n_expert_used, n_tokens]
     if (lctx.cparams.force_experts_offload_device) {
         experts->op_params[11] = lctx.model.default_layer_device[il] + 1;
     }
+    experts = add_lora_mm_id(lctx, ctx, experts, down_exps, par, selected_experts, &lora_delta);
     cb(experts, "ffn_moe_down", il);
 
     if (down_exps_b) {
@@ -2642,11 +2676,18 @@ llm_expert_gating_func_type   gating_op,
 
     if (!weight_before_ffn) {
         if (lctx.cparams.fused_mmad) {
-            experts = ggml_mul_multi_add(ctx, experts, weights);
+            auto weighted_sum = [&](ggml_tensor * t) {
+                t = ggml_mul_multi_add(ctx, t, weights);
+                if (down_exps_s) {
+                    t->src[2] = down_exps_s;
+                    t->src[3] = selected_experts;
+                }
+                return t;
+            };
+            experts = weighted_sum(experts);
             cb(experts, "ffn_moe_weighted", il);
-            if (down_exps_s) {
-                experts->src[2] = down_exps_s;
-                experts->src[3] = selected_experts;
+            if (lora_delta) {
+                experts = ggml_add(ctx, experts, weighted_sum(lora_delta));
             }
             if (add_input) {
                 experts = ggml_add(ctx, experts, input);
@@ -2656,6 +2697,9 @@ llm_expert_gating_func_type   gating_op,
         }
         experts = ggml_mul(ctx, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
+        if (lora_delta) {
+            lora_delta = ggml_mul(ctx, lora_delta, weights);
+        }
     }
 
     ggml_tensor * result;
@@ -2667,6 +2711,9 @@ llm_expert_gating_func_type   gating_op,
                              ggml_view_2d(ctx, experts, n_embd, n_tokens, experts->nb[2], experts->nb[1]));
     }
     result = ggml_multi_add(ctx, ggml_view_2d(ctx, experts, n_embd, n_tokens, experts->nb[2], 0), n_expert_used);
+    if (lora_delta) {
+        result = ggml_add(ctx, result, ggml_multi_add(ctx, ggml_view_2d(ctx, lora_delta, n_embd, n_tokens, lora_delta->nb[2], 0), n_expert_used));
+    }
     if (add_input) {
         cb(result, "ffn_out", il);
         result = ggml_add(ctx, result, input);
