@@ -1135,7 +1135,7 @@ struct FlashMS {
     }
 #endif
     inline float load_apply_mask_and_scale(int j, typename F16::Data * vk, const char * mask) {
-        if constexpr (!std::is_same_v<Bias, NoRelBias>) {
+        if (bias) {
             load_and_scale(j, vk);
             float values[k_step];
             load_bias(j, values);
