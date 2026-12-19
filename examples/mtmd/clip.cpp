@@ -4771,6 +4771,7 @@ struct clip_model_loader {
             }
         }
 
+        bool qk_rows_permuted = false;
         switch (model.proj_type) {
             case PROJECTOR_TYPE_MUSE_GLIMMER:
             case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
@@ -4914,14 +4915,27 @@ struct clip_model_loader {
                 } break;
             case PROJECTOR_TYPE_MINIMAX_M3_VL:
                 {
-                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
-                    model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"));
+                    if (tensor_offset.count("mm.merge.fc1.weight")) {
+                        throw std::runtime_error(string_format("%s: unsupported MiniMax-M3 mmproj layout (mm.merge.fc*), re-convert it\n", __func__));
+                    }
+                    // the llama.cpp converter writes mm.1 and mm.merger.fc*, and reorders the ViT q/k rows
+                    qk_rows_permuted = tensor_offset.count(string_format(TN_MM_MERGER_FC1, "weight")) > 0;
+                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, qk_rows_permuted ? 1 : 0, "weight"));
+                    model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, qk_rows_permuted ? 1 : 0, "bias"));
                     model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
                     model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
-                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 4, "weight"));
-                    model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 4, "bias"));
-                    model.mm_3_w = get_tensor(string_format(TN_LLAVA_PROJ, 6, "weight"));
-                    model.mm_3_b = get_tensor(string_format(TN_LLAVA_PROJ, 6, "bias"));
+                    if (qk_rows_permuted) {
+                        LOG_INF("%s: llama.cpp mmproj layout, restoring the ViT q/k row order\n", __func__);
+                        model.mm_2_w = get_tensor(string_format(TN_MM_MERGER_FC1, "weight"));
+                        model.mm_2_b = get_tensor(string_format(TN_MM_MERGER_FC1, "bias"));
+                        model.mm_3_w = get_tensor(string_format(TN_MM_MERGER_FC2, "weight"));
+                        model.mm_3_b = get_tensor(string_format(TN_MM_MERGER_FC2, "bias"));
+                    } else {
+                        model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 4, "weight"));
+                        model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 4, "bias"));
+                        model.mm_3_w = get_tensor(string_format(TN_LLAVA_PROJ, 6, "weight"));
+                        model.mm_3_b = get_tensor(string_format(TN_LLAVA_PROJ, 6, "bias"));
+                    }
                 } break;
             case PROJECTOR_TYPE_GEMMA3:
                 {
@@ -5127,13 +5141,27 @@ struct clip_model_loader {
                     throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                 }
                 size_t num_bytes = ggml_nbytes(cur);
-                if (ggml_backend_buft_is_host(buft)) {
+                const bool permute_rows = qk_rows_permuted && (strstr(t->name, ".attn_q.") || strstr(t->name, ".attn_k."));
+                if (ggml_backend_buft_is_host(buft) && !permute_rows) {
                     // for the CPU and Metal backend, we can read directly into the tensor
                     fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                 } else {
                     // read into a temporary buffer first, then copy to device memory
                     read_buf.resize(num_bytes);
                     fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
+                    if (permute_rows) {
+                        // each head is stored as [Ta Tb | Ha Hb | Wa Wb | pad] (n rows per block),
+                        // build_minimax_m3_vl() rotates the HF order [Ta Ha Wa | Tb Hb Wb | pad]
+                        const int d_head = hparams.n_embd / hparams.n_head;
+                        const int n = (2 * (d_head / 2) / 3) / 2;
+                        const size_t row_size = num_bytes / hparams.n_embd;
+                        const std::vector<uint8_t> src = read_buf;
+                        for (int r = 0; r < hparams.n_embd; ++r) {
+                            const int j = r % d_head;
+                            const int k = j < 6*n ? (j / n % 2) * 3*n + j / (2*n) * n + j % n : j;
+                            memcpy(read_buf.data() + (r - j + k) * row_size, src.data() + r * row_size, row_size);
+                        }
+                    }
                     ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
                 }
             }
