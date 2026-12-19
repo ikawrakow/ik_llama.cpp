@@ -44,3 +44,12 @@ extern const unicode_decomp_entry unicode_decomposition[];
 extern const size_t unicode_decomposition_count;
 extern const unicode_comp_entry unicode_composition[];
 extern const size_t unicode_composition_count;
+
+struct unicode_letter_case_block {
+    uint32_t first;
+    uint64_t lower;
+    uint64_t upper;
+};
+
+extern const unicode_letter_case_block unicode_letter_case[];
+extern const size_t unicode_letter_case_count;

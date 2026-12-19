@@ -1130,6 +1130,74 @@ static std::vector<size_t> unicode_regex_split_custom_raon(const std::string & t
     return result;
 }
 
+static std::vector<size_t> unicode_regex_split_custom_tekken_num3(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+    std::vector<size_t> result;
+    size_t pos = 0;
+    for (size_t offset : offsets) {
+        const size_t end = pos + offset;
+        auto flags = [&](size_t p) { return p < end ? unicode_cpt_flags_from_cpt(cpts[p]) : unicode_cpt_flags{}; };
+        auto newline = [&](size_t p) { return cpts[p] == '\r' || cpts[p] == '\n'; };
+        auto punct = [&](size_t p) {
+            const auto f = flags(p);
+            return p < end && !f.is_whitespace && !f.is_letter && !f.is_number;
+        };
+        while (pos < end) {
+            const size_t start = pos;
+            const auto f = flags(pos);
+            if (f.is_number) {
+                do { ++pos; } while (flags(pos).is_number);
+                const size_t first = (pos - start - 1) % 3 + 1;
+                result.push_back(first);
+                result.insert(result.end(), (pos - start - first) / 3, 3);
+                continue;
+            }
+
+            const size_t letters = pos + (!f.is_letter && !f.is_accent_mark && !newline(pos));
+            size_t p = letters;
+            size_t suffix = letters;
+            bool lowercase = false;
+            while (p < end) {
+                auto ch = flags(p);
+                if (!ch.is_letter && !ch.is_accent_mark) { break; }
+                const uint32_t c = cpts[p];
+                if (c >= 128) {
+                    const auto end_case = unicode_letter_case + unicode_letter_case_count;
+                    const auto block = std::lower_bound(unicode_letter_case, end_case, c & ~63u,
+                            [](const unicode_letter_case_block & b, uint32_t first) { return b.first < first; });
+                    const uint64_t bit = uint64_t(1) << (c % 64);
+                    ch.is_lowercase = block != end_case && block->first <= c && (block->lower & bit);
+                    ch.is_uppercase = block != end_case && block->first <= c && (block->upper & bit);
+                }
+                if (lowercase && ch.is_uppercase) { break; }
+                ++p;
+                lowercase |= ch.is_lowercase;
+                if (!ch.is_uppercase) { suffix = p; }
+            }
+            const size_t punctuation = pos + (cpts[pos] == ' ');
+            if (p > letters) {
+                pos = suffix > letters ? suffix : p;
+            } else if (punct(punctuation)) {
+                pos = punctuation + 1;
+                while (punct(pos)) { ++pos; }
+                while (pos < end && (newline(pos) || cpts[pos] == '/')) { ++pos; }
+            } else {
+                size_t last_newline = start;
+                do {
+                    if (newline(pos)) { last_newline = pos + 1; }
+                    ++pos;
+                } while (flags(pos).is_whitespace);
+                if (last_newline > start) {
+                    pos = last_newline;
+                } else if (pos < end && pos - start > 1) {
+                    --pos;
+                }
+            }
+            result.push_back(pos - start);
+        }
+    }
+    return result;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -1431,6 +1499,9 @@ std::vector<std::string> unicode_regex_split(const std::string & text, const std
     // compute collapsed codepoints only if needed by at least one regex
     bool need_collapse = false;
     for (const auto & regex_expr : regex_exprs) {
+        if (regex_expr == unicode_regex_tekken_num3) {
+            continue;
+        }
         // search for unicode categories
         for (const auto & ucat : k_ucat_enum) {
             if (std::string::npos != regex_expr.find(ucat.first)) {
@@ -1473,6 +1544,10 @@ std::vector<std::string> unicode_regex_split(const std::string & text, const std
     std::vector<size_t> bpe_offsets = { cpts.size() };
 
     for (const auto & regex_expr : regex_exprs) {
+        if (regex_expr == unicode_regex_tekken_num3) {
+            bpe_offsets = unicode_regex_split_custom_tekken_num3(cpts, bpe_offsets);
+            continue;
+        }
         // first, see if we have an efficient custom regex implementation
         auto tmp = unicode_regex_split_custom(text, regex_expr, bpe_offsets);
 
