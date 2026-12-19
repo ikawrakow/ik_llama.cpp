@@ -1413,7 +1413,7 @@ static ggml_tensor * add_lora_mm_id(llama_context & lctx, ggml_context * ctx0, g
             if (!cpu_factors) break;
         }
         ggml_tensor * ab_cur;
-        if (!cpu_factors || ggml_row_size(lora->a->type, K*r) != lora->a->nb[2] || ggml_row_size(lora->b->type, r*M) != lora->b->nb[2] ||
+        if (!cpu_factors || !b_host || ggml_row_size(lora->a->type, K*r) != lora->a->nb[2] || ggml_row_size(lora->b->type, r*M) != lora->b->nb[2] ||
             2*sizeof(float)*S*T*ggml_blck_size(lora->a->type) >= E*ggml_type_size(lora->a->type)) {
             const bool scale_first = lora->b->type == GGML_TYPE_F32;
             ab_cur = name(ggml_mul_mat_id(ctx0, lora->a, cur, ids), "lora_a");
