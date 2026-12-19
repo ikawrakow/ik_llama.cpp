@@ -360,16 +360,22 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp_partial() {
     return events;
 }
 
+static common_chat_msg final_chat_message(const server_task_result_cmpl_final & result) {
+    const auto & parsed = result.oaicompat_msg;
+    if (!parsed.empty() ||
+            result.oaicompat_chat_format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER) {
+        return parsed;
+    }
+
+    common_chat_msg msg;
+    msg.role = "assistant";
+    msg.content = result.content;
+    return msg;
+}
+
 json server_task_result_cmpl_final::to_json_oaicompat_chat_final() {
     std::string finish_reason = "length";
-    common_chat_msg msg;
-    if (!oaicompat_msg.empty()) {
-        msg = oaicompat_msg;
-    }
-    else {
-        msg.role = "assistant";
-        msg.content = content;
-    }
+    auto msg = final_chat_message(*this);
     if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         finish_reason = msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
@@ -470,14 +476,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_resp_final() {
-    common_chat_msg msg;
-    if (!oaicompat_msg.empty()) {
-        msg = oaicompat_msg;
-    }
-    else {
-        msg.role = "assistant";
-        msg.content = content;
-    }
+    auto msg = final_chat_message(*this);
 
     std::vector<json> output;
 
@@ -661,14 +660,7 @@ json server_task_result_cmpl_final::to_json_anthropic_final() {
 
     json content_blocks = json::array();
 
-    common_chat_msg msg;
-    if (!oaicompat_msg.empty()) {
-        msg = oaicompat_msg;
-    }
-    else {
-        msg.role = "assistant";
-        msg.content = content;
-    }
+    auto msg = final_chat_message(*this);
 
     if (!msg.reasoning_content.empty()) {
         content_blocks.push_back({

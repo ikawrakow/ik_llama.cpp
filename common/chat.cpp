@@ -154,7 +154,8 @@ json common_chat_msg::to_json_oaicompat(bool concat_typed_text) const {
 }
 
 std::vector<common_chat_msg_diff> common_chat_msg_diff::compute_diffs(const common_chat_msg & msg_prv,
-                                                                      const common_chat_msg & msg_new) {
+                                                                      const common_chat_msg & msg_new,
+                                                                      bool reasoning_may_reclassify) {
     std::vector<common_chat_msg_diff> diffs;
     if (msg_new.tool_calls.size() > msg_prv.tool_calls.size()) {
         diffs.reserve(msg_new.tool_calls.size() - msg_prv.tool_calls.size() + 3);
@@ -169,7 +170,7 @@ std::vector<common_chat_msg_diff> common_chat_msg_diff::compute_diffs(const comm
         // content into reasoning_content once more context arrives. Streaming
         // deltas are append-only, so remove that already-streamed content prefix
         // from the reasoning delta instead of emitting the same bytes twice.
-        if (!msg_prv.content.empty() &&
+        if (reasoning_may_reclassify && !msg_prv.content.empty() &&
             string_starts_with(reasoning_content_delta, msg_prv.content) &&
             string_starts_with(msg_prv.content, msg_new.content)) {
             reasoning_content_delta = reasoning_content_delta.substr(msg_prv.content.size());
@@ -595,6 +596,12 @@ std::string common_chat_templates_source(const struct common_chat_templates * tm
     return tmpls->template_default->source();
 }
 
+static bool is_muse_glimmer_15_template(const std::string & src) {
+    return src.find("reasoning_effort_map") != std::string::npos &&
+           src.find("<|start|>assistant to=self<|message|>") != std::string::npos &&
+           src.find("<|start|>assistant to=commentary<|message|>") != std::string::npos;
+}
+
 common_chat_templates_ptr common_chat_templates_init(const struct llama_model * model,
                                                      const std::string &        chat_template_override,
                                                      const std::string &        bos_token_override,
@@ -709,6 +716,8 @@ const char * common_chat_format_name(common_chat_format format) {
             return "peg-minimax-m3";
         case COMMON_CHAT_FORMAT_PEG_K2_HORIZON:
             return "peg-k2-horizon";
+        case COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER:
+            return "peg-muse-glimmer";
         default:
             throw std::runtime_error("Unknown chat format");
     }
@@ -2984,6 +2993,32 @@ static common_chat_params common_chat_params_init_inkling2(const common_chat_tem
     return data;
 }
 
+static common_chat_params common_chat_params_init_muse_glimmer_15(const common_chat_template & tmpl,
+                                                                 const autoparser::generation_params & inputs) {
+    common_chat_params data;
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, json::array());
+    data.format            = COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER;
+    data.supports_thinking = true;
+    data.preserved_tokens  = { "<|start|>", "<|message|>", "<|eom|>", "<|eot|>" };
+
+    const bool extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        auto start = p.literal("<|start|>assistant");
+        auto end = p.literal("<|eom|>");
+        auto reasoning_open = start + p.literal(" to=self<|message|>");
+        auto body = p.until("<|eom|>");
+        auto reasoning = extract_reasoning
+            ? reasoning_open + p.reasoning(body) + end
+            : p.atomic(p.content(reasoning_open)) + p.content(body + end);
+        auto commentary = start + p.literal(" to=commentary<|message|>") + p.content(body) + end;
+        auto answer = start + p.literal(" to=user<|message|>") +
+                      p.content(p.until("<|eot|>")) + p.optional(p.literal("<|eot|>"));
+        return p.zero_or_more(reasoning | commentary) + p.optional(answer) + p.end();
+    });
+    data.parser = parser.save();
+    return data;
+}
+
 std::optional<common_chat_params> common_chat_try_specialized_template(
         const common_chat_template &          tmpl,
         const std::string &                   src,
@@ -3000,6 +3035,11 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
     if (is_inkling2_template(src)) {
         LOG_DBG("Using specialized template: Inkling 2\n");
         return common_chat_params_init_inkling2(tmpl, params);
+    }
+
+    if (is_muse_glimmer_15_template(src) && params.json_schema.is_null() &&
+            (params.tools.empty() || params.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE)) {
+        return common_chat_params_init_muse_glimmer_15(tmpl, params);
     }
 
     // GPT-OSS - has unique channel-based structure that needs dedicated handler
@@ -3338,6 +3378,9 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.c_str());
 
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
+    if (!is_partial && params.format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER) {
+        flags |= COMMON_PEG_PARSE_FLAG_FINAL_INPUT;
+    }
     if (params.debug) {
         flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
     }
