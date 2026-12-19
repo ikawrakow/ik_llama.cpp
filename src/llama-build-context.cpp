@@ -1552,19 +1552,26 @@ static constexpr bool fused_situ_on_gpu = true;
 namespace {
 static ggml_tensor * build_situ_activation(
         ggml_context * ctx, ggml_tensor * gate, ggml_tensor * up,
-        float beta, float linear_beta, const std::function<void(ggml_tensor *)> & on_op) {
+        float beta, float linear_beta,
+        const llm_build_cb & cb, int il,
+        const std::function<void(ggml_tensor *)> & on_op) {
     ggml_tensor * gate_softcap = ggml_softcap(ctx, gate, 1.0f / beta, beta);
+    cb(gate_softcap, "gate_softcap", il);
     on_op(gate_softcap);
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx, gate);
+    cb(gate_sigmoid, "gate_sigmoid", il);
     on_op(gate_sigmoid);
     ggml_tensor * situ_gate = ggml_mul(ctx, gate_softcap, gate_sigmoid);
+    cb(situ_gate, "situ)_gate", il);
     on_op(situ_gate);
     ggml_tensor * situ_up = up;
     if (linear_beta > 0.0f) {
         situ_up = ggml_softcap(ctx, up, 1.0f / linear_beta, linear_beta);
+        cb(situ_up, "situ_up", il);
         on_op(situ_up);
     }
     ggml_tensor * result = ggml_mul(ctx, situ_gate, situ_up);
+    cb(result, "situ", il);
     on_op(result);
     return result;
 }
@@ -1868,6 +1875,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
                 // relu(x)*x == relu(x)^2, in one pass: upstream has a dedicated fused kernel for
                 // exactly this, and two passes cost 2x the bandwidth on prefill
                 cur = llm_build_relu_sqr_input(ctx, lctx.model.hparams, cur);
+                cb(cur, "relu_inp", il);
                 cur = ggml_fused_mul_unary(ctx, cur, cur, GGML_UNARY_OP_RELU);
                 cb(cur, "ffn_relu_sqr", il);
             } break;
@@ -2195,7 +2203,7 @@ llm_expert_gating_func_type   gating_op,
             ggml_tensor * probe_gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, down_exps->ne[0], 1, n_tokens);
             ggml_tensor * probe_up = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, down_exps->ne[0], 1, n_tokens);
             build_situ_activation(ctx, probe_gate, probe_up,
-                    lctx.model.hparams.situ_beta, lctx.model.hparams.situ_linear_beta,
+                    lctx.model.hparams.situ_beta, lctx.model.hparams.situ_linear_beta, cb, il,
                     [&](ggml_tensor * op) { host_ops.push_back(op); });
             if (use_fused) {
                 cached_matmul(cached_down, down_input);
@@ -2214,7 +2222,7 @@ llm_expert_gating_func_type   gating_op,
                 ggml_tensor * gpu_probe_gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, down_exps->ne[0], 1, n_tokens);
                 ggml_tensor * gpu_probe_up = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, down_exps->ne[0], 1, n_tokens);
                 build_situ_activation(ctx, gpu_probe_gate, gpu_probe_up,
-                        lctx.model.hparams.situ_beta, lctx.model.hparams.situ_linear_beta,
+                        lctx.model.hparams.situ_beta, lctx.model.hparams.situ_linear_beta, cb, il,
                         [&](ggml_tensor * op) { cached_ops.push_back(op); });
                 cached_matmul(cached_down, down_input);
                 share_offload_eligible = llm_moe_cache_detail::share_ops_eligible(
@@ -2256,7 +2264,7 @@ llm_expert_gating_func_type   gating_op,
             } else if (type_op == LLM_FFN_SITU) {
                 const auto & hp = lctx.model.hparams;
                 ggml_backend_t backend = gpu ? gpu_backend : cpu_backend;
-                value = build_situ_activation(ctx, gate, up, hp.situ_beta, hp.situ_linear_beta,
+                value = build_situ_activation(ctx, gate, up, hp.situ_beta, hp.situ_linear_beta, cb, il,
                         [&](ggml_tensor * op) { placement.force_op(backend, op, ops); });
             }
             if (value && type_op != LLM_FFN_SITU) ops.push_back(value);
@@ -2495,7 +2503,7 @@ llm_expert_gating_func_type   gating_op,
             const auto & hp = lctx.model.hparams;
             gate = ggml_cont(ctx, gate);
             up = ggml_cont(ctx, up);
-            par = build_situ_activation(ctx, gate, up, hp.situ_beta, hp.situ_linear_beta,
+            par = build_situ_activation(ctx, gate, up, hp.situ_beta, hp.situ_linear_beta, cb, il,
                     [](ggml_tensor *) {});
         } else {
             GGML_ABORT("fatal error");
@@ -2617,7 +2625,7 @@ llm_expert_gating_func_type   gating_op,
             par = ggml_swiglu_oai(ctx, gate, up, alpha, limit);
         } else if (type_op == LLM_FFN_SITU) {
             const auto & hp = lctx.model.hparams;
-            par = build_situ_activation(ctx, gate, up, hp.situ_beta, hp.situ_linear_beta,
+            par = build_situ_activation(ctx, gate, up, hp.situ_beta, hp.situ_linear_beta, cb, il,
                     [](ggml_tensor *) {});
         }
         else {
