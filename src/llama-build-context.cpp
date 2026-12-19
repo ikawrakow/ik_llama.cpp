@@ -402,6 +402,7 @@ ggml_cgraph * llm_build_context::build_s_copy() {
 ggml_cgraph * llm_build_context::build_defrag(const std::vector<uint32_t> & ids) {
     struct ggml_cgraph * gf = ggml_new_graph_custom(ctx0, model.max_nodes(n_tokens), false);
 
+    const int n_kv_layers = kv_self.k_l.size();
     for (uint32_t i = 0; i < ids.size(); ++i) {
         const uint32_t id = ids[i];
 
@@ -415,7 +416,7 @@ ggml_cgraph * llm_build_context::build_defrag(const std::vector<uint32_t> & ids)
             nm++;
         }
 
-        for (int il = 0; il < n_layer; ++il) {
+        for (int il = 0; il < n_kv_layers; ++il) {
             if (llm_arch_is_hybrid(model.arch) && hparams.is_recurrent(il)) {
                 continue;
             }
