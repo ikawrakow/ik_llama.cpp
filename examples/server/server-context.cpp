@@ -2188,6 +2188,43 @@ void server_context::kv_cache_clear() {
     clean_kv_cache = false;
 }
 
+void server_context::clear_caches_after_reload() {
+    // Everything below was computed with the previous weights; drop it so it
+    // cannot be reused after a hot-swap tensor reload.
+    kv_cache_clear();
+
+    for (server_slot & slot : slots) {
+        slot.cache_tokens.clear();
+        slot.n_past = 0;
+        slot.n_past_prompt = 0;
+        slot.n_discarded_prompt = 0;
+        slot.n_kept_prompt = 0;
+        slot.n_prompt_tokens_cache = 0;
+        clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
+        slot.server_cached_prompt.tokens.clear();
+        slot.server_cached_prompt.data.clear();
+        slot.checkpoint_pos = -1;
+        slot.do_checkpoint = false;
+        slot.do_rewind_chekpoint = false;
+        if (slot.ctx_sampling != nullptr) {
+            common_sampler_reset(slot.ctx_sampling);
+        }
+    }
+
+    if (prompt_cache) {
+        for (auto & state : prompt_cache->states) {
+            clear_checkpoints_and_spill(state.checkpoints);
+        }
+        prompt_cache->states.clear();
+    }
+
+    // The system prompt KV was cleared with the rest of the KV cache; re-evaluate
+    // it on the next update_slots() if one is configured.
+    if (!system_prompt.empty()) {
+        system_need_update = true;
+    }
+}
+
 static inline int server_decode(llama_context * ctx, const llama_batch & batch) {
 #if 0
     static int64_t tot_time = 0;

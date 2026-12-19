@@ -312,6 +312,10 @@ struct server_context {
 
     void kv_cache_clear();
 
+    // Drop all cached state derived from the model weights (KV cache, RAM prompt
+    // cache, context checkpoints and the system prompt KV) after a hot-swap reload.
+    void clear_caches_after_reload();
+
     void system_prompt_update();
 
     bool system_prompt_set(const std::string& sys_prompt);
