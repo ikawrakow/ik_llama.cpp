@@ -611,7 +611,6 @@ struct llama_context::Prev {
     int n_outputs;
     int n_kv;
     int n_tokens;
-    int n_unique_pos;
     int save_per_step_ssm;
     int per_step_max_allocated;
     llama_mtp_op_type mtp_op_type;
@@ -733,7 +732,7 @@ static void why_not_reuse_previous(const llama_batch & u_batch, const llama_cont
     printf("    update_cache_copies() must have failed\n");
 }
 
-bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash, int n_uniq_pos) {
+bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) {
     if (!cparams.graph_reuse) return false;
     if (qsa_pooled_stale) return false; // the rebuild needs a graph with the full pooling window
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
@@ -762,7 +761,6 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
            kv_self_used.n == the_prev->n_kv &&
            n_outputs == the_prev->n_outputs &&
            u_batch.n_tokens == the_prev->n_tokens &&
-           n_uniq_pos == the_prev->n_unique_pos &&
            cparams.mtp_op_type == the_prev->mtp_op_type &&
            mtp_step_idx == the_prev->mtp_step_idx &&
            mtp_n_heads == the_prev->mtp_n_heads &&
@@ -7139,11 +7137,17 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     // Should not be needed, but just in case
                     int last = n_kv - 1;
                     for (; iex < r-1; ++iex) mask[nbmask + iex] = last--;
+                    bool partial = false;
+                    int n_ordinary = 0;
                     for (int b = 0; b < n_blocks; ++b) {
-                        GGML_ASSERT(tmp[b] == 0 || tmp[b] == r);
-                        if (tmp[b] == r) mask[b >> 5] |= (1u << (b & 31));
+                        if (tmp[b] > 0) {
+                            mask[b >> 5] |= (1u << (b & 31));
+                            partial |= tmp[b] < r;
+                            n_ordinary += tmp[b];
+                        }
                         tmp[b] = 0;
                     }
+                    mask[nbstride - 1] = partial || n_ordinary < qsa.top_k_cells;
                 }
             }
         };
@@ -8864,12 +8868,6 @@ static int llama_decode_internal(
                 }
             }
         }
-        int n_uniq_pos = n_tokens;
-        if (lctx.model.arch == LLM_ARCH_QWEN4EXP && u_batch_pos) {
-            std::unordered_set<llama_pos> unique_pos;
-            for (int j = 0; j < n_tokens; ++j) unique_pos.insert(u_batch_pos[j]);
-            n_uniq_pos = unique_pos.size();
-        }
 
         llama_batch u_batch = {
             /* .n_tokens   = */ (int32_t) n_tokens,
@@ -9060,7 +9058,7 @@ static int llama_decode_internal(
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         ckpt.conv_offset = capture_conv ? (int) cur_token : -1;
         const uint64_t state_hash      = model_state_hash(lctx);
-        if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash, n_uniq_pos)) {
+        if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
             lctx.reset_scheduler();
             ggml_backend_sched_set_eval_callback(lctx.sched, lctx.cparams.cb_eval, lctx.cparams.cb_eval_user_data);
 #if IK_PRINT_TIMING
@@ -9072,9 +9070,7 @@ static int llama_decode_internal(
             tim1 = ggml_time_us();
 #endif
 
-            lctx.n_uniq_pos = n_uniq_pos;
             gf = llm_build_context::llama_build_graph(lctx, u_batch, false);
-            lctx.n_uniq_pos = 0;
             ckpt.conv_offset = -1;
             if (gf == nullptr) {
                 return GGML_STATUS_FAILED;
@@ -9109,7 +9105,7 @@ static int llama_decode_internal(
                                       lctx.mtp_target_ctx != nullptr ? lctx.mtp_target_ctx->kv_self : lctx.kv_self;
                 prev = std::make_unique<llama_context::Prev>(llama_context::Prev{
                         (int)u_batch.all_seq_id, (int)lctx.n_outputs, (int)kv_self_used.n,
-                        (int)u_batch.n_tokens, n_uniq_pos,
+                        (int)u_batch.n_tokens,
                         kv_self_used.save_per_step_ssm, kv_self_used.ckpt.per_step_max_allocated,
                         cparams.mtp_op_type, lctx.mtp_step_idx, lctx.mtp_n_heads,
                         lctx.swa_window_view.w_view,

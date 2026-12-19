@@ -482,7 +482,6 @@ struct llama_context {
     size_t  output_size = 0; // capacity (of tokens positions) for the output buffers
     int32_t n_outputs   = 0; // number of actually-used outputs in the current ubatch or last logical batch
     int32_t n_outputs_embd = 0; // number of embedding rows produced for the current logical batch
-    int32_t n_uniq_pos = 0;
 
     bool logits_all = false;
 
@@ -806,8 +805,9 @@ struct llama_context {
     // so the graph only gathers, pools and scores. One entry per distinct compress ratio.
     struct qsa_input {
         int32_t ratio    = 0;
+        int32_t top_k_cells = 0;
         struct ggml_tensor * cell_blk  = nullptr; // I32 [n_kv]           block each cell belongs to
-        struct ggml_tensor * bias      = nullptr; // F32 [n_kv, n_tokens] causal mask plus the tail boost
+        struct ggml_tensor * bias      = nullptr; // F16 [n_kv, n_tokens] causal mask plus the tail boost
         // only the blocks this ubatch writes into are pooled again; the rest are read from kp_l
         struct ggml_tensor * win_blocks = nullptr; // I32 [n_win]         which block each entry rebuilds
         struct ggml_tensor * win_cells  = nullptr; // I32 [ratio*n_win]   member cells of those blocks
@@ -889,7 +889,7 @@ struct llama_context {
     int32_t mtp_n_heads = 0;
 
     void reset_scheduler();
-    bool can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash, int n_unique_pos);
+    bool can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash);
 
     struct CacheCopy {
         ggml_tensor * cpy = nullptr;

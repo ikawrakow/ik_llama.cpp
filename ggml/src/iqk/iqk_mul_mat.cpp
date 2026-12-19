@@ -2395,6 +2395,42 @@ void iqk_indexer_group_keep(int n_kv, int n_b, int group_size, int n_top_groups,
     }
 }
 
+static void iqk_indexer_select_blocks(int n_blocks, int nneed, int r, float * score, int32_t * blocks,
+        const uint32_t * bmask, const ggml_half * bias, int n_kv, int32_t * result) {
+    for (int j = 0; j < n_blocks; ++j) {
+        if ((bmask[j >> 5] & (1u << (j & 31))) == 0) score[j] = -INFINITY;
+        blocks[j] = j;
+    }
+    auto better = [score] (int32_t a, int32_t b) { return score[a] > score[b] || (score[a] == score[b] && a < b); };
+    std::nth_element(blocks, blocks + nneed, blocks + n_blocks, better);
+    for (int j = 0; j < nneed; ++j) {
+        for (int k = 0; k < r; ++k) result[r*j + k] = blocks[j]*r + k;
+    }
+    auto extra = bmask + (n_blocks + 31)/32;
+    for (int k = 0; k < r-1; ++k) result[r*nneed + k] = extra[k];
+    if (!extra[r-1]) return;
+
+    const int limit = r*nneed;
+    int n = 0;
+    for (int j = 0; j < limit; ++j) {
+        int cell = result[j];
+        if (bias[cell] == 0) result[n++] = cell;
+    }
+    // nth_element already placed the first runner-up at nneed
+    for (int j = nneed; n < limit && j < n_blocks; ++j) {
+        if (j > nneed) std::iter_swap(blocks + j, std::min_element(blocks + j, blocks + n_blocks, better));
+        if (score[blocks[j]] == -INFINITY) break;
+        for (int k = 0; k < r && n < limit; ++k) {
+            int cell = blocks[j]*r + k;
+            if (bias[cell] == 0) result[n++] = cell;
+        }
+    }
+    const ggml_half h_inf = ggml_fp32_to_fp16(-INFINITY);
+    for (int j = 0; n < limit && j < n_kv; ++j) {
+        if (bias[j] == h_inf) result[n++] = j;
+    }
+}
+
 void iqk_indexer_mask_row(const struct ggml_tensor * m, int iq, int first, int n, float * y) {
     auto row = (const char *)m->data + iq*m->nb[1];
     if (m->type == GGML_TYPE_F32) {
@@ -2933,18 +2969,9 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 continue;
             }
             if (bmask && k->ne[1] > n_top_k / group_size) {
-                for (int j = 0; j < int(k->ne[1]); ++j) {
-                    if ((bmask[j >> 5] & (1u << (j & 31))) == 0) score[j] = -INFINITY;
-                    sorted[j] = j;
-                }
-                int nneed = n_top_k / group_size;
-                std::nth_element(sorted, sorted + nneed, sorted + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
-                auto result = (int *)((char *)dst->data + dst->nb[1]*iq);
-                for (int j = 0; j < nneed; ++j) {
-                    for (int k = 0; k < group_size; ++k) result[group_size*j + k] = sorted[j]*group_size + k;
-                }
-                auto extra = bmask + (k->ne[1] + 31)/32;
-                for (int k = 0; k < group_size-1; ++k) result[group_size*nneed + k] = extra[k];
+                auto result = (int32_t *)((char *)dst->data + dst->nb[1]*iq);
+                iqk_indexer_select_blocks(k->ne[1], n_top_k/group_size, group_size, score, sorted, bmask,
+                        (const ggml_half *)((const char *)m->data + iq*m->nb[1]), n_kv, result);
                 continue;
             }
             if (bk) {
@@ -2963,7 +2990,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             }
             for (int j = 0; j < n_kv; ++j) sorted[j] = j;
             if (c) {
-                if (m->type == GGML_TYPE_F16 && group_size > 1) {
+                if (m->type == GGML_TYPE_F16 && group_size > 1 && n_top_k % group_size == group_size - 1) {
                     const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
                     auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
                     auto frow = (const ggml_half *)row;
@@ -3115,19 +3142,9 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
         auto bmask = c && bm ? (const uint32_t *)((const char *)bm->data + iq*bm->nb[1]) : nullptr;
         if (bmask && k->ne[1] > n_top_k/group_size) {
             if (ith == 0) {
-                auto aux = (int *)score_c;
-                for (int j = 0; j < int(k->ne[1]); ++j) {
-                    if ((bmask[j >> 5] & (1u << (j & 31))) == 0) score[j] = -INFINITY;
-                    aux[j] = j;
-                }
-                int nneed = n_top_k / group_size;
-                std::nth_element(aux, aux + nneed, aux + k->ne[1], [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
-                auto result = (int *)((char *)dst->data + dst->nb[1]*iq);
-                for (int j = 0; j < nneed; ++j) {
-                    for (int k = 0; k < group_size; ++k) result[group_size*j + k] = aux[j]*group_size + k;
-                }
-                auto extra = bmask + (k->ne[1] + 31)/32;
-                for (int k = 0; k < group_size-1; ++k) result[group_size*nneed + k] = extra[k];
+                auto result = (int32_t *)((char *)dst->data + dst->nb[1]*iq);
+                iqk_indexer_select_blocks(k->ne[1], n_top_k/group_size, group_size, score, (int32_t *)score_c, bmask,
+                        (const ggml_half *)((const char *)m->data + iq*m->nb[1]), n_kv, result);
             }
             if (iq + 1 < q->ne[2]) {
                 barrier(barrier_data);
@@ -3151,7 +3168,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             }
             bool done = false;
             if (c) {
-                if (m->type == GGML_TYPE_F16 && group_size > 1) {
+                if (m->type == GGML_TYPE_F16 && group_size > 1 && n_top_k % group_size == group_size - 1) {
                     const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
                     auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
                     auto frow = (const ggml_half *)row;
