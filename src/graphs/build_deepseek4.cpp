@@ -2713,9 +2713,15 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
 
     const bool is_cand_source = cand_carry != nullptr && cand_pin != nullptr &&
             hparams.dsv4_candidate_source_layer >= 0 && il == hparams.dsv4_candidate_source_layer;
-    const bool have_cand = cand_carry != nullptr && *cand_carry != nullptr && !is_cand_source;
-    const bool cand_is_ids = have_cand && (*cand_carry)->type == GGML_TYPE_I32 &&
-            hparams.dsv4_compress_ratios[il] == hparams.dsv4_hca_ratio;
+    // Candidate ids index blocks of the source layer's stream; only layers on the same
+    // stream (same compression ratio) can consume them.
+    const bool cand_same_stream = hparams.dsv4_candidate_source_layer >= 0 &&
+            hparams.dsv4_candidate_source_layer < (int32_t) hparams.n_layer &&
+            hparams.dsv4_compress_ratios[il] ==
+                hparams.dsv4_compress_ratios[hparams.dsv4_candidate_source_layer];
+    const bool have_cand = cand_carry != nullptr && *cand_carry != nullptr && !is_cand_source &&
+            cand_same_stream;
+    const bool cand_is_ids = have_cand && (*cand_carry)->type == GGML_TYPE_I32;
     ggml_tensor * blk_keep = cand_is_ids ? *cand_carry : nullptr;
     if (have_cand && !cand_is_ids) {
         lid_mask = ggml_add(ctx0, lid_mask, dsv4_expand_cand_keep(ctx0, *cand_carry, n_lid, cb, il));
