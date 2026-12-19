@@ -547,7 +547,7 @@ static llama_context::dsv4_runtime::comp_plan dsv4_build_reserve_comp_plan(
     uint32_t n_seq_tokens = 1;
     dsv4_batch_shape(batch, n_seqs, n_seq_tokens);
 
-    plan.n_visible.assign((size_t) batch.n_tokens, 0);
+    plan.n_visible.assign((size_t) batch.n_tokens, (int32_t) kv_size);
 
     const uint64_t n_blocks_u64 = (uint64_t) n_seqs*((n_seq_tokens + ratio - 1)/ratio);
     const size_t n_blocks = (size_t) std::max<uint64_t>(1, n_blocks_u64);

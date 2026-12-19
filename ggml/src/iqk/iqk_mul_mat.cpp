@@ -2688,6 +2688,8 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
     const bool select_groups = dst->op_params[2] != 0;
     auto c = select_groups ? nullptr : dst->src[4];
     auto bm = dst->src[6];
+    auto bk = dst->src[7];
+    const int bk_block_size = (int) dst->op_params[3];
     auto top_k_out = select_groups ? dst->src[5] : nullptr;
     if (k->ne[2] != 1 || k->ne[3] != 1) return false;
     int n_kv = iqk_indexer_n_kv(dst);
@@ -2715,6 +2717,17 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
     if (q->ne[2] != w->ne[1]) return false;
     if (q->type != GGML_TYPE_F32) return false;
     if (m->type != GGML_TYPE_F32 && m->type != GGML_TYPE_F16 && m->type != GGML_TYPE_I32) return false;
+    if (bk) {
+        if (c) return false;
+        if (bk->type != GGML_TYPE_I32) return false;
+        if (bk_block_size <= 0 || n_kv % bk_block_size != 0) return false;
+        if (bk->ne[1] != q->ne[2]) return false;
+    }
+
+    std::vector<uint32_t> bk_bits;
+    if (bk) {
+        bk_bits.resize((n_kv / bk_block_size + 31)/32);
+    }
 
     auto work_size = iqk_idx_topk_work_wbs_per_thread(dst, nth);
     auto work_all = (char *)work_buffer;
@@ -2961,6 +2974,20 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                         (const ggml_half *)((const char *)m->data + iq*m->nb[1]), n_kv, result);
                 continue;
             }
+            if (bk) {
+                std::fill(bk_bits.begin(), bk_bits.end(), 0u);
+                const int32_t * ids = (const int32_t *)((const char *)bk->data + iq*bk->nb[1]);
+                const int n_ids = (int) bk->ne[0];
+                const int n_bk_blocks = n_kv / bk_block_size;
+                for (int j = 0; j < n_ids; ++j) {
+                    const int b = ids[j];
+                    if (b >= 0 && b < n_bk_blocks) bk_bits[b >> 5] |= 1u << (b & 31);
+                }
+                for (int j = 0; j < n_kv; ++j) {
+                    const int b = j / bk_block_size;
+                    if ((bk_bits[b >> 5] & (1u << (b & 31))) == 0) score[j] = -INFINITY;
+                }
+            }
             for (int j = 0; j < n_kv; ++j) sorted[j] = j;
             if (c) {
                 if (m->type == GGML_TYPE_F16 && group_size > 1 && n_top_k % group_size == group_size - 1) {
@@ -3125,6 +3152,20 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             continue;
         }
         if (ith == 0) {
+            if (bk) {
+                std::fill(bk_bits.begin(), bk_bits.end(), 0u);
+                const int32_t * ids = (const int32_t *)((const char *)bk->data + iq*bk->nb[1]);
+                const int n_ids = (int) bk->ne[0];
+                const int n_bk_blocks = n_kv / bk_block_size;
+                for (int j = 0; j < n_ids; ++j) {
+                    const int b = ids[j];
+                    if (b >= 0 && b < n_bk_blocks) bk_bits[b >> 5] |= 1u << (b & 31);
+                }
+                for (int j = 0; j < n_kv; ++j) {
+                    const int b = j / bk_block_size;
+                    if ((bk_bits[b >> 5] & (1u << (b & 31))) == 0) score[j] = -INFINITY;
+                }
+            }
             bool done = false;
             if (c) {
                 if (m->type == GGML_TYPE_F16 && group_size > 1 && n_top_k % group_size == group_size - 1) {
