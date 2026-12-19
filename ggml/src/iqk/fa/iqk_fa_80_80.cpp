@@ -51,15 +51,13 @@ IQK_FA_CASE(iqk_fa_72_72) {
     auto cv = (const char *)v;
     auto cm = (const char *)mask;
 
-    if constexpr (72 % F16::block_size == 0) {
-
-//#ifdef __AVX512__
-//    HelperF16S kh(ck, stride_k);
-//    HelperF16S vh(cv, stride_v);
-//#else
+#ifdef __AVX512__
+    HelperF16S kh(ck, stride_k);
+    HelperF16S vh(cv, stride_v);
+#else
     HelperF16 kh(ck, stride_k);
     HelperF16 vh(cv, stride_v);
-//#endif
+#endif
 
     if (nk%128 == 0) {
         iqk_flash_helper<72, 72, 128>(kh, vh, nq, nk, stride_q, stride_m, stride_qkv, q, cm, scale, softcap, qkv, sinkf, sink_stride, M, S);
@@ -74,10 +72,6 @@ IQK_FA_CASE(iqk_fa_72_72) {
     }
 
     return true;
-
-    } else {
-        return false;
-    }
 
 }
 

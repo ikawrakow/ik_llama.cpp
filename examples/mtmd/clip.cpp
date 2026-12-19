@@ -3289,7 +3289,7 @@ private:
             int il, ggml_tensor ** the_mask = nullptr) const {
         constexpr int k_fa_padding = 256;
         static const std::vector<std::pair<int,int>> k_supported_heads_cpu = {
-            {64, 64}, {72, 72}, {80, 80}, {96, 96}, {128, 128}, {192, 192}, {256, 256}, {512, 512},
+            {64, 64}, {80, 80}, {96, 96}, {128, 128}, {192, 192}, {256, 256}, {512, 512},
             {192,128}, {576,512}, {320,256}};
         static const std::vector<std::pair<int,int>> k_supported_heads_gpu = {
             {64, 64}, {80, 80}, {96, 96}, {112, 112}, {128, 128}, {192, 192}, {256, 256}, {512, 512},

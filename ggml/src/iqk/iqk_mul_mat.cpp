@@ -1610,7 +1610,9 @@ static inline bool iqk_fa_shape_supported(int Dk, int Dv) {
            (Dk == 128 && Dv == 128) ||
            (Dk ==  96 && Dv ==  96) ||
            (Dk ==  80 && Dv ==  80) ||
-           (Dk ==  72 && Dv ==  72) ||
+           // Disabled for now as it does not wok on AVX512 and it is a pain to juggle
+           // a different set of supported head sizes depending on platform.
+           //(Dk ==  72 && Dv ==  72) || <--- Let's disable for now as it does not wok on AVX512
            (Dk ==  64 && Dv ==  64);
 }
 
