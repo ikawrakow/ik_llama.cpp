@@ -23,8 +23,13 @@ static std::pair<ggml_tensor *, ggml_tensor *> build_kda_qkvz(llama_context & lc
     cb(k, "k", il);
     cb(v, "v", il);
     cb(z, "z", il);
+    ggml_build_forward_expand(gf, q);
+    ggml_build_forward_expand(gf, k);
+    ggml_build_forward_expand(gf, v);
+    ggml_build_forward_expand(gf, z);
 
     auto qkv = ggml_concat(ctx0, q, k, 0);
+    cb(qkv, "qk_mixed", il);
     qkv = ggml_concat(ctx0, qkv, v, 0);
     cb(qkv, "qkv_mixed", il);
     ggml_build_forward_expand(gf, qkv);
