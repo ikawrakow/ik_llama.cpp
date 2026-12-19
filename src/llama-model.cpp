@@ -1796,6 +1796,56 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
         },
     },
     {
+        LLM_ARCH_NEMOCHONK,
+        {
+            { LLM_TENSOR_TOKEN_EMBD,          "token_embd" },
+            { LLM_TENSOR_OUTPUT_NORM,         "output_norm" },
+            { LLM_TENSOR_OUTPUT,              "output" },
+            { LLM_TENSOR_HC_HEAD_READ,        "hc_head_read" },
+            { LLM_TENSOR_ATTN_NORM,           "blk.%d.attn_norm" },
+            { LLM_TENSOR_ATTN_Q,              "blk.%d.attn_q" },
+            { LLM_TENSOR_ATTN_K,              "blk.%d.attn_k" },
+            { LLM_TENSOR_ATTN_V,              "blk.%d.attn_v" },
+            { LLM_TENSOR_ATTN_OUT,            "blk.%d.attn_output" },
+            { LLM_TENSOR_ATTN_GATE,           "blk.%d.attn_gate" },
+            { LLM_TENSOR_SSM_NORM,            "blk.%d.ssm_norm" },
+            { LLM_TENSOR_SSM_CONV1D,          "blk.%d.ssm_conv1d" },
+            { LLM_TENSOR_SSM_BETA,            "blk.%d.ssm_beta" },
+            { LLM_TENSOR_SSM_A,               "blk.%d.ssm_a" },
+            { LLM_TENSOR_SSM_DT,              "blk.%d.ssm_dt" },
+            { LLM_TENSOR_SSM_ALPHA,           "blk.%d.ssm_alpha" },
+            { LLM_TENSOR_INDEXER_Q_NORM,      "blk.%d.indexer.q_norm" },
+            { LLM_TENSOR_INDEXER_K_NORM,      "blk.%d.indexer.k_norm" },
+            { LLM_TENSOR_INDEXER_ATTN_Q_B,    "blk.%d.indexer.attn_q_b" },
+            { LLM_TENSOR_INDEXER_ATTN_K,      "blk.%d.indexer.attn_k" },
+            { LLM_TENSOR_INDEXER_PROJ,        "blk.%d.indexer.proj" },
+            { LLM_TENSOR_HC_ATTN_READ,        "blk.%d.hc_attn_read" },
+            { LLM_TENSOR_HC_ATTN_MIX,         "blk.%d.hc_attn_mix" },
+            { LLM_TENSOR_HC_ATTN_WRITE,       "blk.%d.hc_attn_write" },
+            { LLM_TENSOR_FFN_NORM,            "blk.%d.ffn_norm" },
+            { LLM_TENSOR_FFN_UP,              "blk.%d.ffn_up" },
+            { LLM_TENSOR_FFN_DOWN,            "blk.%d.ffn_down" },
+            { LLM_TENSOR_FFN_GATE_INP,        "blk.%d.ffn_gate_inp" },
+            { LLM_TENSOR_FFN_EXP_PROBS_B,     "blk.%d.exp_probs_b" },
+            { LLM_TENSOR_FFN_UP_EXPS,         "blk.%d.ffn_up_exps" },
+            { LLM_TENSOR_FFN_DOWN_EXPS,       "blk.%d.ffn_down_exps" },
+            { LLM_TENSOR_FFN_UP_SHEXP,        "blk.%d.ffn_up_shexp" },
+            { LLM_TENSOR_FFN_DOWN_SHEXP,      "blk.%d.ffn_down_shexp" },
+            { LLM_TENSOR_FFN_LATENT_UP,       "blk.%d.ffn_latent_up" },
+            { LLM_TENSOR_FFN_LATENT_DOWN,     "blk.%d.ffn_latent_down" },
+            { LLM_TENSOR_FFN_ROUTED_NORM,     "blk.%d.ffn_routed_norm" },
+            { LLM_TENSOR_HC_FFN_READ,         "blk.%d.hc_ffn_read" },
+            { LLM_TENSOR_HC_FFN_MIX,          "blk.%d.hc_ffn_mix" },
+            { LLM_TENSOR_HC_FFN_WRITE,        "blk.%d.hc_ffn_write" },
+            { LLM_TENSOR_HC_MOE_READ,         "blk.%d.hc_moe_read" },
+            { LLM_TENSOR_FFN_PRE_EXP_NORM,    "blk.%d.ffn_pre_exp_norm" },
+            { LLM_TENSOR_NEXTN_EH_PROJ,       "blk.%d.nextn.eh_proj" },
+            { LLM_TENSOR_NEXTN_ENORM,         "blk.%d.nextn.enorm" },
+            { LLM_TENSOR_NEXTN_HNORM,         "blk.%d.nextn.hnorm" },
+            { LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "blk.%d.nextn.shared_head_norm" },
+        },
+    },
+    {
         LLM_ARCH_MISTRAL4,
         {
             { LLM_TENSOR_TOKEN_EMBD,         "token_embd" },
@@ -3285,14 +3335,15 @@ enum llama_mtp_package llama_model_mtp_package(const llama_model * model) {
     const bool has_common_package_contract =
         llama_model_is_step35(model) || llama_model_is_deepseek4(model) ||
         llama_model_is_qwen35_family(model) || llama_model_is_qwen4exp(model) ||
-        llama_model_is_gemma4_mtp_assistant(model);
+        llama_model_is_gemma4_mtp_assistant(model) || model->arch == LLM_ARCH_NEMOCHONK;
     if (!has_common_package_contract) {
         return n_nextn > 0 ? LLAMA_MTP_PACKAGE_EMBEDDED : LLAMA_MTP_PACKAGE_NONE;
     }
 
     if (n_nextn == 0) {
         if (llama_model_is_step35(model) || llama_model_is_deepseek4(model) ||
-            llama_model_is_qwen35_family(model) || llama_model_is_qwen4exp(model)) {
+            llama_model_is_qwen35_family(model) || llama_model_is_qwen4exp(model) ||
+            model->arch == LLM_ARCH_NEMOCHONK) {
             for (const auto & layer : model->layers) {
                 if (llama_model_trunk_block_present(layer)) {
                     return LLAMA_MTP_PACKAGE_TARGET_ONLY;
@@ -3426,6 +3477,7 @@ llm_tensor llm_tensor_type(llm_arch arch, const std::string & tensor_name, int i
 size_t llama_model::cache_size(int il, ggml_type type_k, ggml_type type_v, ggml_type idx_type_k, uint32_t kv_size, int mla_attn, int n_seq_max, bool flash_attn,
                                bool swa_compress, uint32_t n_ubatch) const {
     if (il < 0 || il >= (int) hparams.n_layer) return 0;
+    if (arch == LLM_ARCH_NEMOCHONK && !hparams.has_kv(il)) return 0;
     if (hparams.recurrent_layer_arr[il]) {
         auto state_sots = std::min<uint32_t>(std::max<uint32_t>(1, n_seq_max), kv_size);
         const size_t state_width = hparams.use_qnext_state_layout
@@ -3513,6 +3565,9 @@ size_t llama_model::cache_size(int il, ggml_type type_k, ggml_type type_v, ggml_
                                               llama_kv_cache::get_padding(flash_attn));
     auto k_size = ggml_row_size(type_k, hparams.n_embd_head_k(il)) * n_head_kv*rows;
     auto v_size = ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) * rows;
+    if (arch == LLM_ARCH_NEMOCHONK && hparams.indexer_is_full[il]) {
+        k_size += ggml_row_size(idx_type_k, hparams.indexer_head_size) * rows;
+    }
     // a qwen4exp sparse-attention layer also caches one raw indexer key per cell and one
     // pooled key per block of `ratio` cells
     if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0 && hparams.is_qsa(il)) {

@@ -1844,6 +1844,9 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             quantize &= name.find("hc_attn_fn.weight") == std::string::npos;
             quantize &= name.find("hc_ffn_fn.weight")  == std::string::npos;
         }
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
+            quantize &= name.find("hc_") == std::string::npos;
+        }
 
         if (model.arch == LLM_ARCH_INKLING2_LOOP) {
             quantize &= name.find("_conv.weight")  == std::string::npos;
@@ -2515,6 +2518,9 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
         if (model.arch == LLM_ARCH_XING4_0 || model.arch == LLM_ARCH_SENSENOVA_LOOP) {
             quantize &= name.find("hc_attn_fn.weight") == std::string::npos;
             quantize &= name.find("hc_ffn_fn.weight")  == std::string::npos;
+        }
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
+            quantize &= name.find("hc_") == std::string::npos;
         }
 
         if (model.arch == LLM_ARCH_INKLING2_LOOP) {

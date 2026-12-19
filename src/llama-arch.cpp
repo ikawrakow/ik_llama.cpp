@@ -100,6 +100,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_KIMI_K3,         "kimi-k3"      },
     { LLM_ARCH_GLM5NEXT_DASHED, "glm5-next"    },
     { LLM_ARCH_MISTRAL4,        "mistral4"     },
+    { LLM_ARCH_NEMOCHONK,       "nemochonk"    },
     { LLM_ARCH_GEMMA4,          "gemma4"       },
     { LLM_ARCH_GEMMA4_MTP,      "gemma4_mtp"   },
     { LLM_ARCH_DFLASH,          "dflash"       },
@@ -437,6 +438,7 @@ bool llm_arch_uses_qnext_state_layout(const llm_arch & arch) {
     // (grouped B/C) while using the standard Mamba-2 layout, so the set is explicit.
     // RAON1 (KDA), BAILINGMOE3 and KIMI_K3 (KDA) qualified through ssm_n_group before and keep that layout.
     switch (arch) {
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_QWEN35MOE:
@@ -455,6 +457,7 @@ bool llm_arch_uses_qnext_state_layout(const llm_arch & arch) {
 
 bool llm_arch_is_hybrid(const llm_arch & arch) {
     switch (arch) {
+    case LLM_ARCH_NEMOCHONK:
     case LLM_ARCH_KIMI_K3:
     case LLM_ARCH_QWEN3NEXT:
     case LLM_ARCH_QWEN35MOE:

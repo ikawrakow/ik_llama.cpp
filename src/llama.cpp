@@ -1288,6 +1288,7 @@ static bool llama_mtp_tail_uses_layer_cache(const llama_model & model) {
     return model.hparams.nextn_predict_layers > 0 &&
         (model.arch == LLM_ARCH_GLM_DSA ||
          model.arch == LLM_ARCH_GLM5NEXT ||
+         model.arch == LLM_ARCH_NEMOCHONK ||
          model.arch == LLM_ARCH_QWEN35MOE ||
          model.arch == LLM_ARCH_QWEN4EXP ||
          model.arch == LLM_ARCH_STEP35);
@@ -1523,7 +1524,8 @@ static bool llama_kv_cache_init(
         model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0;
     const bool has_minimax_m3_indexer =
         model.arch == LLM_ARCH_MINIMAX_M3 && cparams.dsa && hparams.indexer_block_size > 0;
-    if (has_glm_dsa_indexer || has_openpangu_dsa_indexer || has_qwen4exp_indexer || has_minimax_m3_indexer) {
+    const bool has_nemochonk_indexer = model.arch == LLM_ARCH_NEMOCHONK && hparams.indexer_head_size > 0;
+    if (has_glm_dsa_indexer || has_openpangu_dsa_indexer || has_qwen4exp_indexer || has_minimax_m3_indexer || has_nemochonk_indexer) {
         cache.kr_l.resize(n_layer, nullptr);
     }
     // GLM5NEXT keeps the pooled k-pool keys in kp_l, so that the graph pools only the pools that changed.
@@ -1787,11 +1789,14 @@ static bool llama_kv_cache_init(
                 cache.s_l[i] = s_ple;
             }
 
-            if (has_qwen4exp_indexer && hparams.is_qsa(i)) {
-                const uint32_t ratio = hparams.dsv4_compress_ratios[i];
+            const bool qsa = has_qwen4exp_indexer && hparams.is_qsa(i);
+            if (qsa || (has_nemochonk_indexer && hparams.indexer_is_full[i])) {
                 ggml_tensor * idxk = ggml_new_tensor_2d(ctx, idx_type_k, hparams.indexer_head_size, cache.rows(i));
                 ggml_format_name(idxk, "cache_kr_l%d", i);
                 cache.kr_l[i] = idxk;
+            }
+            if (qsa) {
+                const uint32_t ratio = hparams.dsv4_compress_ratios[i];
 
                 // Concurrent sequences may share cells but fork inside a block, so each
                 // sequence needs its own pooled blocks. The single-sequence layout is unchanged.
@@ -5110,6 +5115,9 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
         const double kv_visits = loop_visits.empty() ? 1.0 : loop_visits[il];
         auto kv_size = kv_visits * model.cache_size(il, cache_type_k, cache_type_v, idx_type_k, max_ctx_size + n_reserved, mla_attn, n_seq_max, flash_attn,
                                         swa_compress, (uint32_t) n_ubatch);
+        if (model.arch == LLM_ARCH_NEMOCHONK && result[il] == 0) {
+            kv_size = 0;
+        }
         LLAMA_LOG_INFO("Layer %2d: %9.2f, %9.2f, %9.2f   %9.2f  MiB\n", il, result[il]/1024./1024., kv_size/1024./1024., (result[il] + kv_size)/1024./1024., compute[il]/1024./1024.);
         max_compute = std::max(max_compute, compute[il]);
         tot_model += result[il];
@@ -8138,9 +8146,17 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_s_seq_qnext->buffer));
         int32_t * data = (int32_t *) lctx.inp_s_seq_qnext->data;
 
-        for (int64_t j = 0; j < n_tokens; ++j) {
-            // qwen3next and openPangu use a single local recurrent state slot.
-            data[j] = 0;
+        if (lctx.inp_s_seq_qnext->ne[0] > 1) {
+            float * mask = (float *) lctx.inp_s_mask->data;
+            for (int j = 0; j < n_tokens; ++j) {
+                data[j] = batch.seq_id[j][0];
+                mask[j] = batch.pos && batch.pos[j] == 0 ? 0.0f : 1.0f;
+            }
+        } else {
+            for (int64_t j = 0; j < n_tokens; ++j) {
+                // qwen3next and openPangu use a single local recurrent state slot.
+                data[j] = 0;
+            }
         }
     }
 
@@ -10774,6 +10790,12 @@ struct llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    if (model->arch == LLM_ARCH_NEMOCHONK && params.mtp_op_type == MTP_OP_NONE &&
+            llama_model_mtp_package(model) == LLAMA_MTP_PACKAGE_COMPANION) {
+        LLAMA_LOG_ERROR("%s: the model holds only the MTP layer, load the trunk and pass this file with -md\n", __func__);
+        return nullptr;
+    }
+
     if (params.moe_cache_size > 0) {
         if (model->fit) {
             LLAMA_LOG_ERROR("%s: MoE cache cannot be combined with --fit because fit does not reserve context-time cache memory\n", __func__);
@@ -11131,6 +11153,7 @@ struct llama_context * llama_init_from_model(
         model->arch != LLM_ARCH_QWEN35MOE && model->arch != LLM_ARCH_GEMMA4 &&
         model->arch != LLM_ARCH_GEMMA4_MTP && model->arch != LLM_ARCH_GLM_DSA &&
         model->arch != LLM_ARCH_GLM5NEXT &&
+        model->arch != LLM_ARCH_NEMOCHONK &&
         !llm_arch_is_dsv4(model->arch) &&
         model->arch != LLM_ARCH_STEP35 &&
         model->arch != LLM_ARCH_GEMMA4_ASSISTANT &&
@@ -11624,6 +11647,25 @@ struct llama_context * llama_init_from_model(
                 }
             }
 
+            if (model->arch == LLM_ARCH_NEMOCHONK && cparams.mtp_op_type == MTP_OP_NONE &&
+                    cparams.n_seq_max > 1 && n_tokens > 1) {
+                const int n_seqs = std::min(n_tokens, (int) cparams.n_seq_max);
+                llama_batch batch = llama_batch_init(n_seqs, 0, 1);
+                batch.n_tokens = n_seqs;
+                for (int i = 0; i < n_seqs; ++i) {
+                    batch.pos[i] = n_past;
+                    batch.n_seq_id[i] = 1;
+                    batch.seq_id[i][0] = i;
+                }
+                gf = llm_build_context::llama_build_graph(*ctx, batch, true, cparams.worst_graph_tokens);
+                llama_batch_free(batch);
+                if (!gf || !ggml_backend_sched_reserve(ctx->sched, gf)) {
+                    LLAMA_LOG_ERROR("%s: failed to reserve the NemoChonk multi-sequence graph\n", __func__);
+                    llama_free(ctx);
+                    return nullptr;
+                }
+            }
+
             for (size_t i = 0; i < ctx->backends.size(); i++) {
                 ggml_backend_t backend = ctx->backends[i];
                 ggml_backend_buffer_type_t buft = backend_buft[i];
@@ -11929,6 +11971,7 @@ const struct llama_vocab* llama_get_model_vocab(const struct llama_model* model)
 enum llama_rope_type llama_rope_type(const struct llama_model * model) {
     switch (model->arch) {
         // these models do not use RoPE
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_GPT2:
         case LLM_ARCH_GPTJ:
         case LLM_ARCH_MPT:

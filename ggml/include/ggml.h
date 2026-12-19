@@ -761,6 +761,7 @@ extern "C" {
         GGML_OP_INKLING2_MIX,
         GGML_OP_INKLING2_CONV,
         GGML_OP_ADD_EXACT_COLS,
+        GGML_OP_DELTA_PRODUCT,
 
         GGML_OP_COUNT,
     };
@@ -2844,6 +2845,16 @@ extern "C" {
             bool                  uni);
 
     GGML_API struct ggml_tensor * ggml_delta_net(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * saved_steps);
+
+    GGML_API struct ggml_tensor * ggml_delta_product(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
             struct ggml_tensor  * k,
