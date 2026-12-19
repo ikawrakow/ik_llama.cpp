@@ -57,8 +57,11 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
         auto shortcut = llm_build_norm(ctx0, input, hparams,
                 layer.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, cb, il);
         auto logits = llm_build_lora_mm(lctx, ctx0, layer.ffn_gate_inp, shortcut, GGML_PREC_F32);
+        cb(logits, "ffn_logits", il);
         auto latent = llm_build_lora_mm(lctx, ctx0, layer.ffn_latent_down, shortcut);
         cb(latent, "ffn_moe_latent_down", il);
+        ggml_build_forward_expand(gf, logits);
+        ggml_build_forward_expand(gf, latent);
         auto routed = llm_build_moe_ffn(ctx0, lctx, latent, nullptr,
                 layer.ffn_up_exps, nullptr, layer.ffn_down_exps, layer.ffn_exp_probs_b,
                 n_expert, hparams.n_expert_used_arr[il], LLM_FFN_RELU_SQR,
