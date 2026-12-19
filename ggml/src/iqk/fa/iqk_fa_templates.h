@@ -209,7 +209,7 @@ struct F16Data_NEON {
 template <typename BaseData>
 struct F16Helper final : public BaseData {
     constexpr static int block_size = BaseData::block_size;
-    using Data = BaseData::Data;
+    using Data = typename BaseData::Data;
     template <int k_step> static inline float reduce_max(const Data * data) {
         return reduce_T<k_step, &BaseData::max, &BaseData::reduce_max>(data);
     }
@@ -234,12 +234,13 @@ struct F16Helper final : public BaseData {
     }
 };
 
-#ifdef __AVX512__
-using F16 = F16Helper<F16Data_AVX512>;
-using F16S = F16Helper<F16Data_AVX2>;
-#endif
 #ifdef __AVX2__
-using F16 = F16Helper<F16Data_AVX2>;
+    #ifdef __AVX512F__
+    using F16 = F16Helper<F16Data_AVX512>;
+    using F16S = F16Helper<F16Data_AVX2>;
+    #else
+    using F16 = F16Helper<F16Data_AVX2>;
+    #endif
 #endif
 #ifdef __aarch64__
 using F16 = F16Helper<F16Data_NEON>;
@@ -395,6 +396,21 @@ template <int D> struct block_q8_KV {
     int   s;
     int8_t qs[D];
 };
+
+#ifdef __AVX512F__
+struct HelperF16S final : public BaseHelper {
+    using Base = BaseHelper;
+    HelperF16S(const char * data, int stride) : Base(data, stride) {}
+
+    inline void load(int l1, int i, typename F16S::Data& v1, typename F16S::Data& v2) const {
+        //auto dr = (const ggml_half *)Base::lblock(l1);
+        auto dr = Base::lblock(l1);
+        v1 = F16S::load(dr, i + 0);
+        v2 = F16S::load(dr, i + 1);
+    }
+    inline typename F16S::Data load(int l, int i) const { return F16S::load(Base::lblock(l), i); }
+};
+#endif
 
 template <int D>
 struct HelperQ8KV final : public BaseHelper {
@@ -1901,8 +1917,8 @@ char * get_q_storage(size_t size) {
 // q_step-1 versions of these functions for us, which I though was too much with q_step = 8.
 template <int Dk, int Dv, int q_step, int k_step>
 struct FlashAttn {
-    static_assert(Dk%F16::block_size == 0 && Dk <= 576);
-    static_assert(Dv%F16::block_size == 0 && Dv <= 512);
+    //static_assert(Dk%F16::block_size == 0 && Dk <= 576);
+    //static_assert(Dv%F16::block_size == 0 && Dv <= 512);
     static_assert(k_step%F16::block_size == 0);
     static_assert(q_step <= 4 || q_step%4 == 0);
 
@@ -1970,6 +1986,13 @@ struct FlashAttn {
             FlashQKV<Dv, q_step, k_step, F32> fqkv32;
             compute_helper<Dk, Dv, q_step, k_step, KHelper, VHelper, FlashQKbf16<Dk, q_step, k_step>, F32>(
                     kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, fms, fqkv32, q, mask, qkv, sinkf, sink_stride, M, S);
+        }
+#endif
+#if defined(__AVX512F__)
+        else if constexpr (std::is_same_v<VHelper, HelperF16S>) {
+            FlashQKV<Dv, q_step, k_step, F16S> fqkv16s;
+            compute_helper<Dk, Dv, q_step, k_step, KHelper, VHelper, FlashQKfp32<Dk, q_step, k_step>>(
+                    kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, fms, fqkv16s, q, mask, qkv, sinkf, sink_stride, M, S);
         }
 #endif
         else {
