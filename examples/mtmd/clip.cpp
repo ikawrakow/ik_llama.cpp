@@ -609,8 +609,6 @@ struct clip_graph {
     ggml_context * ctx0;
     ggml_cgraph * gf;
 
-    mutable ggml_tensor * the_mask = nullptr;
-
     clip_graph(clip_ctx * ctx, const clip_image_f32 & img) :
             ctx(ctx),
             model(ctx->model),
