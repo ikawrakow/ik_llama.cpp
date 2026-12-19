@@ -6,6 +6,8 @@
 //
 #pragma once
 
+#define GGML_NUMA_MAX_CPUS 512
+
 #ifdef GGML_NUMA_SHARD
 
 #include "ggml-numa.h"
@@ -13,6 +15,21 @@
 // Internal NUMA implementation details. Not part of the installed API.
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+// Inverse boundary of ggml_numa_node_for_thread(), including odd teams.
+static inline int ggml_numa_first_thread(int node, int nth, int n_nodes) {
+    return (node * nth + n_nodes - 1) / n_nodes;
+}
+
+// Order the allowed CPUs of one node, independently of the graph's team size.
+struct ggml_numa_cpu {
+    int id, core, l3;
+    int sibling, rank;
+};
+void ggml_numa_order_cpus(struct ggml_numa_cpu * cpus, int count);
+#if defined(__gnu_linux__)
+bool ggml_numa_shard_cpu_order(int * ids, int count);
 #endif
 
 // Per-node tensor storage; sharded copies contain only the rows their node owns.
