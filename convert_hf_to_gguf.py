@@ -8847,7 +8847,7 @@ def parse_args() -> argparse.Namespace:
         help="path to write to; default: based on input. {ftype} will be replaced by the outtype.",
     )
     parser.add_argument(
-        "--outtype", type=str, choices=["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q6_0", "auto"], default="f16",
+        "--outtype", type=str, choices=["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q6_0", "auto"],
         help="output format - use f32 for float32, f16 for float16, bf16 for bfloat16, q8_0 for Q8_0, q4_0, q4_1, q5_0, q5_1, q6_0 for a smaller conversion to then create an iMatrix file for example, and auto for the highest-fidelity 16-bit float type depending on the first loaded tensor type",
     )
     parser.add_argument(
@@ -9706,6 +9706,344 @@ class Raon1NanoModel(Raon1Model):
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
 
+@Model.register("NemoChonkNativeForCausalLM")
+class NemoChonkNativeModel(Model):
+    model_arch = gguf.MODEL_ARCH.NEMOCHONK
+
+    _ROOT = {
+        "tok_embeddings.weight": "token_embd.weight",
+        "output.weight": "output.weight",
+        "norm.weight": "output_norm.weight",
+        "wide_residual_readout.read_logit": "hc_head_read.weight",
+        "mtp_linear.weight": "blk.{bid}.nextn.eh_proj.weight",
+        "mtp_norm.weight": "blk.{bid}.nextn.shared_head_norm.weight",
+        "mtp_norm_e.weight": "blk.{bid}.nextn.enorm.weight",
+        "mtp_norm_h.weight": "blk.{bid}.nextn.hnorm.weight",
+    }
+
+    _ATTENTION = {
+        "wq.weight": "attn_q.weight", "wk.weight": "attn_k.weight",
+        "wv.weight": "attn_v.weight", "wo.weight": "attn_output.weight",
+        "wo_gate.weight": "attn_gate.weight", "o_norm.weight": "ssm_norm.weight",
+        "q_conv1d.weight": "ssm_conv1d.weight",
+        "k_conv1d.weight": "ssm_conv1d.weight",
+        "v_conv1d.weight": "ssm_conv1d.weight",
+        "w_beta.weight": "ssm_beta.weight", "w_decay.weight": "ssm_alpha.weight",
+        "decay.A_log": "ssm_a.weight", "decay.dt_bias": "ssm_dt.bias",
+        "indexer.q_input_norm.weight": "indexer.q_norm.weight",
+        "indexer.q_input_norm.bias": "indexer.q_norm.bias",
+        "indexer.k_norm.weight": "indexer.k_norm.weight",
+        "indexer.k_norm.bias": "indexer.k_norm.bias",
+        "indexer.wq_b.weight": "indexer.attn_q_b.weight",
+        "indexer.wk.weight": "indexer.attn_k.weight",
+        "indexer.weights_proj.weight": "indexer.proj.weight",
+    }
+
+    _FFN = {
+        "ffn.ffn.w1.weight": "ffn_up.weight",
+        "ffn.ffn.w2.weight": "ffn_down.weight",
+        "gate.weight": "ffn_gate_inp.weight",
+        "router_biases": "exp_probs_b.bias",
+        "shared_experts.w1.weight": "ffn_up_shexp.weight",
+        "shared_experts.w2.weight": "ffn_down_shexp.weight",
+        "routed_expert_up_proj.weight": "ffn_latent_up.weight",
+        "routed_expert_down_proj.weight": "ffn_latent_down.weight",
+        "routed_expert_norm.weight": "ffn_routed_norm.weight",
+        "shortcut_moe_pre_norm.weight": "ffn_pre_exp_norm.weight",
+        "shortcut_moe_reader.read_logit": "hc_moe_read.weight",
+        "ffn_norm.weight": "ffn_norm.weight",
+        "attention_norm.weight": "attn_norm.weight",
+    }
+
+    _CONNECTION = {
+        "attention_connection.reader.read_logit": "hc_attn_read.weight",
+        "attention_connection.writer.discount.retention_logit": "hc_attn_mix.weight",
+        "attention_connection.writer.write_logit": "hc_attn_write.weight",
+        "ffn_connection.reader.read_logit": "hc_ffn_read.weight",
+        "ffn_connection.writer.discount.retention_logit": "hc_ffn_mix.weight",
+        "ffn_connection.writer.write_logit": "hc_ffn_write.weight",
+    }
+
+    _EXPERT_TARGETS = {"w1": "ffn_up_exps", "w2": "ffn_down_exps"}
+    _EXPERT = re.compile(r"experts\.(\d+)\.(w[12])\.weight(?:_scale)?$")
+    _LAYER = re.compile(r"(layers|mtp_layers)\.(\d+)\.(.+)$")
+
+    @staticmethod
+    def parse_pattern(pattern):
+        blocks = []
+        source = {}
+        for index, symbol in enumerate(pattern):
+            if symbol in "M*":
+                blocks.append({"mixer": "gdp" if symbol == "M" else "sparse", "ffn": "none"})
+            elif symbol in "-E":
+                if not blocks or blocks[-1]["ffn"] != "none":
+                    raise ValueError(f"Invalid hybrid pattern at symbol {index}")
+                blocks[-1]["ffn"] = "dense" if symbol == "-" else "moe"
+            else:
+                raise ValueError(f"Unknown hybrid pattern symbol {symbol!r}")
+            source[index] = len(blocks) - 1
+        return blocks, source
+
+    def map_header(self, name: str) -> tuple[str | None, int | None]:
+        if name.startswith(("vision_encoder.", "patch_merger.", "vision_language_adapter.", "pre_mm_projector_norm.")) or name.endswith(".qscale_weight"):
+            return None, None
+        trunk = self.block_count - self.hparams["mtp"]["n_layers"]
+        if name in self._ROOT:
+            return self._ROOT[name].format(bid=trunk), None
+        match = self._LAYER.fullmatch(name)
+        if match is None:
+            raise ValueError(f"Unmapped native tensor {name}")
+        family, index, tail = match.groups()
+        if family == "mtp_layers":
+            bid = trunk + int(index)
+            if bid >= self.block_count:
+                raise ValueError(f"MTP layer index {index} exceeds the configured layer count in {name}")
+        else:
+            bid = self.hparams["block_map"].get(int(index))
+            if bid is None:
+                raise ValueError(f"Unmapped native layer in {name}")
+        expert = self._EXPERT.fullmatch(tail)
+        if expert:
+            target = self._EXPERT_TARGETS[expert[2]]
+            return f"blk.{bid}.{target}.weight", int(expert[1])
+        tail = tail.removeprefix("attention.")
+        target = self._ATTENTION.get(tail) or self._FFN.get(tail) or self._CONNECTION.get(tail)
+        if target is None:
+            raise ValueError(f"Unmapped native tensor {name}")
+        return f"blk.{bid}.{target}", None
+
+    @staticmethod
+    def native_params(dir_model: Path):
+        path = dir_model / "params.json"
+        if path.is_file():
+            params = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(params, dict) and "hybrid_layer_pattern" in params:
+                return params
+        raise ValueError("Expected a model architecture in config.json or hybrid_layer_pattern in params.json")
+
+    @classmethod
+    def load_hparams(cls, dir_model: Path):
+        params = cls.native_params(dir_model)
+        if params["gdp"]["num_householder"] != 3 or params["squared_relu_tanh_clamp_scale"] != 16:
+            raise ValueError("Unsupported NemoChonk update count or activation")
+        moe = params["moe"]
+        if moe["router_bias_space"] != "score" or moe["renorm_strategy"] not in ("SIGMOID", "NORMALIZED_SIGMOID"):
+            raise ValueError("Unsupported NemoChonk routing configuration")
+        params["blocks"], params["block_map"] = cls.parse_pattern(params["hybrid_layer_pattern"])
+        params["blocks"].extend([{"mixer": "sparse", "ffn": "moe"}] * params["mtp"]["n_layers"])
+        params["n_layers"] = len(params["blocks"])
+        return params
+
+    def __init__(self, *args, **kwargs):
+        self._expert_files = contextlib.ExitStack()
+        self._non_experts = None
+        super().__init__(*args, **kwargs)
+
+    def set_vocab(self):
+        letters = (
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
+        )
+        rest = r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        tekken_num3 = letters + r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}" + rest
+        tekken = letters + r"\p{N}" + rest
+        pattern = json.loads((self.dir_model / "tekken.json").read_text(encoding="utf-8"))["config"]["pattern"]
+        if pattern == tekken_num3:
+            pre = "tekken-num3"
+        elif pattern == tekken:
+            pre = "tekken"
+        else:
+            raise ValueError(f"Unknown Tekken pattern: {pattern!r}")
+        vocab = gguf.MistralVocab(self.dir_model)
+        tokens, scores, types = [], [], []
+        for token, score, kind in vocab.all_tokens():
+            tokens.append(token)
+            scores.append(int(score))
+            types.append(kind)
+        self.gguf_writer.add_tokenizer_model(vocab.gguf_tokenizer_model)
+        self.gguf_writer.add_tokenizer_pre(pre)
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_scores(scores)
+        self.gguf_writer.add_token_types(types)
+        self.gguf_writer.add_token_merges(vocab.extract_vocab_merges_from_model())
+        self.gguf_writer.add_bos_token_id(vocab.bos_id)
+        self.gguf_writer.add_eos_token_id(vocab.eos_id)
+        self.gguf_writer.add_unk_token_id(vocab.unk_id)
+        self.gguf_writer.add_pad_token_id(vocab.pad_id)
+        self.gguf_writer.add_add_bos_token(True)
+        self.gguf_writer.add_add_eos_token(False)
+        from mistral_common.integrations.chat_templates.chat_templates import convert_tokenizer_to_chat_template
+        self.gguf_writer.add_chat_template(convert_tokenizer_to_chat_template(self.dir_model / "tekken.json"))
+
+    def set_gguf_parameters(self):
+        hp = self.hparams
+        gdp = hp["gdp"]
+        moe = hp["moe"]
+        nextn = hp["mtp"]["n_layers"]
+        blocks = hp["blocks"]
+        self.gguf_writer.add_block_count(self.block_count)
+        self.gguf_writer.add_nextn_predict_layers(nextn)
+        self.gguf_writer.add_context_length(hp["max_position_embeddings"])
+        self.gguf_writer.add_embedding_length(hp["dim"])
+        self.gguf_writer.add_feed_forward_length([hp["hidden_dim"] if b["ffn"] == "dense" else 0 for b in blocks])
+        self.gguf_writer.add_vocab_size(hp["vocab_size"])
+        self.gguf_writer.add_head_count(hp["n_heads"])
+        self.gguf_writer.add_rope_freq_base(hp["rope_theta"])
+        self.gguf_writer.add_head_count_kv([hp["n_kv_heads"] if b["mixer"] == "sparse" else 0 for b in blocks])
+        self.gguf_writer.add_key_length(hp["head_dim"])
+        self.gguf_writer.add_value_length(hp["head_dim"])
+        self.gguf_writer.add_layer_norm_rms_eps(hp["norm_eps"])
+        self.gguf_writer.add_expert_count(moe["num_experts"])
+        self.gguf_writer.add_expert_used_count(moe["num_experts_per_tok"])
+        self.gguf_writer.add_expert_feed_forward_length([moe["expert_hidden_dim"] if b["ffn"] == "moe" else 0 for b in blocks])
+        self.gguf_writer.add_uint32("nemochonk.moe_latent_size", moe["expert_latent_dim"])
+        self.gguf_writer.add_string("nemochonk.router_bias_space", moe["router_bias_space"])
+        self.gguf_writer.add_expert_weights_norm(moe["renorm_strategy"] == "NORMALIZED_SIGMOID")
+        self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SIGMOID)
+        self.gguf_writer.add_expert_shared_count(moe["num_shared_experts"])
+        self.gguf_writer.add_expert_weights_scale(moe["routed_scale"])
+        self.gguf_writer.add_attention_indexer_head_count(hp["dsa"]["n_heads"])
+        self.gguf_writer.add_attention_indexer_key_length(hp["dsa"]["head_dim"])
+        self.gguf_writer.add_attention_indexer_top_k(hp["dsa"]["topk"])
+        self.gguf_writer.add_layer_norm_eps(hp["dsa"]["norm_eps"])
+        residual = hp["residual"]["wide_residual"]
+        self.gguf_writer.add_hyper_connection_count(residual["num_residuals"])
+        self.gguf_writer.add_ssm_group_count(gdp["n_qk_heads"])
+        self.gguf_writer.add_ssm_time_step_rank(gdp["n_v_heads"])
+        self.gguf_writer.add_ssm_state_size(gdp["qk_head_dim"])
+        self.gguf_writer.add_ssm_inner_size(gdp["n_v_heads"] * gdp["v_head_dim"])
+        self.gguf_writer.add_ssm_conv_kernel(gdp["conv_kernel_size"])
+        self.gguf_writer.add_file_type(gguf.LlamaFileType.MOSTLY_MXFP4)
+
+    def _reorder_updates(self, weight):
+        gdp = self.hparams["gdp"]
+        rows = weight.reshape(gdp["n_qk_heads"], gdp["num_householder"], -1, weight.shape[1])
+        return rows.transpose(0, 1).reshape_as(weight)
+
+    @cached_property
+    def _tensor_parts(self):
+        index = self.dir_model / "consolidated.safetensors.index.json"
+        if index.is_file():
+            weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+            return sorted(set(weight_map.values())), weight_map
+        return sorted(p.name for p in self.dir_model.glob("consolidated-*.safetensors")), None
+
+    def _shard_sources(self, stack):
+        from safetensors import safe_open
+        parts, weight_map = self._tensor_parts
+        for part in parts:
+            shard = stack.enter_context(safe_open(self.dir_model / part, framework="pt", device="cpu"))
+            for name in shard.keys():
+                if weight_map is None or weight_map.get(name) == part:
+                    yield name, shard
+
+    def _tensor_sources(self):
+        if self._non_experts is not None:
+            yield from self._non_experts
+            return
+        with contextlib.ExitStack() as stack:
+            for name, shard in self._shard_sources(stack):
+                if ".experts." not in name:
+                    yield name, shard
+
+    def get_tensors(self):
+        kernels = {}
+        for name, shard in self._tensor_sources():
+            target, _ = self.map_header(name)
+            if target is None:
+                continue
+            weight = shard.get_tensor(name)
+            if target.endswith(".ssm_conv1d.weight"):
+                proj = name.split(".")[-2][0]
+                kernels.setdefault(target, {})[proj] = weight.reshape(weight.shape[0], -1)
+            else:
+                yield target, weight
+        for target, kernel in kernels.items():
+            yield target, torch.cat((kernel["q"], self._reorder_updates(kernel["k"]), self._reorder_updates(kernel["v"])))
+
+    def modify_tensors(self, data_torch, name, bid):
+        if name.endswith("_read.weight"):
+            data_torch = torch.sigmoid(data_torch.float())
+        elif name.endswith("_write.weight"):
+            data_torch = 2 * torch.sigmoid(data_torch.float())
+        elif name.endswith("_mix.weight"):
+            max_forget = self.hparams["residual"]["wide_residual"]["retention"]["max_forget"]
+            data_torch = torch.diag(1 - max_forget * torch.sigmoid(-data_torch.float()))
+        elif name.endswith(".ssm_a.weight"):
+            data_torch = -torch.exp(data_torch.float())
+        elif (name.endswith((".attn_k.weight", ".attn_v.weight", ".ssm_beta.weight"))
+              and self.hparams["blocks"][bid]["mixer"] == "gdp"):
+            data_torch = self._reorder_updates(data_torch)
+        return [(name, data_torch)]
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if new_name.endswith(("_mix.weight", ".ssm_conv1d.weight", ".indexer.proj.weight")):
+            return gguf.GGMLQuantizationType.F32
+        return False
+
+    def prepare_tensors(self):
+        import weakref
+        n_experts = self.hparams["moe"]["num_experts"]
+        with contextlib.ExitStack() as stack:
+            names = {}
+            non_experts = []
+            for name, shard in self._shard_sources(stack):
+                names[name] = shard
+                if ".experts." not in name:
+                    non_experts.append((name, shard))
+            if not names:
+                raise ValueError("No NemoChonk tensors found")
+
+            groups = {f"blk.{bid}.{target}.weight": []
+                      for bid, block in enumerate(self.hparams["blocks"]) if block["ffn"] == "moe"
+                      for target in self._EXPERT_TARGETS.values()}
+            for name in names:
+                if ".experts." not in name:
+                    continue
+                target, eid = self.map_header(name)
+                if eid is not None and name.endswith(".weight"):
+                    groups.setdefault(target, []).append((eid, name))
+            for target, entries in groups.items():
+                entries.sort()
+                if [entry[0] for entry in entries] != list(range(n_experts)):
+                    raise ValueError(f"Incomplete expert group {target}")
+                for _, name in entries:
+                    if name + "_scale" not in names:
+                        raise ValueError(f"Missing MXFP4 scale {name}_scale")
+
+            directory = self.fname_out if self.fname_out.is_dir() else self.fname_out.parent
+            for target, entries in sorted(groups.items()):
+                if self.gguf_writer.dry_run:
+                    _, name = entries[0]
+                    row = repack_mxfp4_blocks(names[name].get_tensor(name), names[name + "_scale"].get_tensor(name + "_scale")).numpy()
+                    self.gguf_writer.add_tensor_info(target, (n_experts, *row.shape), row.dtype, n_experts * row.nbytes,
+                                                     raw_dtype=gguf.GGMLQuantizationType.MXFP4)
+                    continue
+                out = None
+                for eid, name in entries:
+                    scale_name = name + "_scale"
+                    row = repack_mxfp4_blocks(names[name].get_tensor(name), names[scale_name].get_tensor(scale_name)).numpy()
+                    if out is None:
+                        stage = self._expert_files.enter_context(contextlib.ExitStack())
+                        temp = stage.enter_context(tempfile.NamedTemporaryFile(
+                            dir=directory, prefix="nemochonk-experts-", suffix=".raw"))
+                        out = np.memmap(temp, dtype=np.uint8, mode="w+", shape=(n_experts, *row.shape))
+                        stage.callback(out._mmap.close)
+                        weakref.finalize(out, stage.close)
+                    out[eid] = row
+                self.gguf_writer.add_tensor(target, out, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
+                del out
+            self._non_experts = non_experts
+            try:
+                super().prepare_tensors()
+            finally:
+                self._non_experts = None
+
+    def write(self):
+        with self._expert_files:
+            super().write()
+
+
 def main() -> None:
     args = parse_args()
 
@@ -9745,10 +10083,12 @@ def main() -> None:
 
     logger.info(f"Loading model: {dir_model.name}")
 
-    hparams = Model.load_hparams(dir_model)
+    hparams = Model.load_hparams(dir_model) if (dir_model / "config.json").is_file() else {}
+    if not hparams.get("architectures"):
+        NemoChonkNativeModel.native_params(dir_model)
+        hparams["architectures"] = ["NemoChonkNativeForCausalLM"]
 
     with torch.inference_mode():
-        output_type = ftype_map[args.outtype]
         model_architecture = hparams["architectures"][0]
 
         try:
@@ -9762,6 +10102,7 @@ def main() -> None:
                 raise ValueError(f"Architecture {model_architecture!r} does not support standalone MTP export")
             model_class.mtp_only = True
 
+        output_type = ftype_map[args.outtype or ("bf16" if model_class is NemoChonkNativeModel else "f16")]
         model_instance = model_class(dir_model=dir_model, ftype=output_type, fname_out=fname_out,
                                      is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,
                                      eager=args.no_lazy,

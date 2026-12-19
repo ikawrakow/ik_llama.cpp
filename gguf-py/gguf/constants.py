@@ -342,6 +342,7 @@ class MODEL_ARCH(IntEnum):
     STEP5        = auto()
     INKLING2_LOOP = auto()
     DORY         = auto()
+    NEMOCHONK    = auto()
 
 
 class MODEL_TENSOR(IntEnum):
@@ -607,11 +608,26 @@ class MODEL_TENSOR(IntEnum):
     FFN_GATE_SCALE       = auto()
     FFN_UP_SCALE         = auto()
     RESIDUAL_ALPHA       = auto()
+    HC_ATTN_READ         = auto()
+    HC_ATTN_MIX          = auto()
+    HC_ATTN_WRITE        = auto()
+    HC_FFN_READ          = auto()
+    HC_FFN_MIX           = auto()
+    HC_FFN_WRITE         = auto()
+    HC_MOE_READ          = auto()
+    FFN_PRE_EXP_NORM     = auto()
+    HC_HEAD_READ         = auto()
+    FFN_LATENT_UP        = auto()
+    FFN_LATENT_DOWN      = auto()
+    INDEX_ATTN_Q_B       = auto()
+    INDEX_ATTN_K         = auto()
+    INDEX_PROJ           = auto()
 
 
 MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.INKLING2_LOOP:  "inkling2_loop",
     MODEL_ARCH.DORY:           "dory",
+    MODEL_ARCH.NEMOCHONK:      "nemochonk",
     MODEL_ARCH.STEP5:          "step5",
     MODEL_ARCH.QWEN35: 'qwen35',
     MODEL_ARCH.SENSENOVA_LOOP: 'sensenova_loop',
@@ -961,6 +977,20 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.MHC_MERGE_BETA:            "merge_mhc_beta",
     MODEL_TENSOR.MHC_MERGE_GAMMA:           "merge_mhc_gamma",
     MODEL_TENSOR.BLOCK_POST_NORM:           "blk.{bid}.block_post_norm",
+    MODEL_TENSOR.HC_ATTN_READ:              "blk.{bid}.hc_attn_read",
+    MODEL_TENSOR.HC_ATTN_MIX:               "blk.{bid}.hc_attn_mix",
+    MODEL_TENSOR.HC_ATTN_WRITE:             "blk.{bid}.hc_attn_write",
+    MODEL_TENSOR.HC_FFN_READ:               "blk.{bid}.hc_ffn_read",
+    MODEL_TENSOR.HC_FFN_MIX:                "blk.{bid}.hc_ffn_mix",
+    MODEL_TENSOR.HC_FFN_WRITE:              "blk.{bid}.hc_ffn_write",
+    MODEL_TENSOR.HC_MOE_READ:               "blk.{bid}.hc_moe_read",
+    MODEL_TENSOR.FFN_PRE_EXP_NORM:          "blk.{bid}.ffn_pre_exp_norm",
+    MODEL_TENSOR.HC_HEAD_READ:              "hc_head_read",
+    MODEL_TENSOR.FFN_LATENT_UP:             "blk.{bid}.ffn_latent_up",
+    MODEL_TENSOR.FFN_LATENT_DOWN:           "blk.{bid}.ffn_latent_down",
+    MODEL_TENSOR.INDEX_ATTN_Q_B:            "blk.{bid}.indexer.attn_q_b",
+    MODEL_TENSOR.INDEX_ATTN_K:              "blk.{bid}.indexer.attn_k",
+    MODEL_TENSOR.INDEX_PROJ:                "blk.{bid}.indexer.proj",
 }
 
 MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
@@ -2745,6 +2775,54 @@ MODEL_TENSORS[MODEL_ARCH.KIMI_K3] = [
     MODEL_TENSOR.OUTPUT_RES_SCORE,
 ]
 MODEL_TENSORS[MODEL_ARCH.DEEPSEEK41] = MODEL_TENSORS[MODEL_ARCH.DEEPSEEK4]
+
+MODEL_TENSORS[MODEL_ARCH.NEMOCHONK] = [
+    MODEL_TENSOR.TOKEN_EMBD,
+    MODEL_TENSOR.OUTPUT,
+    MODEL_TENSOR.OUTPUT_NORM,
+    MODEL_TENSOR.HC_HEAD_READ,
+    MODEL_TENSOR.ATTN_NORM,
+    MODEL_TENSOR.ATTN_Q,
+    MODEL_TENSOR.ATTN_K,
+    MODEL_TENSOR.ATTN_V,
+    MODEL_TENSOR.ATTN_OUT,
+    MODEL_TENSOR.ATTN_GATE,
+    MODEL_TENSOR.SSM_A,
+    MODEL_TENSOR.SSM_DT,
+    MODEL_TENSOR.SSM_BETA,
+    MODEL_TENSOR.SSM_NORM,
+    MODEL_TENSOR.SSM_CONV1D,
+    MODEL_TENSOR.SSM_ALPHA,
+    MODEL_TENSOR.INDEXER_Q_NORM,
+    MODEL_TENSOR.INDEX_K_NORM,
+    MODEL_TENSOR.INDEX_ATTN_K,
+    MODEL_TENSOR.INDEX_ATTN_Q_B,
+    MODEL_TENSOR.INDEX_PROJ,
+    MODEL_TENSOR.FFN_NORM,
+    MODEL_TENSOR.FFN_UP,
+    MODEL_TENSOR.FFN_DOWN,
+    MODEL_TENSOR.FFN_GATE_INP,
+    MODEL_TENSOR.FFN_EXP_PROBS_B,
+    MODEL_TENSOR.FFN_UP_EXP,
+    MODEL_TENSOR.FFN_DOWN_EXP,
+    MODEL_TENSOR.FFN_UP_SHEXP,
+    MODEL_TENSOR.FFN_DOWN_SHEXP,
+    MODEL_TENSOR.FFN_LATENT_UP,
+    MODEL_TENSOR.FFN_LATENT_DOWN,
+    MODEL_TENSOR.FFN_ROUTED_NORM,
+    MODEL_TENSOR.HC_ATTN_READ,
+    MODEL_TENSOR.HC_ATTN_MIX,
+    MODEL_TENSOR.HC_ATTN_WRITE,
+    MODEL_TENSOR.HC_FFN_READ,
+    MODEL_TENSOR.HC_FFN_MIX,
+    MODEL_TENSOR.HC_FFN_WRITE,
+    MODEL_TENSOR.HC_MOE_READ,
+    MODEL_TENSOR.FFN_PRE_EXP_NORM,
+    MODEL_TENSOR.NEXTN_EH_PROJ,
+    MODEL_TENSOR.NEXTN_ENORM,
+    MODEL_TENSOR.NEXTN_HNORM,
+    MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
+]
 
 # tensors that will not be serialized
 MODEL_TENSOR_SKIP: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {

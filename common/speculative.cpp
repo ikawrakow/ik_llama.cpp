@@ -144,7 +144,8 @@ static bool common_speculative_are_compatible(
 
 static bool common_speculative_target_has_appended_mtp_contract(const llama_model * model) {
     return llama_model_is_step35(model) || llama_model_is_deepseek4(model) ||
-           llama_model_is_qwen35_family(model) || llama_model_is_qwen4exp(model);
+           llama_model_is_qwen35_family(model) || llama_model_is_qwen4exp(model) ||
+           std::strcmp(llama_model_arch_string(model), "nemochonk") == 0;
 }
 
 static bool common_speculative_has_recognized_mtp_companion(
@@ -2357,6 +2358,12 @@ bool common_speculative_finalize_startup(
                 return false;
             }
 
+            if ((std::strcmp(llama_model_arch_string(model), "nemochonk") == 0) !=
+                    (std::strcmp(llama_model_arch_string(companion), "nemochonk") == 0)) {
+                LOG_ERR("%s: Mistral 5 Nano MTP needs a Nano target and a Nano companion\n", __func__);
+                return false;
+            }
+
             if (llama_model_is_step35(model)) {
                 if (!llama_model_is_step35(companion)) {
                     LOG_ERR("%s: Step MTP requires a Step companion\n", __func__);
@@ -2409,6 +2416,13 @@ bool common_speculative_finalize_startup(
                 const int32_t n_heads = llama_model_n_nextn_layer(companion);
                 if (n_heads != 1) {
                     LOG_ERR("%s: Qwen4Exp MTP companion requires exactly one predictor layer, got %d\n",
+                            __func__, n_heads);
+                    return false;
+                }
+            } else if (std::strcmp(llama_model_arch_string(model), "nemochonk") == 0) {
+                const int32_t n_heads = llama_model_n_nextn_layer(companion);
+                if (n_heads != 1) {
+                    LOG_ERR("%s: Mistral 5 Nano MTP companion requires exactly one predictor layer, got %d\n",
                             __func__, n_heads);
                     return false;
                 }

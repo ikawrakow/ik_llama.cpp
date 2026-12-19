@@ -1582,6 +1582,14 @@ static bool has_up_gate_lora(const llama_context & lctx, ggml_tensor * up, ggml_
     return false;
 }
 
+static ggml_tensor * llm_build_relu_sqr_input(ggml_context * ctx, const llama_hparams & hp, ggml_tensor * x) {
+    const float scale = hp.nemochonk_squared_relu_tanh_clamp_scale;
+    if (!scale) {
+        return x;
+    }
+    return ggml_softcap(ctx, x, 1.0f / scale, scale);
+}
+
 ggml_tensor * llm_build_context::llm_build_ffn(
         ggml_context * ctx,
        llama_context & lctx,
@@ -1859,6 +1867,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
             {
                 // relu(x)*x == relu(x)^2, in one pass: upstream has a dedicated fused kernel for
                 // exactly this, and two passes cost 2x the bandwidth on prefill
+                cur = llm_build_relu_sqr_input(ctx, lctx.model.hparams, cur);
                 cur = ggml_fused_mul_unary(ctx, cur, cur, GGML_UNARY_OP_RELU);
                 cb(cur, "ffn_relu_sqr", il);
             } break;
@@ -2516,6 +2525,7 @@ llm_expert_gating_func_type   gating_op,
                 cb(par, "ffn_moe_relu", il);
                 break;
             case LLM_FFN_RELU_SQR:
+                up = llm_build_relu_sqr_input(ctx, lctx.model.hparams, up);
                 par = ggml_relu(ctx, up);
                 cb(par, "ffn_moe_relu", il);
                 par = ggml_sqr(ctx, par);
@@ -4108,6 +4118,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         case LLM_ARCH_MISTRAL3:
             {
                 result = llm.build_mistral3();
+            } break;
+        case LLM_ARCH_NEMOCHONK:
+            {
+                result = llm.build_nemochonk();
             } break;
         case LLM_ARCH_MIMO2:
             {

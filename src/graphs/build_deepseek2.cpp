@@ -352,8 +352,12 @@ ggml_tensor * llm_build_context::build_deepseek2_tp_attention(
     return combined;
 }
 
-static inline int dsa_n_top_k(const llama_context & lctx) {
+int llm_build_context::dsa_n_top_k(const llama_context & lctx) {
     int n_top_k = lctx.model.hparams.indexer_top_k;
+    // Tuning knob: --dsa-top-k (cparams.dsa_top_k) lets us vary the kept-key count to characterize
+    // selection quality. <0 means use the model's configured top_k. With the model's configured
+    // top_k (2048) on heavily-quantized (IQ2_M) weights the indexer currently under-ranks some
+    // critical keys; a near-n_kv value stays coherent.
     if (lctx.cparams.dsa_top_k >= 0) n_top_k = lctx.cparams.dsa_top_k;
     return n_top_k;
 }
@@ -361,7 +365,7 @@ static inline bool dsa_should_use(const llama_context & lctx) {
     return lctx.cparams.mtp_op_type == MTP_OP_NONE && lctx.cparams.dsa && lctx.model.arch == LLM_ARCH_GLM_DSA && !lctx.kv_self.kr_l.empty();
 }
 static inline bool dsa_can_use_fast_path(const llama_context & lctx, int n_tokens, int n_kv) {
-    auto n_top_k = dsa_n_top_k(lctx);
+    auto n_top_k = llm_build_context::dsa_n_top_k(lctx);
     if (n_tokens == 1 && n_top_k < n_kv && n_top_k%256 == 0 && lctx.cparams.flash_attn && (lctx.cparams.mla_attn == 1 || lctx.cparams.mla_attn == 3)) {
         // We need this check because we need to pretend that the KV cache is F32 so we can use ggml_get_rows to extract
         // the rows selected by the indexer. In order this to work, the KV cache row size must be a multiple of sizeof(float).
@@ -467,6 +471,15 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
         indexer_k = ggml_hadamard(ctx0, indexer_k, head_size);
     }
 
+    return build_dsa_top_k(gf, il, cur, indexer_q, indexer_k, KQ_mask, n_top_k);
+}
+
+ggml_tensor * llm_build_context::build_dsa_top_k(ggml_cgraph * gf, int il, ggml_tensor * cur,
+        ggml_tensor * indexer_q, ggml_tensor * indexer_k, ggml_tensor * KQ_mask, int n_top_k) {
+    const auto & layer = model.layers[il];
+    const int n_ihead = hparams.indexer_n_head;
+    const int head_size = hparams.indexer_head_size;
+
     // ---- write the batch's indexer keys into the persistent indexer-key cache at kv_head ----
     // kr_l[il] is [head_size, kv_size] (F16, MQA single head). Store {head_size, n_tokens}.
     ggml_tensor * kr_cache = kv_self.kr_l[il];
@@ -504,7 +517,7 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
     cb(cached_k, "dsa_cached_k", il);
 
     // ---- indexer weights : {n_ihead, n_tokens} ----
-    ggml_tensor * indexer_weights = llm_build_mm(model, ctx0, layer.indexer_proj, cur);
+    ggml_tensor * indexer_weights = llm_build_lora_mm(lctx, ctx0, layer.indexer_proj, cur);
     indexer_weights = ggml_scale(ctx0, indexer_weights, 1.0f / sqrtf(float(head_size * n_ihead)));
     cb(indexer_weights, "dsa_indexer_weights", il);
 
@@ -650,16 +663,10 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
 // partially-written CUDA destination keeps uninitialized (garbage) rows.
 ggml_tensor * llm_build_context::build_deepseek2_dsa_sparse_mask(
         ggml_tensor * sorted,
-        ggml_tensor * KQ_mask) {
+        ggml_tensor * KQ_mask, int n_top_k) {
     const int64_t n_kv_local = KQ_mask->ne[0];
     const int64_t n_tok      = sorted->ne[1];
 
-    int64_t n_top_k = (int64_t) hparams.indexer_top_k;
-    // Tuning knob: --dsa-top-k (cparams.dsa_top_k) lets us vary the kept-key count to characterize
-    // selection quality. <0 means use the model's configured top_k. With the model's configured
-    // top_k (2048) on heavily-quantized (IQ2_M) weights the indexer currently under-ranks some
-    // critical keys; a near-n_kv value stays coherent.
-    if (lctx.cparams.dsa_top_k >= 0) n_top_k = lctx.cparams.dsa_top_k;
     if (n_top_k > n_kv_local) n_top_k = n_kv_local;
 
     // Penalty magnitude for non-top-k keys. On the soft_max (-fa 0) path this F32 -BIG is added to
@@ -838,7 +845,7 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
                             if (lctx.cparams.flash_attn) {
                                 last_sparse_mask_fa = ggml_indexer_mask(ctx0, KQ_mask, dsa_last_full_sorted);
                             } else {
-                                last_sparse_mask = build_deepseek2_dsa_sparse_mask(dsa_last_full_sorted, KQ_mask);
+                                last_sparse_mask = build_deepseek2_dsa_sparse_mask(dsa_last_full_sorted, KQ_mask, dsa_n_top_k(lctx));
                             }
                         }
                     }

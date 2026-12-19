@@ -274,6 +274,7 @@ struct llm_build_context {
     ggml_cgraph * build_ricursive();
 
     ggml_cgraph * build_mistral3();
+    ggml_cgraph * build_nemochonk();
 
     ggml_cgraph * build_deci();
 
@@ -497,10 +498,16 @@ struct llm_build_context {
             ggml_tensor * KQ_mask,  // F32 causal mask [n_kv, n_tokens_pad]
             ggml_tensor * inp_pos);
 
+    static int dsa_n_top_k(const llama_context & lctx);
+
+    ggml_tensor * build_dsa_top_k(ggml_cgraph * gf, int il, ggml_tensor * cur, ggml_tensor * indexer_q,
+            ggml_tensor * indexer_k, ggml_tensor * KQ_mask, int n_top_k);
+
     // Build the additive sparse causal mask from the full score ranking + the base causal KQ_mask.
     ggml_tensor * build_deepseek2_dsa_sparse_mask(
             ggml_tensor * sorted,   // [n_kv, n_tokens] (I32) full descending argsort of scores
-            ggml_tensor * KQ_mask); // F32 causal mask [n_kv, n_tokens_pad]
+            ggml_tensor * KQ_mask,  // F32 causal mask [n_kv, n_tokens_pad]
+            int n_top_k);
 
     // Adapt the (F32, unpadded) sparse mask to the shape/dtype ggml_flash_attn_ext requires on this
     // fork: F16, contiguous, ne[1] padded to GGML_KQ_MASK_PAD (== the dense KQ_mask's padded shape).
