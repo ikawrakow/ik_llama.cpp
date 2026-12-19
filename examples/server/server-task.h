@@ -387,6 +387,9 @@ struct server_prompt_checkpoint {
     // the checkpoint taken at the end of the prompt; kept while another entry can be evicted instead
     bool prompt_end = false;
 
+    // checkpoint taken at the LCP divergence boundary (lcp eviction); pinned while another entry can be evicted instead
+    bool is_lcp_root = false;
+
     std::vector<uint8_t> data;
 
     // disk-spill location when data was offloaded (empty = resident / no spill)

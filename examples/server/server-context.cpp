@@ -13,6 +13,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <regex>
@@ -605,6 +606,7 @@ void server_slot::reset() {
     checkpoint_pos = -1;
     image_just_processed = false;
     do_checkpoint = false;
+    do_checkpoint_lcp = false;
     do_rewind_chekpoint = false;
     if (spec != nullptr) {
         common_speculative_clear_sequence(spec, id);
@@ -2268,6 +2270,7 @@ bool server_context::system_prompt_set(const std::string& sys_prompt) {
         clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
         slot.checkpoint_pos = -1;
         slot.do_checkpoint = false;
+        slot.do_checkpoint_lcp = false;
         slot.do_rewind_chekpoint = false;
         if (slot.ctx_sampling != nullptr) {
             common_sampler_reset(slot.ctx_sampling);
@@ -4271,6 +4274,7 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
             }
         }
         const bool is_lcp = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP;
+        const bool mark_lcp_root = is_lcp && slot.do_checkpoint_lcp;
         const size_t effective_cap = is_lcp
             ? std::max<size_t>(2, (size_t)params_base.ctx_checkpoints_n)
             : (size_t)params_base.ctx_checkpoints_n;
@@ -4280,18 +4284,20 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
             auto & cur = slot.server_cached_prompt.checkpoints.back();
             server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
             cur.prompt_end = prompt_end;
+            if (mark_lcp_root) {
+                cur.is_lcp_root = true;
+            }
             slot.checkpoint_pos = pos_max;
         } else {
             while (slot.server_cached_prompt.checkpoints.size() >= effective_cap) {
                 const bool use_variance = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
                                           params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_AUTO;
                 auto it = select_checkpoint_victim(slot.server_cached_prompt.checkpoints, use_variance, false);
-                if (is_lcp && !slot.server_cached_prompt.checkpoints.empty()) {
-                    const size_t n_pinned = (effective_cap >= 3 && slot.server_cached_prompt.checkpoints.size() >= 3) ? 2 : 1;
-                    if (it != slot.server_cached_prompt.checkpoints.end() &&
-                        (size_t)std::distance(slot.server_cached_prompt.checkpoints.begin(), it) < n_pinned) {
-                        it = std::next(slot.server_cached_prompt.checkpoints.begin(), n_pinned);
-                    }
+                if (is_lcp && it != slot.server_cached_prompt.checkpoints.end() &&
+                    (it->prompt_end || it->is_lcp_root)) {
+                    // protect the prompt-end and LCP-root checkpoints; evict the first unprotected entry instead
+                    it = std::find_if(slot.server_cached_prompt.checkpoints.begin(), slot.server_cached_prompt.checkpoints.end(),
+                        [](const server_prompt_checkpoint & ckpt) { return !ckpt.prompt_end && !ckpt.is_lcp_root; });
                 }
                 if (it == slot.server_cached_prompt.checkpoints.end()) {
                     break;
@@ -4305,6 +4311,9 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
             auto & cur = slot.server_cached_prompt.checkpoints.emplace_back();
             server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
             cur.prompt_end = prompt_end;
+            if (mark_lcp_root) {
+                cur.is_lcp_root = true;
+            }
             slot.checkpoint_pos = pos_max;
         }
         auto & cur = slot.server_cached_prompt.checkpoints.back();
@@ -4312,7 +4321,7 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
         SLT_WRN(slot, "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, took %.2f ms)\n",
             (int)slot.server_cached_prompt.checkpoints.size(), (int)effective_cap, cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024,
             (ggml_time_us() - t_start) / 1000.0);
-        enforce_checkpoint_memory(slot, params_base.ctx_checkpoints_n,
+        enforce_checkpoint_memory(slot, (int)effective_cap,
             params_base.ctx_checkpoint_ram_live, params_base.ctx_checkpoint_spill_dir,
             params_base.ctx_checkpoint_eviction);
     }
@@ -4658,6 +4667,7 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     slot.image_just_processed = false;
                     if (params_base.do_checkpoint && slot.n_past_lcp > 0 && slot.n_past_prompt == slot.n_past_lcp) {
                         slot.do_checkpoint = true;
+                        slot.do_checkpoint_lcp = true;
                         slot.n_past_lcp = -1;
                     }
                     if (params_base.do_checkpoint && slot.n_prompt_tokens - slot.n_past_prompt == params_base.ctx_checkpoints_tolerance) {
@@ -5398,6 +5408,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                     if (slot.do_checkpoint) {
                         create_checkpoint(slot, true);
                         slot.do_checkpoint = false;
+                        slot.do_checkpoint_lcp = false;
                     } else {
                         create_checkpoint_at_interval(slot);
                     }

@@ -1,6 +1,8 @@
 #include "server-task.h"
 #include "server-chat.h"
 
+#include <cmath>
+
 json result_timings::to_json() const {
     json base = {
         {"prompt_n",               prompt_n},
@@ -1102,6 +1104,10 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
     LLAMA_LOG_INFO(" - looking for better prompt, base f_keep = %.3f, sim = %.3f, n_keep = %d, n_discarded_prompt = %d\n", f_keep_best, sim_best, prompt.n_kept_prompt, prompt.n_discarded_prompt);
 
     auto it_best = states.end();
+    // LCP of the new prompt against the selected entry's tokens (updated together with it_best)
+    size_t lcp_best_len = lcp_best.first;
+    // token count of the selected entry (slot prompt initially), used for the "prefer shorter" tie-breaker
+    size_t best_tokens_size = prompt_tokens.size();
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
@@ -1121,14 +1127,20 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         }
         float sim_cur = tokens.get_tokens_similarity(ctx, tokens_new_ex, it->n_kept_prompt, it->n_discarded_prompt);
         if (matches_ckpt_root) {
-            // Boost score by matched prefix fraction in new prompt so long cached subagents (e.g. 85k) still match via pinned root checkpoint
+            // Boost score by matched prefix fraction in new prompt so long cached subagents (e.g. 85k) still match via pinned root checkpoint.
+            // The boost must not beat the current best match (e.g. the slot's own base match), otherwise long entries win over a good prompt already restored.
             const float new_prefix_frac = float(lcp_cur.first) / std::max<size_t>(1, tokens_new_ex.size());
-            sim_cur = std::max(sim_cur, new_prefix_frac);
+            sim_cur = std::min(std::max(sim_cur, new_prefix_frac), sim_best);
         }
-        if (sim_best < sim_cur) {
+        // Prefer the shorter cached entry when similarities are equal or close (small tolerance),
+        // so short subagents reuse short entries instead of touching longer sessions
+        const bool sim_close = use_lcp && std::fabs(sim_cur - sim_best) < 0.01f;
+        if (sim_best < sim_cur || (sim_close && tokens.size() < best_tokens_size)) {
             f_keep_best = f_keep_cur;
             sim_best = sim_cur;
             it_best = it;
+            lcp_best_len = lcp_cur.first;
+            best_tokens_size = tokens.size();
         }
     }
 
@@ -1149,7 +1161,8 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
             prompt.data.clear();
             prompt.checkpoints.clear();
             for (const auto & ckpt : it_best->checkpoints) {
-                if ((size_t) ckpt.n_tokens <= lcp_best.first) {
+                // copy only checkpoints covered by the LCP between the selected entry and the new prompt
+                if ((size_t) ckpt.n_tokens <= lcp_best_len) {
                     prompt.checkpoints.push_back(ckpt);
                 }
             }
