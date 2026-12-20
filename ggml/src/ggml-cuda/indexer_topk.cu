@@ -762,35 +762,6 @@ static void indexer_score_cells(cudaStream_t stream, const float * kq, const flo
     CUDA_CHECK(cudaGetLastError());
 }
 
-static __global__ void k_indexer_apply_group_keep(float * __restrict__ score, const int * __restrict__ group_ids,
-        int n_kv, int n_b, int group_size, int n_top_groups, int64_t ngi) {
-    extern __shared__ unsigned int bits[];
-    const int row   = blockIdx.x;
-    const int nword = (n_b + 31)/32;
-
-    for (int i = threadIdx.x; i < nword; i += blockDim.x) {
-        bits[i] = 0u;
-    }
-    __syncthreads();
-
-    const int * ids = (const int *)((const char *)group_ids + (size_t)row*ngi*sizeof(int));
-    for (int j = threadIdx.x; j < n_top_groups; j += blockDim.x) {
-        const int b = ids[j];
-        if (b >= 0 && b < n_b) {
-            atomicOr(&bits[b >> 5], 1u << (b & 31));
-        }
-    }
-    __syncthreads();
-
-    float * s = score + (size_t)row*n_kv;
-    for (int col = threadIdx.x; col < n_kv; col += blockDim.x) {
-        const int b = col/group_size;
-        if ((bits[b >> 5] & (1u << (b & 31))) == 0u) {
-            s[col] = -INFINITY;
-        }
-    }
-}
-
 static __global__ void k_indexer_group_max(const float * __restrict__ score, float * __restrict__ group_score,
         int n_kv, int n_b, int group_size) {
     const int row = blockIdx.x;
@@ -889,6 +860,7 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         GGML_ASSERT(bk_block_size > 0 && n_kv % bk_block_size == 0);
         GGML_ASSERT(bk->ne[1] == q->ne[2]);
     }
+    GGML_ASSERT(!bk || !select_groups);
 
     constexpr int k_block_size = 256;
 
@@ -904,17 +876,17 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     }
     bool block_scores = false;
     auto finish_rows = [&](const float * score, int * sorted, int nrows, int first_row) {
-        if (bk) {
-            const int n_bk_blocks = n_kv / bk_block_size;
-            const int n_bk_words = (n_bk_blocks + 31)/32;
-            k_indexer_apply_block_keep<<<nrows, k_block_size, n_bk_words*sizeof(uint32_t), ctx.stream()>>>(
-                    const_cast<float *>(score),
-                    (const int32_t *)((const char *)bk->data + first_row*bk->nb[1]),
-                    n_kv, n_bk_blocks, bk_block_size, (int) bk->ne[0], bk->nb[1]);
-            CUDA_CHECK(cudaGetLastError());
-        }
         int * out = (int *)((char *)dst->data + first_row*dst->nb[1]);
         if (!select_groups) {
+            if (bk) {
+                const int n_bk_blocks = n_kv / bk_block_size;
+                const int n_bk_words = (n_bk_blocks + 31)/32;
+                k_indexer_apply_block_keep<<<nrows, k_block_size, n_bk_words*sizeof(uint32_t), ctx.stream()>>>(
+                        const_cast<float *>(score),
+                        (const int32_t *)((const char *)bk->data + first_row*bk->nb[1]),
+                        n_kv, n_bk_blocks, bk_block_size, (int) bk->ne[0], bk->nb[1]);
+                CUDA_CHECK(cudaGetLastError());
+            }
             if (block_scores) {
                 int nbmask = (k->ne[1] + 31)/32;
                 auto extra = (const int *)((const char *)bm->data + first_row*bm->nb[1]) + nbmask;
@@ -931,9 +903,9 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         indexer_select_top_k(ctx, group_score.get(), sorted, out, n_b, nrows, dst->ne[0]);
         if (top_k_out) {
             const int nword = (n_b + 31)/32;
-            k_indexer_apply_group_keep<<<nrows, k_block_size, nword*sizeof(unsigned int), ctx.stream()>>>(
-                    const_cast<float *>(score), out, n_kv, n_b, group_size, (int) dst->ne[0],
-                    dst->nb[1]/sizeof(int));
+            k_indexer_apply_block_keep<<<nrows, k_block_size, nword*sizeof(uint32_t), ctx.stream()>>>(
+                    const_cast<float *>(score), (const int32_t *) out, n_kv, n_b, group_size,
+                    (int) dst->ne[0], dst->nb[1]);
             CUDA_CHECK(cudaGetLastError());
             int * out2 = (int *)((char *)top_k_out->data + (size_t)first_row*top_k_out->nb[1]);
             indexer_select_top_k(ctx, score, sorted, out2, n_kv, nrows, top_k_out->ne[0]);
