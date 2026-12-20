@@ -532,6 +532,10 @@ static bool llama_sampling_greedy_from_logits(
     if (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f) {
         return false; // penalties
     }
+    if (ctx_sampling->smpl != nullptr &&
+        params.dry_multiplier != 0.0f && params.dry_base >= 1.0f && params.dry_penalty_last_n != 0) {
+        return false; // DRY sampler changes the logits
+    }
     if (ctx_sampling->grammar != nullptr) {
         return false; // the grammar masks the candidates, or checks the pick and resamples
     }
@@ -681,13 +685,19 @@ static llama_token llama_sampling_sample_impl(
     common_reasoning_budget_apply(rbudget, &cur_p);
 
     // llama_sampler_apply
-    if (temp < 0.0) {
-        // greedy sampling, with probs
-        llama_sample_softmax(ctx_main, &cur_p);
-        id = cur_p.data[0].id;
-    } else if (temp == 0.0) {
-        // greedy sampling, no probs
-        id = llama_sample_token_greedy(ctx_main, &cur_p);
+    if (temp <= 0.0) {
+        // greedy sampling: DRY is a deterministic logit penalty, so it applies here too
+        if (ctx_sampling->smpl) {
+            llama_sample_dry(ctx_main, ctx_sampling->smpl, &cur_p);
+        }
+        if (temp < 0.0) {
+            // greedy sampling, with probs
+            llama_sample_softmax(ctx_main, &cur_p);
+            id = cur_p.data[0].id;
+        } else {
+            // greedy sampling, no probs
+            id = llama_sample_token_greedy(ctx_main, &cur_p);
+        }
     } else {
         if (mirostat == 1) {
             const int mirostat_m = 100;
