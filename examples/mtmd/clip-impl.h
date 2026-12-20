@@ -202,6 +202,8 @@ enum projector_type {
     PROJECTOR_TYPE_DEEPSEEK41,
     PROJECTOR_TYPE_GLM4V,
     PROJECTOR_TYPE_INKLING2V,
+    PROJECTOR_TYPE_MUSE_GLIMMER,
+    PROJECTOR_TYPE_MUSE_GLIMMER_1_5,
     PROJECTOR_TYPE_UNKNOWN,
 
 };
@@ -239,7 +241,9 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_DEEPSEEK4V, "deepseek4v"},
     { PROJECTOR_TYPE_DEEPSEEK41, "deepseek41"},
     { PROJECTOR_TYPE_GLM4V,      "glm4v"},
-    { PROJECTOR_TYPE_INKLING2V,  "inkling2v"},
+    { PROJECTOR_TYPE_INKLING2V,        "inkling2v"},
+    { PROJECTOR_TYPE_MUSE_GLIMMER,     "muse-glimmer"},
+    { PROJECTOR_TYPE_MUSE_GLIMMER_1_5, "muse-glimmer-1.5"},
 };
 
 static projector_type clip_projector_type_from_string(const std::string & str) {
