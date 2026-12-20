@@ -4288,17 +4288,25 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
 
     if (do_checkpoint) {
         const int64_t t_start = ggml_time_us();
-        if (prompt_end) {
-            for (auto & ckpt : slot.server_cached_prompt.checkpoints) {
-                ckpt.prompt_end = false;
-            }
-        }
         const bool is_lcp = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP;
         const bool mark_lcp_root = is_lcp && slot.do_checkpoint_lcp;
         const size_t effective_cap = is_lcp
             ? std::max<size_t>(2, (size_t)params_base.ctx_checkpoints_n)
             : (size_t)params_base.ctx_checkpoints_n;
-
+        if (prompt_end) {
+            // Under lcp with cap >= 4, keep the previous prompt_end (pre-<reasoning>) alongside the new one
+            // so stripping <reasoning> blocks on the next turn still hits a valid checkpoint.
+            size_t keep_prev = (is_lcp && effective_cap >= 4) ? 1 : 0;
+            for (auto rit = slot.server_cached_prompt.checkpoints.rbegin(); rit != slot.server_cached_prompt.checkpoints.rend(); ++rit) {
+                if (rit->prompt_end) {
+                    if (keep_prev > 0) {
+                        keep_prev--;
+                    } else {
+                        rit->prompt_end = false;
+                    }
+                }
+            }
+        }
         if (is_lcp && slot.server_cached_prompt.checkpoints.size() >= effective_cap &&
             !slot.server_cached_prompt.checkpoints.back().prompt_end &&
             !slot.server_cached_prompt.checkpoints.back().is_lcp_root) {
