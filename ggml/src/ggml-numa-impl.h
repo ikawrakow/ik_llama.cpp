@@ -6,6 +6,12 @@
 //
 #pragma once
 
+#if defined(__gnu_linux__)
+#include <sched.h>
+#endif
+
+#define GGML_NUMA_MAX_CPUS 512
+
 #ifdef GGML_NUMA_SHARD
 
 #include "ggml-numa.h"
@@ -13,6 +19,19 @@
 // Internal NUMA implementation details. Not part of the installed API.
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+// Order the allowed CPUs of one node, independently of the graph's team size.
+struct ggml_numa_cpu {
+    int id, core, l3;
+    int sibling, rank;
+};
+void ggml_numa_order_cpus(struct ggml_numa_cpu * cpus, int count);
+int ggml_numa_shard_cpu_index(int node, int n_nodes, int ith, int nth, int count);
+#if defined(__gnu_linux__)
+void ggml_numa_shard_init_placement(const cpu_set_t * allowed, bool omp_bound);
+// Logical CPU for this worker, or -1 to use its node's allowed mask.
+int ggml_numa_shard_cpu(int node, int ith, int nth);
 #endif
 
 // Per-node tensor storage; sharded copies contain only the rows their node owns.
@@ -95,6 +114,15 @@ bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor 
 #include <stdint.h>
 
 #define GGML_NUMA_MAX_NODES 8
+
+#if defined(__gnu_linux__)
+static inline void ggml_numa_shard_init_placement(const cpu_set_t * allowed, bool omp_bound) {
+    (void) allowed; (void) omp_bound;
+}
+static inline int ggml_numa_shard_cpu(int node, int ith, int nth) {
+    (void) node; (void) ith; (void) nth; return -1;
+}
+#endif
 
 struct iqk_exact_cols;
 static inline int ggml_numa_mul_mat(struct ggml_tensor * dst, enum ggml_type type, const void * data,

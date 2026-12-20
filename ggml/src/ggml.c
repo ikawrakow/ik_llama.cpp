@@ -5136,7 +5136,6 @@ static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size 
 //
 
 #define GGML_NUMA_MAX_NODES 8
-#define GGML_NUMA_MAX_CPUS 512
 
 struct ggml_numa_nodes {
     enum ggml_numa_strategy numa_strategy;
@@ -5342,10 +5341,10 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
         GGML_PRINT_DEBUG("\n");
         if (CPU_COUNT(allowed)) {
             g_state.numa.allowed_nodes[g_state.numa.n_allowed_nodes++] = n;
-        } else if (ggml_numa_shard_active() && !g_state.numa.omp_bound) {
-            GGML_ABORT("--numa shard needs at least one allowed CPU on node %u", n);
         }
     }
+
+    ggml_numa_shard_init_placement(g_state.numa.allowed, g_state.numa.omp_bound);
 
     if (ggml_is_numa()) {
         FILE *fptr = fopen("/proc/sys/kernel/numa_balancing", "r");
@@ -31378,10 +31377,15 @@ static void set_numa_thread_affinity(int thread_n, int n_threads) {
             // run thread on current_node
             node_num = g_state.numa.current_node;
             break;
-        case GGML_NUMA_STRATEGY_SHARD:
-            // block split, as ggml_numa_node_for_thread() for data access
+        case GGML_NUMA_STRATEGY_SHARD: {
             node_num = ggml_numa_node_for_thread(thread_n, n_threads);
+            const int cpu = ggml_numa_shard_cpu(node_num, thread_n, n_threads);
+            if (cpu >= 0) {
+                pin_cpu(cpu);
+                return;
+            }
             break;
+        }
         case GGML_NUMA_STRATEGY_NUMACTL:
             set_cpu_mask(&g_state.numa.cpuset);
             return;
