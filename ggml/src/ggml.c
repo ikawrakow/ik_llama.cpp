@@ -26780,6 +26780,130 @@ static void ggml_compute_forward_delta_product(
     const int first = params->ith*per_thread;
     const int last = MIN(first + per_thread, total_heads);
 
+#if defined __AVX512F__
+    if (S_v == 64) {
+        __m512 vy[4], vr[4];
+        for (int i = first; i < last; ++i) {
+            const int b = i / n_heads;
+            const int h = i % n_heads;
+            const size_t offset = (size_t) i*head_size;
+            float * s = final_state + offset;
+            const float * src = (const float *) state->data + offset;
+            const float mask = dst->src[7] ? ((const float *) dst->src[7]->data)[b] : 1.0f;
+
+            for (int t = 0; t < n_tokens; ++t) {
+                float * y_out = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
+                const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
+                const float * kt = ggml_delta_product_row(k, t, h, b);
+                const __m512 mul = _mm512_set1_ps(t == 0 && dst->src[7] ? mask*decay : decay);
+                for (int l = 0; l < 4; ++l) vy[l] = _mm512_setzero_ps();
+                for (int col = 0; col < S_k; ++col) {
+                    float * sc = s + (size_t) col*S_v;
+                    const float * in = src + (size_t) col*S_v;
+                    const __m512 vkt = _mm512_set1_ps(kt[col]);
+                    for (int l = 0; l < 4; ++l) {
+                        const __m512 vs = _mm512_mul_ps(mul, _mm512_loadu_ps(in + 16*l));
+                        _mm512_storeu_ps(sc + 16*l, vs);
+                        vy[l] = _mm512_fmadd_ps(vkt, vs, vy[l]);
+                    }
+                }
+                src = s;
+
+                for (int j = 0; j < n_upd; ++j) {
+                    const int hj = j*n_heads + h;
+                    const float * vt = ggml_delta_product_row(v, t, hj, b);
+                    const float gate = 1.0f / (1.0f + expf(-ggml_get_f32_nd(beta, h, j, t, b)));
+                    const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, hj + n_heads, b)
+                                                      : ggml_delta_product_row(q, t, h, b);
+                    const __m512 vg = _mm512_set1_ps(gate);
+                    for (int l = 0; l < 4; ++l) vr[l] = _mm512_mul_ps(vg, _mm512_sub_ps(_mm512_loadu_ps(vt + 16*l), vy[l]));
+                    for (int l = 0; l < 4; ++l) vy[l] = _mm512_setzero_ps();
+                    for (int col = 0; col < S_k; ++col) {
+                        const __m512 vkt = _mm512_set1_ps(kt[col]);
+                        const __m512 vne = _mm512_set1_ps(next[col]);
+                        float * sc = s + (size_t) col*S_v;
+                        for (int l = 0; l < 4; ++l) {
+                            const __m512 vs = _mm512_fmadd_ps(vkt, vr[l], _mm512_loadu_ps(sc + 16*l));
+                            _mm512_storeu_ps(sc + 16*l, vs);
+                            vy[l] = _mm512_fmadd_ps(vs, vne, vy[l]);
+                        }
+                    }
+                    kt = next;
+                }
+                const __m512 vscale = _mm512_set1_ps(scale);
+                for (int l = 0; l < 4; ++l) _mm512_storeu_ps(y_out + 16*l, _mm512_mul_ps(vscale, vy[l]));
+
+                if (saved_steps && t + 1 < n_tokens) {
+                    memcpy(saved_steps + t*state_size + offset, s, head_size*sizeof(float));
+                }
+            }
+        }
+        return;
+    }
+#elif defined __AVX2__
+    if (S_v == 64) {
+        __m256 vy[8], vr[8];
+        for (int i = first; i < last; ++i) {
+            const int b = i / n_heads;
+            const int h = i % n_heads;
+            const size_t offset = (size_t) i*head_size;
+            float * s = final_state + offset;
+            const float * src = (const float *) state->data + offset;
+            const float mask = dst->src[7] ? ((const float *) dst->src[7]->data)[b] : 1.0f;
+
+            for (int t = 0; t < n_tokens; ++t) {
+                float * y_out = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
+                const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
+                const float * kt = ggml_delta_product_row(k, t, h, b);
+                __m256 mul = _mm256_set1_ps(t == 0 && dst->src[7] ? mask*decay : decay);
+                for (int l = 0; l < 8; ++l) vy[l] = _mm256_setzero_ps();
+                for (int col = 0; col < S_k; ++col) {
+                    float * sc = s + (size_t) col*S_v;
+                    const float * in = src + (size_t) col*S_v;
+                    __m256 vkt = _mm256_set1_ps(kt[col]);
+                    for (int l = 0; l < 8; ++l) {
+                        __m256 vs = _mm256_loadu_ps(in + 8*l);
+                        vs = _mm256_mul_ps(mul, vs);
+                        _mm256_storeu_ps(sc + 8*l, vs);
+                        vy[l] = _mm256_fmadd_ps(vkt, vs, vy[l]);
+                    }
+                }
+                src = s;
+
+                for (int j = 0; j < n_upd; ++j) {
+                    const int hj = j*n_heads + h;
+                    const float * vt = ggml_delta_product_row(v, t, hj, b);
+                    const float gate = 1.0f / (1.0f + expf(-ggml_get_f32_nd(beta, h, j, t, b)));
+                    const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, hj + n_heads, b)
+                        : ggml_delta_product_row(q, t, h, b);
+                    __m256 vg = _mm256_set1_ps(gate);
+                    for (int l = 0; l < 8; ++l) vr[l] = _mm256_mul_ps(vg, _mm256_sub_ps(_mm256_loadu_ps(vt + 8*l), vy[l]));
+                    for (int l = 0; l < 8; ++l) vy[l] = _mm256_setzero_ps();
+                    for (int col = 0; col < S_k; ++col) {
+                        __m256 vkt = _mm256_set1_ps(kt[col]);
+                        __m256 vne = _mm256_set1_ps(next[col]);
+                        float * sc = s + (size_t) col*S_v;
+                        for (int l = 0; l < 8; ++l) {
+                            __m256 vs = _mm256_loadu_ps(sc + 8*l);
+                            vs = _mm256_fmadd_ps(vkt, vr[l], vs);
+                            _mm256_storeu_ps(sc + 8*l, vs);
+                            vy[l] = _mm256_fmadd_ps(vs,vne, vy[l]);
+                        }
+                    }
+                    kt = next;
+                }
+                __m256 vs = _mm256_set1_ps(scale);
+                for (int l = 0; l < 8; ++l) _mm256_storeu_ps(y_out + 8*l, _mm256_mul_ps(vs, vy[l]));
+
+                if (saved_steps && t + 1 < n_tokens) {
+                    memcpy(saved_steps + t*state_size + offset, s, head_size*sizeof(float));
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     for (int i = first; i < last; ++i) {
         const int b = i / n_heads;
         const int h = i % n_heads;
