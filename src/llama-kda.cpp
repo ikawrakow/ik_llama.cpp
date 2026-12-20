@@ -15,18 +15,19 @@ static std::pair<ggml_tensor *, ggml_tensor *> build_kda_qkvz(llama_context & lc
     auto z = ssm_g
         ? llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_g, input)
         : llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_g_a, input);
-    if (ssm_g_b) {
-        // GLM-5.3-Flash / kimi-k3 low-rank KDA: g = g_b(g_a(x)), two chained projections
-        z = llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_g_b, z);
-    }
-    cb(q, "q", il);
-    cb(k, "k", il);
-    cb(v, "v", il);
-    cb(z, "z", il);
     ggml_build_forward_expand(gf, q);
     ggml_build_forward_expand(gf, k);
     ggml_build_forward_expand(gf, v);
     ggml_build_forward_expand(gf, z);
+    cb(z, "z", il);
+    if (ssm_g_b) {
+        // GLM-5.3-Flash / kimi-k3 low-rank KDA: g = g_b(g_a(x)), two chained projections
+        z = llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_g_b, z);
+        cb(z, "zb", il);
+    }
+    cb(q, "q", il);
+    cb(k, "k", il);
+    cb(v, "v", il);
 
     auto qkv = ggml_concat(ctx0, q, k, 0);
     cb(qkv, "qk_mixed", il);
@@ -44,14 +45,16 @@ static std::pair<ggml_tensor *, ggml_tensor *> build_kda_beta_gate(llama_context
     const int64_t n_tok = input->ne[1];
 
     auto beta = llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_beta, input);
+    cb(beta, "beta", il);
     beta = ggml_reshape_4d(ctx0, beta, n_head, 1, n_tok, 1);
     // Raw logits: ggml_delta_net applies sigmoid(beta); RDA needs them unmodified.
-    cb(beta, "beta", il);
 
     auto raw = llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_f_a, input);
+    cb(raw, "ssm_f_a", il);
     if (ssm_f_b) {
         // GLM-5.3-Flash / kimi-k3 low-rank KDA: f = f_b(f_a(x)), two chained projections
         raw = llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_f_b, raw);
+        cb(raw, "ssm_f_b", il);
     }
     raw = ggml_reshape_4d(ctx0, raw, head_dim, n_head, n_tok, 1);
     cb(raw, "decay_raw", il);
@@ -162,6 +165,7 @@ ggml_tensor * delta_net::build_layer_attn_kda_core(ggml_context * ctx0, ggml_cgr
             ggml_tensor * rda_delta = nullptr;
             if (layer.ssm_rda) {
                 rda_delta = llm_build_context::llm_build_lora_mm(lctx, ctx0, split(layer.ssm_rda), cur);
+                cb(rda_delta, "rda_delta", il);
                 rda_delta = ggml_reshape_4d(ctx0, rda_delta, n_head, 1, n_tok, 1);
             }
 
@@ -225,6 +229,7 @@ ggml_tensor * delta_net::build_layer_attn_kda_core(ggml_context * ctx0, ggml_cgr
     ggml_tensor * rda_delta = nullptr;
     if (layer.ssm_rda) {
         rda_delta = llm_build_context::llm_build_lora_mm(lctx, ctx0, layer.ssm_rda, cur);
+        cb(rda_delta, "rda_delta", il);
         rda_delta = ggml_reshape_4d(ctx0, rda_delta, n_head, 1, n_tok, 1);
     }
     auto conv = build_kda_conv(ctx0, layer.ssm_conv1d_q, layer.ssm_conv1d_k, layer.ssm_conv1d_v);
@@ -339,6 +344,7 @@ ggml_tensor * delta_net::build_layer_attn_kda_nano_core(ggml_context * ctx0, ggm
 
     // ssm_f_a rows: [f_a (decay rank) | beta | beta + rda_delta]
     ggml_tensor * fab = llm_build_context::llm_build_lora_mm(lctx, ctx0, layer.ssm_f_a, cur);
+    cb(fab, "rda_fab", il);
     ggml_tensor * f_a = ggml_view_2d(ctx0, fab, rank,   n_tok, fab->nb[1], 0);
     ggml_tensor * beta  = ggml_view_2d(ctx0, fab, n_head, n_tok, fab->nb[1], rank*fab->nb[0]);
     ggml_tensor * write = ggml_view_2d(ctx0, fab, n_head, n_tok, fab->nb[1], (rank + n_head)*fab->nb[0]);
@@ -350,6 +356,7 @@ ggml_tensor * delta_net::build_layer_attn_kda_nano_core(ggml_context * ctx0, ggm
     rda_delta = ggml_reshape_4d(ctx0, ggml_cont(ctx0, rda_delta), n_head, 1, n_tok, 1);
 
     ggml_tensor * log_decay = llm_build_context::llm_build_lora_mm(lctx, ctx0, layer.ssm_f_b, f_a);
+    cb(log_decay, "rda_log_decay", il);
     log_decay = ggml_add(ctx0, log_decay, layer.ssm_dt_b);
     log_decay = ggml_scale(ctx0, ggml_sigmoid(ctx0, log_decay), hparams.kda_gate_lower_bound);
     log_decay = ggml_reshape_4d(ctx0, log_decay, head_dim, n_head, n_tok, 1);
@@ -416,5 +423,7 @@ ggml_tensor * delta_net::build_gdp(ggml_context * ctx0, ggml_cgraph * gf, ggml_t
 #else
     y = ggml_fused_grouped_rms_norm(ctx0, y, layer.ssm_norm, hp.f_norm_rms_eps, heads);
 #endif
-    return llm_build_context::llm_build_lora_mm(lctx, ctx0, layer.ssm_out, y);
+    auto out = llm_build_context::llm_build_lora_mm(lctx, ctx0, layer.ssm_out, y);
+    cb(out, "gdb_out", il);
+    return out;
 }

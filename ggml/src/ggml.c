@@ -4423,6 +4423,46 @@ static void ggml_vec_cpy_softcap_f32(const int n, const float * x, float * y, fl
     }
 }
 
+static void ggml_vec_softcap_relu_f32(const int n, const float * x, float * y, float s_before, float s_after) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    __m512 vs_before = _mm512_set1_ps(2.f*s_before);
+    __m512 vs_after  = _mm512_set1_ps(s_after);
+    __m512 vs_zero   = _mm512_setzero_ps();
+    for (; i + 15 < n; i += 16) {
+        __m512 sc = ggml_v_softcap(_mm512_loadu_ps(x + i), vs_before, vs_after);
+        __m512 sc_relu = _mm512_max_ps(sc, vs_zero);
+        _mm512_storeu_ps(y + i, _mm512_mul_ps(sc_relu, sc_relu));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 vs_zero   = _mm256_setzero_ps();
+    for (; i + 7 < n; i += 8) {
+        __m256 sc = ggml_v_softcap(_mm256_loadu_ps(x + i), s_before, s_after);
+        __m256 sc_relu = _mm256_max_ps(sc, vs_zero);
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(sc_relu, sc_relu));
+    }
+#elif defined(__SSE2__)
+    for (; i + 3 < n; i += 4) {
+        __m128 sc = ggml_v_softcap(_mm256_loadu_ps(x + i), s_before, s_after);
+        __m128 sc_relu = _mm128_max_ps(sc, vs_zero);
+        _mm128_storeu_ps(y + i, _mm128_mul_ps(sc_relu, sc_relu));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    float32x4_t vs_before = vdupq_n_f32(s_before);
+    float32x4_t vs_after  = vdupq_n_f32(s_after);
+    float32x4_t vs_zero   = vdupq_n_f32(0.0f);
+    for (; i + 3 < n; i += 4) {
+        float32x4_t sc = ggml_v_softcap(vld1q_f32(x + i), vs_before, vs_after);
+        float32x4_t sc_relu = vmaxq_f32(vs_zero, sc);
+        vst1q_f32(y + i, vmulq_f32(sc_relu, sc_relu));
+    }
+#endif
+    for (; i < n; ++i) {
+        float sc = s_after*tanhf(x[i]*s_before);
+        y[i] = sc > 0 ? sc*sc : 0.0f;
+    }
+}
+
 static void ggml_vec_softcap_f32(const int n, float * x, float s_before, float s_after) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
@@ -21015,6 +21055,43 @@ static void ggml_compute_forward_softcap(
     }
 }
 
+static void ggml_compute_forward_softcap_relu_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src  = src0->src[0];
+
+    GGML_ASSERT(dst->src[0] == dst->src[1]);
+    GGML_ASSERT(ggml_is_contiguous(src));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_are_same_shape(src, dst));
+    GGML_ASSERT(src->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->op == GGML_OP_FUSED_MUL_UNARY);
+    GGML_ASSERT(src0->op == GGML_OP_SOFTCAP);
+    GGML_ASSERT((enum ggml_unary_op)dst->op_params[0] == GGML_UNARY_OP_RELU);
+
+    // scale factor
+    float val[2];
+    memcpy(val, src0->op_params, sizeof(val));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int k_block_size = 1024;
+    int64_t nelem = ggml_nelements(dst);
+    int64_t nblocks = (nelem + k_block_size - 1)/k_block_size;
+
+    for (int64_t ib = ith; ib < nblocks; ib += nth) {
+        int64_t first = ib*k_block_size;
+        int64_t last  = MIN(nelem, first + k_block_size);
+        const float * x = (const float *)src->data + first;
+        float * y = (float *)dst->data + first;
+        ggml_vec_softcap_relu_f32(last - first, x, y, val[0], val[1]);
+    }
+}
+
 static void ggml_compute_forward_softcap_max_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -29389,7 +29466,15 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_SOFTCAP:
             {
-                ggml_compute_forward_softcap(params, tensor);
+                if (fusion && i + 1 < cgraph->n_nodes &&
+                    cgraph->nodes[i+1]->op == GGML_OP_FUSED_MUL_UNARY &&
+                    cgraph->nodes[i+1]->src[0] == tensor &&
+                    cgraph->nodes[i+1]->src[1] == tensor) {
+                    ggml_compute_forward_softcap_relu_f32(params, cgraph->nodes[i+1]);
+                    ++i;
+                } else {
+                    ggml_compute_forward_softcap(params, tensor);
+                }
             } break;
         case GGML_OP_SOFT_CAP_MAX:
             {

@@ -18,16 +18,21 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
         if (!cache_only && n_kv > top_k) {
             q = llm_build_norm(ctx0, x, hparams, layer.indexer_q_norm, layer.indexer_q_norm_b, LLM_NORM, cb, il);
             q = llm_build_lora_mm(lctx, ctx0, layer.indexer_q_proj, q);
+            cb(q, "dsa_indexer_q", il);
             q = ggml_reshape_3d(ctx0, q, hparams.indexer_head_size, hparams.indexer_n_head, n_tokens);
             cb(q, "dsa_indexer_q", il);
         }
         auto k = llm_build_lora_mm(lctx, ctx0, layer.indexer_k_proj, x);
+        cb(k, "dsa_indexer_k", il);
         k = llm_build_norm(ctx0, k, hparams, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, cb, il);
         cb(k, "dsa_indexer_k", il);
         auto ids = build_dsa_top_k(gf, il, x, q, k, causal, top_k);
+        if (ids) cb(ids, "dsa_topk", il);
         if (store_only) {
             auto key = llm_build_lora_mm(lctx, ctx0, layer.wk, x);
+            cb(key, "store_key", il);
             auto value = llm_build_lora_mm(lctx, ctx0, layer.wv, x);
+            cb(value, "store_val", il);
             key = ggml_reshape_3d(ctx0, key, hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_tokens);
             if (cparams.k_cache_hadamard) {
                 if (int size = model.hadamard_size_k(il); size > 0) {
