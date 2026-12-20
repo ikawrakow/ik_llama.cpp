@@ -221,6 +221,7 @@ llama_build_and_test(test-sensenova-loop.cpp )
 llama_build_and_test(test-dory-loop.cpp )
 llama_build_and_test(test-kimi-k3-arch.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-kimi-k3-tools.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+llama_build_and_test(test-muse-glimmer-tools.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 #llama_build_and_test(test-log.cpp)
 llama_build_and_test(
     test-peg-parser.cpp
