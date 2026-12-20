@@ -26780,6 +26780,10 @@ static void ggml_compute_forward_delta_product(
     const int first = params->ith*per_thread;
     const int last = MIN(first + per_thread, total_heads);
 
+    const int64_t s_v_pad = GGML_PAD(S_v, CACHE_LINE_SIZE_F32);
+    float * residual = (float *) GGML_PAD((uintptr_t) params->wdata, 4096) + params->ith*GGML_PAD(2*s_v_pad, 1024);
+    float * y        = residual + s_v_pad;
+
     for (int i = first; i < last; ++i) {
         const int b = i / n_heads;
         const int h = i % n_heads;
@@ -26787,10 +26791,9 @@ static void ggml_compute_forward_delta_product(
         float * s = final_state + offset;
         const float * src = (const float *) state->data + offset;
         const float mask = dst->src[7] ? ((const float *) dst->src[7]->data)[b] : 1.0f;
-        float * residual = (float *) params->wdata + params->ith*S_v;
 
         for (int t = 0; t < n_tokens; ++t) {
-            float * y = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
+            float * y_out = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
             const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
             const float * kt = ggml_delta_product_row(k, t, h, b);
             ggml_vec_set_f32(S_v, y, 0.0f);
@@ -26829,6 +26832,7 @@ static void ggml_compute_forward_delta_product(
                 kt = next;
             }
             ggml_vec_scale_f32(S_v, y, scale);
+            memcpy(y_out, y, S_v*sizeof(float));
 
             if (saved_steps && t + 1 < n_tokens) {
                 memcpy(saved_steps + t*state_size + offset, s, head_size*sizeof(float));
@@ -31857,7 +31861,7 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                 } break;
             case GGML_OP_DELTA_PRODUCT:
                 {
-                    cur = sizeof(float)*node->src[2]->ne[0]*n_tasks;
+                    cur = sizeof(float)*GGML_PAD(2*GGML_PAD(node->src[2]->ne[0], CACHE_LINE_SIZE_F32), 1024)*n_tasks + 4096;
                 } break;
             case GGML_OP_FLASH_ATTN_EXT:
                 {
