@@ -4136,7 +4136,7 @@ static std::vector<std::list<server_prompt_checkpoint>::iterator> eviction_candi
         if (resident_only && it->data.empty()) {
             continue;
         }
-        if (keep_prompt_end && it->prompt_end) {
+        if (keep_prompt_end && (it->prompt_end || it->is_lcp_root)) {
             continue;
         }
         candidates.push_back(it);
@@ -4250,8 +4250,10 @@ static size_t count_resident_ckpts(const std::list<server_prompt_checkpoint> & c
 static void enforce_checkpoint_memory(server_slot & slot, int cap_total, int ram_live,
         const std::string & dir, common_checkpoint_eviction eviction) {
     auto & ckpts = slot.server_cached_prompt.checkpoints;
+    const bool is_lcp = eviction == COMMON_CHECKPOINT_EVICTION_LCP;
     const bool use_variance = eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
-                              eviction == COMMON_CHECKPOINT_EVICTION_AUTO;
+                              eviction == COMMON_CHECKPOINT_EVICTION_AUTO ||
+                              (is_lcp && cap_total >= 4);
     if (!dir.empty() && ram_live >= 0) {
         while ((int) count_resident_ckpts(ckpts) > ram_live) {
             auto it = select_checkpoint_victim(ckpts, use_variance, true);
@@ -4308,7 +4310,8 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
         } else {
             while (slot.server_cached_prompt.checkpoints.size() >= effective_cap) {
                 const bool use_variance = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
-                                          params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_AUTO;
+                                          params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_AUTO ||
+                                          (is_lcp && effective_cap >= 4);
                 auto it = select_checkpoint_victim(slot.server_cached_prompt.checkpoints, use_variance, false);
                 if (is_lcp && it != slot.server_cached_prompt.checkpoints.end() &&
                     (it->prompt_end || it->is_lcp_root)) {
