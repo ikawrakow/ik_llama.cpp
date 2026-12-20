@@ -5769,7 +5769,25 @@ GGML_CALL static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 #ifdef USE_CUDA_GRAPH
 
 static inline const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    // Key by graph structure (ops + src presence), not by node pointers: the
+    // graph is rebuilt into the same metadata buffer, but the graph object size
+    // (and hence the first node address) depends on max_nodes(n_tokens, n_kv),
+    // which changes with the batch size and with n_kv for models whose max_nodes
+    // has n_kv-dependent terms (DSV4 indexer chunk halving, OpenPangu chunked
+    // graph nodes, MLA iterative attention, etc.).
+    // Keying by node pointers would create a new cache entry whenever that happens.
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    mix((uint64_t) cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        mix((uint64_t) node->op);
+        mix((uint64_t) node->type);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            mix(node->src[j] ? 1ull : 0ull);
+        }
+    }
+    return (const void *) (uintptr_t) h;
 }
 
 static inline ggml_cuda_graph * ggml_cuda_get_graph(ggml_backend_cuda_context & ctx, const void * key) {
