@@ -1961,6 +1961,43 @@ void llm_load_hparams(
                     model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_NEMOCHONK:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                hparams.n_rot = hparams.n_rot_swa = 0;
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL, hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE, hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE, hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT, hparams.ssm_n_group);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+                hparams.nemochonk_gdp_householder_count = 3;
+                hparams.nemochonk_squared_relu_tanh_clamp_scale = 16.0f;
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM, hparams.expert_weights_norm);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func);
+                ml.get_key(LLM_KV_MOE_LATENT_SIZE, hparams.moe_latent_size);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT, hparams.n_expert_shared);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K, hparams.indexer_top_k);
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    hparams.recurrent_layer_arr[il] = hparams.n_head_kv(il) == 0;
+                    hparams.indexer_is_full[il] = !hparams.recurrent_layer_arr[il];
+                    if (hparams.recurrent_layer_arr[il]) {
+                        hparams.n_head_arr[il] = 0;
+                    }
+                    hparams.n_ff_exp = std::max(hparams.n_ff_exp, hparams.n_ff_exp_arr[il]);
+                    if (!hparams.n_ff_exp_arr[il]) {
+                        hparams.n_expert_used_arr[il] = 0;
+                    }
+                }
+                hparams.n_layer_kv_from_start = model.mtp ? hparams.n_layer : hparams.n_layer - hparams.nextn_predict_layers;
+                model.type = e_model::MODEL_UNKNOWN;
+            } break;
         case LLM_ARCH_MISTRAL4:
         case LLM_ARCH_DEEPSEEK2:
             {

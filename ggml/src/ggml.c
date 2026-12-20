@@ -4957,9 +4957,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "INKLING2_MIX",
     "INKLING2_CONV",
     "ADD_EXACT_COLS",
+    "DELTA_PRODUCT",
 };
 
-static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
+static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 118");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -5092,10 +5093,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "inkling2_mix(x,y)",
     "inkling2_conv(s,x,c)",
     "r+v*x[c]",
+    "delta_product",
 
 };
 
-static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
+static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 118");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -11135,6 +11137,30 @@ struct ggml_tensor * ggml_delta_net(
     return result;
 }
 
+struct ggml_tensor * ggml_delta_product(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * saved_steps) {
+    const int64_t output_size = v->ne[0]*q->ne[2]*q->ne[1]*q->ne[3];
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output_size + ggml_nelements(state));
+
+    result->op     = GGML_OP_DELTA_PRODUCT;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = g;
+    result->src[4] = beta;
+    result->src[5] = state;
+    result->src[6] = saved_steps;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_indexer_topk(
             struct ggml_context * ctx,
             struct ggml_tensor  * k,
@@ -16032,19 +16058,21 @@ static void ggml_compute_forward_sqr_f32(
 
     const struct ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     assert(ggml_are_same_shape(src0, dst));
 
     const int n     = ggml_nrows(src0);
     const int nc    = src0->ne[0];
 
+    int ith = params->ith;
+    int nth = params->nth;
+    int npt = (n + nth - 1)/nth;
+    int first = ith*npt;
+    int last  = MIN(first + npt, n);
+
     assert( dst->nb[0] == sizeof(float));
     assert(src0->nb[0] == sizeof(float));
 
-    for (int i = 0; i < n; i++) {
+    for (int i = first; i < last; i++) {
         ggml_vec_sqr_f32(nc,
                 (float *) ((char *) dst->data  + i*( dst->nb[1])),
                 (float *) ((char *) src0->data + i*(src0->nb[1])));
@@ -17510,10 +17538,6 @@ static void ggml_compute_forward_relu_f32(
 
     const struct ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     GGML_ASSERT(ggml_is_contiguous_1(src0));
     GGML_ASSERT(ggml_is_contiguous_1(dst));
     GGML_ASSERT(ggml_are_same_shape(src0, dst));
@@ -17521,7 +17545,14 @@ static void ggml_compute_forward_relu_f32(
     const int n  = ggml_nrows(src0);
     const int nc = src0->ne[0];
 
-    for (int i = 0; i < n; i++) {
+    int ith = params->ith;
+    int nth = params->nth;
+    int npt = (n + nth - 1)/nth;
+
+    int first = ith*npt;
+    int last  = MIN(first + npt, n);
+
+    for (int i = first; i < last; i++) {
         ggml_vec_relu_f32(nc,
                 (float *) ((char *) dst->data  + i*( dst->nb[1])),
                 (float *) ((char *) src0->data + i*(src0->nb[1])));
@@ -26730,6 +26761,95 @@ static void ggml_compute_forward_delta_net(
     }
 }
 
+static inline const float * ggml_delta_product_row(const struct ggml_tensor * x, int t, int h, int b) {
+    return (const float *) ((const char *) x->data + t*x->nb[1] + h*x->nb[2] + b*x->nb[3]);
+}
+
+static void ggml_compute_forward_delta_product(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    const struct ggml_tensor * q     = dst->src[0];
+    const struct ggml_tensor * k     = dst->src[1];
+    const struct ggml_tensor * v     = dst->src[2];
+    const struct ggml_tensor * g     = dst->src[3];
+    const struct ggml_tensor * beta  = dst->src[4];
+    const struct ggml_tensor * state = dst->src[5];
+    float * saved_steps = dst->src[6] ? (float *) dst->src[6]->data : NULL;
+
+    const int S_k      = q->ne[0];
+    const int n_tokens = q->ne[1];
+    const int n_heads  = q->ne[2];
+    const int n_seqs   = q->ne[3];
+    const int S_v      = v->ne[0];
+    const int n_upd    = beta->ne[1];
+    const float scale = 1.0f / sqrtf((float) S_k);
+    const int head_size = S_k*S_v;
+    const size_t state_size = ggml_nelements(state);
+    float * output = (float *) dst->data;
+    float * final_state = output + (dst->ne[0] - state_size);
+
+    const int total_heads = n_heads*n_seqs;
+    const int per_thread = (total_heads + params->nth - 1) / params->nth;
+    const int first = params->ith*per_thread;
+    const int last = MIN(first + per_thread, total_heads);
+
+    for (int i = first; i < last; ++i) {
+        const int b = i / n_heads;
+        const int h = i % n_heads;
+        const size_t offset = (size_t) i*head_size;
+        float * s = final_state + offset;
+        const float * src = (const float *) state->data + offset;
+        const float mask = dst->src[7] ? ((const float *) dst->src[7]->data)[b] : 1.0f;
+        float * residual = (float *) params->wdata + params->ith*S_v;
+
+        for (int t = 0; t < n_tokens; ++t) {
+            float * y = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
+            const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
+            const float * kt = ggml_delta_product_row(k, t, h, b);
+            ggml_vec_set_f32(S_v, y, 0.0f);
+            for (int col = 0; col < S_k; ++col) {
+                float * sc = s + (size_t) col*S_v;
+                const float * in = src + (size_t) col*S_v;
+                if (t == 0 && dst->src[7]) {
+                    for (int row = 0; row < S_v; ++row) {
+                        sc[row] = in[row]*mask;
+                    }
+                    ggml_vec_scale_f32(S_v, sc, decay);
+                } else {
+                    for (int row = 0; row < S_v; ++row) {
+                        sc[row] = in[row]*decay;
+                    }
+                }
+                ggml_vec_mad_f32(S_v, y, sc, kt[col]);
+            }
+            src = s;
+
+            for (int j = 0; j < n_upd; ++j) {
+                const int hj = j*n_heads + h;
+                const float * vt = ggml_delta_product_row(v, t, hj, b);
+                const float gate = 1.0f / (1.0f + expf(-ggml_get_f32_nd(beta, h, j, t, b)));
+                const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, hj + n_heads, b)
+                                                  : ggml_delta_product_row(q, t, h, b);
+                for (int row = 0; row < S_v; ++row) {
+                    residual[row] = gate*(vt[row] - y[row]);
+                }
+                ggml_vec_set_f32(S_v, y, 0.0f);
+                for (int col = 0; col < S_k; ++col) {
+                    float * sc = s + (size_t) col*S_v;
+                    ggml_vec_mad_f32(S_v, sc, residual, kt[col]);
+                    ggml_vec_mad_f32(S_v, y, sc, next[col]);
+                }
+                kt = next;
+            }
+            ggml_vec_scale_f32(S_v, y, scale);
+
+            if (saved_steps && t + 1 < n_tokens) {
+                memcpy(saved_steps + t*state_size + offset, s, head_size*sizeof(float));
+            }
+        }
+    }
+}
+
 // inspired by ggml_cuda_try_gdn_cache_fusion in https://github.com/ggml-org/llama.cpp/pull/23940
 // the pattern this matches is built by delta_net::build_qkv() in src/llama-delta-net.cpp
 // - the scan stops at the first real node, so a copy further down is missed
@@ -29505,6 +29625,10 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                     ggml_compute_forward_delta_net(params, tensor);
                 }
             } break;
+        case GGML_OP_DELTA_PRODUCT:
+            {
+                ggml_compute_forward_delta_product(params, tensor);
+            } break;
         case GGML_OP_SINKHORN:
             {
                 ggml_compute_forward_sinkhorn(params, tensor);
@@ -30638,6 +30762,7 @@ static void ggml_compute_backward(struct ggml_context * ctx, struct ggml_tensor 
         case GGML_OP_FILL:
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_DELTA_NET:
+        case GGML_OP_DELTA_PRODUCT:
         case GGML_OP_INDEXER_TOPK:
         case GGML_OP_MASK_TOPK:
         case GGML_OP_SINKHORN:
@@ -31340,11 +31465,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_HADAMARD:
         case GGML_OP_REPEAT:
         case GGML_OP_SUB:
+        case GGML_OP_SQRT:
             {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_SQR:
-        case GGML_OP_SQRT:
         case GGML_OP_LOG:
         case GGML_OP_SUM:
         case GGML_OP_MEAN:
@@ -31360,7 +31485,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_UNARY_OP_SGN:
                 case GGML_UNARY_OP_STEP:
                 case GGML_UNARY_OP_ELU:
-                case GGML_UNARY_OP_RELU:
                 case GGML_UNARY_OP_HARDSWISH:
                 case GGML_UNARY_OP_HARDSIGMOID:
                     {
@@ -31378,6 +31502,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_UNARY_OP_SQRT_SOFTPLUS:
                 case GGML_UNARY_OP_SWIGLU:
                 case GGML_UNARY_OP_SWIGLU_OAI:
+                case GGML_UNARY_OP_RELU:
                     {
                         n_tasks = n_threads;
                     } break;
@@ -31430,6 +31555,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_OUT_PROD:
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_DELTA_NET:
+        case GGML_OP_DELTA_PRODUCT:
         case GGML_OP_INDEXER_TOPK:
         case GGML_OP_MASK_TOPK:
         case GGML_OP_SINKHORN:
@@ -31741,6 +31867,10 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                         const size_t tap_size = node->ne[0] * GGML_UPSCALE_BILINEAR_TAP_SIZE;
                         cur = (tap_size + CACHE_LINE_SIZE) * n_tasks;
                     }
+                } break;
+            case GGML_OP_DELTA_PRODUCT:
+                {
+                    cur = sizeof(float)*node->src[2]->ne[0]*n_tasks;
                 } break;
             case GGML_OP_FLASH_ATTN_EXT:
                 {

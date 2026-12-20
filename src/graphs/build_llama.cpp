@@ -52,7 +52,7 @@ ggml_cgraph * llm_build_context::build_llama() {
         if (use_rope) {
             cur = build_std_attention(gf, model.layers[il].attn_norm, inpL,
                     inp_pos, il == n_layer - 1 && n_tokens > 1 ? inp_out_ids : nullptr, rope_factors,
-                    this_KQ_mask, nullptr, nullptr, kq_scale, hparams.f_attention_scale, this_n_swa, il, true, false, true);
+                    this_KQ_mask, nullptr, nullptr, kq_scale, hparams.f_attention_scale, this_n_swa, il, true, false, !hparams.f_residual_scale);
         }
         else {
 
@@ -108,10 +108,19 @@ ggml_cgraph * llm_build_context::build_llama() {
             cb(inpSA, "last_ffn_inp", il);
         }
 
-        // For Granite architecture
+        // For Granite architecture: scale the attention branch output only,
+        // i.e. inpSA + s * attn(inpSA), not s * (inpSA + attn(inpSA)).
+        // The non-rope path above does not add the residual yet (ffn_inp does).
         if (hparams.f_residual_scale) {
-            // Why is hparams.f_residual_scale not simply absorbed into model.layers[il].wv ?
             cur = ggml_scale(ctx0, cur, hparams.f_residual_scale);
+            if (use_rope) {
+                ggml_tensor * residual = inpSA;
+                if (il == n_layer - 1 && inp_out_ids) {
+                    residual = ggml_get_rows(ctx0, residual, inp_out_ids);
+                }
+                cur = ggml_add(ctx0, cur, residual);
+                cb(cur, "attn_out", il);
+            }
         }
 
         ggml_tensor * ffn_inp;
@@ -130,7 +139,7 @@ ggml_cgraph * llm_build_context::build_llama() {
                     model.layers[il].ffn_gate, model.layers[il].ffn_gate_b, NULL,
                     model.layers[il].ffn_down, model.layers[il].ffn_down_b, NULL,
                     NULL,
-                    LLM_FFN_SILU, LLM_FFN_PAR, cb, il, gf, true);
+                    LLM_FFN_SILU, LLM_FFN_PAR, cb, il, gf, !hparams.f_residual_scale);
             cb(cur, "ffn_out", il);
         } else if (model.arch == LLM_ARCH_LLAMA4) {
             // llama4 MoE
@@ -147,7 +156,7 @@ ggml_cgraph * llm_build_context::build_llama() {
                     LLM_FFN_SILU, false,
                     false, 0.0,
                     LLM_EXPERT_GATING_FUNC_SIGMOID,
-                    cb, il, gf, true, model.layers[il].ffn_up_gate_exps);
+                    cb, il, gf, !hparams.f_residual_scale, model.layers[il].ffn_up_gate_exps);
 
             // Shared experts
             ggml_tensor * shexp_out = llm_build_ffn(ctx0, lctx, nullptr, ffn_inp_normed,
@@ -176,14 +185,16 @@ ggml_cgraph * llm_build_context::build_llama() {
                     LLM_FFN_SILU, true,
                     false, 0.0,
                     LLM_EXPERT_GATING_FUNC_SOFTMAX,
-                    cb, il, gf, true);
+                    cb, il, gf, !hparams.f_residual_scale);
             cb(cur, "ffn_moe_out", il);
         }
 
-        // For Granite architecture
+        // For Granite architecture: scale the FFN branch output only,
+        // i.e. ffn_inp + s * ffn(ffn_inp), not s * (ffn_inp + ffn(ffn_inp)).
         if (hparams.f_residual_scale) {
-            // Why is hparams.f_residual_scale not simply absorbed into model.layers[il].ffn_down_exps ?
             cur = ggml_scale(ctx0, cur, hparams.f_residual_scale);
+            cur = ggml_add(ctx0, cur, ffn_inp);
+            cb(cur, "ffn_out", il);
         }
 
         //cur = ggml_add(ctx0, cur, ffn_inp);

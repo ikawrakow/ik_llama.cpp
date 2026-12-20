@@ -21,6 +21,7 @@
 #endif
 
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -188,8 +189,9 @@ struct clip_hparams {
     int32_t projection_dim = 0;
     int32_t n_head = 0;
     int32_t n_layer = 0;
-    // idefics3
+    // idefics3, pixtral
     int32_t image_longest_edge = 0;
+    bool image_resize_bicubic_opencv = false;
     int32_t image_min_pixels = -1;
     int32_t image_max_pixels = -1;
     int32_t n_merge = 0; // number of patch merges **per-side**
@@ -4099,7 +4101,22 @@ struct clip_model_loader {
                         hparams.n_merge = 1; // the original pixtral does not use patch merging
                         hparams.rope_theta = 10000.0f;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
-                        hparams.set_limit_image_tokens(8, 1024);
+                        if (model.proj_type == PROJECTOR_TYPE_PIXTRAL) {
+                            std::string algo;
+                            get_string(KEY_IMAGE_RESIZE_ALGO, algo, false);
+                            hparams.image_resize_bicubic_opencv = algo == "bicubic_opencv";
+                        }
+                        if (hparams.image_resize_bicubic_opencv) {
+                            get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_longest_edge);
+                            if (hparams.image_longest_edge <= 0 || hparams.patch_size <= 0 || hparams.n_merge <= 0) {
+                                throw std::runtime_error("Invalid Pixtral image, patch or merge size");
+                            }
+                            const int step = hparams.patch_size * hparams.n_merge;
+                            const int side = CLIP_ALIGN(hparams.image_longest_edge, step) / step;
+                            hparams.set_limit_image_tokens(1, side * side);
+                        } else {
+                            hparams.set_limit_image_tokens(8, 1024);
+                        }
                         hparams.set_warmup_n_tokens(256); // avoid OOM on warmup
                     } break;
                 case PROJECTOR_TYPE_KIMIVL:
@@ -5357,6 +5374,83 @@ struct img_tool {
         }
     }
 
+    static void preprocess_pixtral(const clip_image_u8 & src, clip_image_f32 & dst, const clip_hparams & params) {
+        const int step = params.patch_size * params.n_merge;
+        const double ratio = double(std::max(src.nx, src.ny)) / params.image_longest_edge;
+        auto aligned = [&](int n) {
+            if (ratio > 1) {
+                n = std::max(1, int(std::nearbyint(n / ratio)));
+            }
+            return CLIP_ALIGN(n, step) / step;
+        };
+        const int min_tokens = params.image_min_pixels / (step * step);
+        const int max_tokens = params.image_max_pixels / (step * step);
+        auto [w, h] = calc_size_preserved_ratio({aligned(src.nx), aligned(src.ny)}, 1, min_tokens, max_tokens);
+        while (w * h < min_tokens || w * h > max_tokens) {
+            int & shorter = src.nx < src.ny ? w : h;
+            int & longer  = src.nx < src.ny ? h : w;
+            const int lo = (min_tokens + shorter - 1) / shorter;
+            const int hi = max_tokens / shorter;
+            if (lo <= hi) {
+                longer = std::clamp(longer, lo, hi);
+                break;
+            }
+            --shorter;
+        }
+        dst.nx = w * step;
+        dst.ny = h * step;
+        dst.buf.resize(3 * dst.nx * dst.ny);
+
+        struct cubic {
+            int index[4];
+            float weight[4];
+        };
+        auto taps = [](int i, int size, int target) {
+            const float pos = float((i + 0.5) * (double(size) / target) - 0.5);
+            const int base = int(std::floor(pos));
+            const float x = pos - base;
+            const float y = 1 - x;
+            const float a = -0.75f;
+            cubic t;
+            for (int k = 0; k < 4; ++k) {
+                t.index[k] = std::clamp(base + k - 1, 0, size - 1);
+            }
+            t.weight[0] = ((a * (x + 1) - 5*a) * (x + 1) + 8*a) * (x + 1) - 4*a;
+            t.weight[1] = ((a + 2) * x - (a + 3)) * x * x + 1;
+            t.weight[2] = ((a + 2) * y - (a + 3)) * y * y + 1;
+            t.weight[3] = 1 - t.weight[0] - t.weight[1] - t.weight[2];
+            return t;
+        };
+        std::vector<cubic> cols(dst.nx);
+        for (int x = 0; x < dst.nx; ++x) {
+            auto & col = cols[x];
+            col = taps(x, src.nx, dst.nx);
+            // OpenCV accumulates interior columns in a different order from replicated borders.
+            if (col.index[3] - col.index[0] == 3) {
+                std::swap(col.index[0], col.index[1]);
+                std::swap(col.weight[0], col.weight[1]);
+            }
+        }
+        for (int y = 0; y < dst.ny; ++y) {
+            const auto row = taps(y, src.ny, dst.ny);
+            for (int x = 0; x < dst.nx; ++x) {
+                const auto & col = cols[x];
+                for (int c = 0; c < 3; ++c) {
+                    float value = 0;
+                    for (int j = 3; j >= 0; --j) {
+                        const uint8_t * p = src.buf.data() + 3 * size_t(row.index[j]) * src.nx + c;
+                        float sum = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            sum += col.weight[k] * p[3 * col.index[k]];
+                        }
+                        value += row.weight[j] * sum;
+                    }
+                    dst.buf[3 * (y * dst.nx + x) + c] = (value / 255.0f - params.image_mean[c]) / params.image_std[c];
+                }
+            }
+        }
+    }
+
     // fill the image with a solid color
     static void fill(clip_image_u8 & img, const std::array<uint8_t, 3> & color) {
         for (size_t i = 0; i < img.buf.size(); i += 3) {
@@ -5873,6 +5967,12 @@ bool clip_image_preprocess(struct clip_ctx * ctx, const clip_image_u8 * img, str
         case PROJECTOR_TYPE_PIXTRAL:
         case PROJECTOR_TYPE_LIGHTONOCR:
             {
+                if (params.image_resize_bicubic_opencv) {
+                    clip_image_f32_ptr img_f32(clip_image_f32_init());
+                    img_tool::preprocess_pixtral(*img, *img_f32, params);
+                    res_imgs->entries.push_back(std::move(img_f32));
+                    break;
+                }
                 GGML_ASSERT(params.image_min_pixels > 0 && params.image_max_pixels > 0);
                 clip_image_u8 resized_image;
                 // the original pixtral model doesn't have n_merge

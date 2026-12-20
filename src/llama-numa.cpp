@@ -154,7 +154,9 @@ llama_ckpt_numa_plan llama_per_step_numa_bind(llama_kv_cache::gpu_checkpoint & c
     plan.pg = pg;
     auto rd = [pg](uintptr_t a) { return a & ~(pg - 1); };
     auto ru = [pg](uintptr_t a) { return (a + pg - 1) & ~(pg - 1); };
-    const size_t head_bytes = (size_t) head_v_dim * head_v_dim * sizeof(float);
+    const size_t head_bytes = model.hparams.nemochonk_gdp_householder_count > 0
+        ? ckpt.per_step_ssm_state_size / num_v_heads * sizeof(float)
+        : (size_t) head_v_dim * head_v_dim * sizeof(float);
     const size_t step_bytes = (size_t) num_v_heads * head_bytes;
     for (const auto & per_layer : ckpt.per_step_ssm) {
         // unsplit host tensors only (split recurrent state lives on other backends)
@@ -1183,12 +1185,20 @@ static int llama_numa_state_ranges(const llama_kv_cache & cache, const llama_hpa
     if (!hparams.use_qnext_state_layout || hparams.ssm_dt_rank <= 0 || hparams.ssm_d_inner <= 0 || n_nodes < 2) {
         return 0;
     }
-    const size_t key_dim        = (size_t) hparams.ssm_d_state * hparams.ssm_n_group;
-    const size_t conv_dim       = 2*key_dim + hparams.ssm_d_inner;
-    const size_t conv_state_dim = (hparams.ssm_d_conv > 0 ? hparams.ssm_d_conv - 1 : 0) * conv_dim;
-    const size_t n_heads        = hparams.ssm_dt_rank;
-    const size_t head_v_dim     = hparams.ssm_d_inner / hparams.ssm_dt_rank;
-    const size_t head_bytes     = head_v_dim*head_v_dim*sizeof(float);
+    const size_t n_heads = hparams.ssm_dt_rank;
+    size_t conv_state_dim, ssm_state_dim;
+    if (hparams.nemochonk_gdp_householder_count > 0) {
+        const auto layout = hparams.recurrent_state_layout_for(0);
+        conv_state_dim = layout.conv_width;
+        ssm_state_dim  = layout.ssm_width;
+    } else {
+        const size_t key_dim = (size_t) hparams.ssm_d_state * hparams.ssm_n_group;
+        const size_t conv_dim = 2*key_dim + hparams.ssm_d_inner;
+        const size_t head_v_dim = hparams.ssm_d_inner / n_heads;
+        conv_state_dim = (hparams.ssm_d_conv > 0 ? hparams.ssm_d_conv - 1 : 0) * conv_dim;
+        ssm_state_dim  = n_heads*head_v_dim*head_v_dim;
+    }
+    const size_t head_bytes = ssm_state_dim / n_heads * sizeof(float);
     const uintptr_t pg = (uintptr_t) ggml_numa_page_size();
     auto rd = [pg](uintptr_t a) { return a & ~(pg - 1); };
     auto ru = [pg](uintptr_t a) { return (a + pg - 1) & ~(pg - 1); };
@@ -1200,7 +1210,7 @@ static int llama_numa_state_ranges(const llama_kv_cache & cache, const llama_hpa
         if (buf && t->buffer != buf) {
             continue;
         }
-        if ((size_t) t->ne[0] < conv_state_dim + n_heads*head_v_dim*head_v_dim) {
+        if ((size_t) t->ne[0] < conv_state_dim + ssm_state_dim) {
             continue;
         }
         for (int64_t r = 0; r < t->ne[1]; ++r) {

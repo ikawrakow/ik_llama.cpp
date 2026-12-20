@@ -798,6 +798,7 @@ result_timings server_slot::get_timings() const {
 
 const common_chat_msg& server_slot::update_chat_msg(bool is_partial, std::vector<common_chat_msg_diff>& diffs,
     bool filter_tool_calls) {
+    const bool muse = params.chat_parser_params.format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER;
     auto msg_prv_copy = chat_msg;
     common_chat_msg new_msg;
     try {
@@ -816,13 +817,13 @@ const common_chat_msg& server_slot::update_chat_msg(bool is_partial, std::vector
         new_msg.role    = "assistant";
         new_msg.content = generated_text;
     }
-    if (!new_msg.empty()) {
+    if (!new_msg.empty() || (muse && !is_partial)) {
         //new_msg.ensure_tool_call_ids_set(generated_tool_call_ids, gen_tool_call_id);
         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
         chat_msg = new_msg;
         std::vector<common_chat_msg_diff> all_diffs;
         try {
-            all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
+            all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg, !muse);
         } catch (const std::exception & e) {
             // compute_diffs() rejects non-append-only messages; don't terminate the server.
             LOG_WRN("%s: failed to compute chat message diffs: %s\n", __func__, e.what());
@@ -2188,6 +2189,43 @@ void server_context::kv_cache_clear() {
     clean_kv_cache = false;
 }
 
+void server_context::clear_caches_after_reload() {
+    // Everything below was computed with the previous weights; drop it so it
+    // cannot be reused after a hot-swap tensor reload.
+    kv_cache_clear();
+
+    for (server_slot & slot : slots) {
+        slot.cache_tokens.clear();
+        slot.n_past = 0;
+        slot.n_past_prompt = 0;
+        slot.n_discarded_prompt = 0;
+        slot.n_kept_prompt = 0;
+        slot.n_prompt_tokens_cache = 0;
+        clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
+        slot.server_cached_prompt.tokens.clear();
+        slot.server_cached_prompt.data.clear();
+        slot.checkpoint_pos = -1;
+        slot.do_checkpoint = false;
+        slot.do_rewind_chekpoint = false;
+        if (slot.ctx_sampling != nullptr) {
+            common_sampler_reset(slot.ctx_sampling);
+        }
+    }
+
+    if (prompt_cache) {
+        for (auto & state : prompt_cache->states) {
+            clear_checkpoints_and_spill(state.checkpoints);
+        }
+        prompt_cache->states.clear();
+    }
+
+    // The system prompt KV was cleared with the rest of the KV cache; re-evaluate
+    // it on the next update_slots() if one is configured.
+    if (!system_prompt.empty()) {
+        system_need_update = true;
+    }
+}
+
 static inline int server_decode(llama_context * ctx, const llama_batch & batch) {
 #if 0
     static int64_t tot_time = 0;
@@ -2729,6 +2767,7 @@ void server_context::send_final_response(server_slot& slot) {
     res->oaicompat = slot.params.oaicompat;
     res->oaicompat_cmpl_id = slot.params.oaicompat_cmpl_id;
     if (server_response_needs_chat_parse(slot.params.oaicompat)) {
+        res->oaicompat_chat_format = slot.params.chat_parser_params.format;
         res->oaicompat_msg = slot.update_chat_msg(false, res->oaicompat_msg_diffs);
     }
     res->oai_resp_id = slot.oai_resp_id;

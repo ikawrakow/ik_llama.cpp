@@ -378,3 +378,38 @@ ggml_tensor * delta_net::build_layer_attn_kda_nano_core(ggml_context * ctx0, ggm
     cb(out, "ssm_output", il);
     return out;
 }
+
+ggml_tensor * delta_net::build_gdp(ggml_context * ctx0, ggml_cgraph * gf, ggml_tensor * input,
+        int il, const llm_build_cb & cb) const {
+    const auto & hp = lctx.model.hparams;
+    const auto & layer = lctx.model.layers[il];
+    const auto & kv = lctx.kv_self;
+    const int heads = hp.ssm_dt_rank;
+    const int width = hp.ssm_d_inner / heads;
+    const int count = batch.n_tokens;
+    const int n_seqs = all_same_seq ? 1 : count;
+    auto [qkv, z] = build_kda_qkvz(lctx, ctx0, layer.wq, layer.wk, layer.wv, layer.wqkv_gate, nullptr,
+            input, il, cb, gf);
+    auto [beta, decay] = build_beta_gate(lctx, ctx0, nullptr, layer.ssm_beta, layer.ssm_alpha,
+            layer.ssm_dt, layer.ssm_a, hp.ssm_n_group, heads, n_seqs, input, il, cb, gf);
+    if (!all_same_seq) {
+        qkv = ggml_reshape_3d(ctx0, qkv, qkv->ne[0], 1, n_seqs);
+    }
+
+    const bool save = save_per_step_states && all_same_seq;
+    auto y = build_qkv(ctx0, kv.s_l[il], layer.ssm_conv1d, qkv, lctx.inp_s_seq_qnext, beta, decay,
+            hp.ssm_d_state, hp.ssm_n_group, width, heads, hp.ssm_d_conv,
+            state_slot(0), llm_build_context::llama_kv_qnext_state_slots(kv),
+            batch.pos && batch.pos[0] == 0, 1e-6f, 0, il, cb, gf,
+            save ? kv.ckpt.per_step_ssm[il].front() : nullptr,
+            save ? kv.ckpt.per_step_conv[il].front() : nullptr);
+
+    y = ggml_fused_mul_unary(ctx0, z, y, GGML_UNARY_OP_SILU);
+#if defined(GGML_USE_METAL) || defined(GGML_USE_VULKAN)
+    y = ggml_rms_norm(ctx0, ggml_reshape_2d(ctx0, y, width, heads * count), hp.f_norm_rms_eps);
+    y = ggml_mul(ctx0, ggml_reshape_2d(ctx0, y, hp.ssm_d_inner, count), layer.ssm_norm);
+#else
+    y = ggml_fused_grouped_rms_norm(ctx0, y, layer.ssm_norm, hp.f_norm_rms_eps, heads);
+#endif
+    return llm_build_context::llm_build_lora_mm(lctx, ctx0, layer.ssm_out, y);
+}

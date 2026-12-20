@@ -10,6 +10,22 @@ def out(line=""):
     print(line, end='\n')  # noqa
 
 
+def letter_case_tables():
+    out("const unicode_letter_case_block unicode_letter_case[] = {")
+    for first in range(0, 0x110000, 64):
+        lower = upper = 0
+        for i in range(64):
+            category = unicodedata.category(chr(first + i))
+            if category == "Ll":
+                lower |= 1 << i
+            elif category in ("Lu", "Lt"):
+                upper |= 1 << i
+        if lower or upper:
+            out(f"{{0x{first:06X}, 0x{lower:016X}ULL, 0x{upper:016X}ULL}},")
+    out("};")
+    out("const size_t unicode_letter_case_count = sizeof(unicode_letter_case) / sizeof(unicode_letter_case[0]);")
+
+
 def normalization_tables():
     out(f"// Canonical normalization tables: Unicode {unicodedata.unidata_version}.")
     combining = [(cpt, value) for cpt in range(0x110000)
@@ -243,3 +259,6 @@ for triple in ranges_nfd:
 out("};\n")
 
 normalization_tables()
+
+out()
+letter_case_tables()

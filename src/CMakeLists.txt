@@ -76,6 +76,7 @@ add_library(llama
             graphs/build_muse_glimmer.cpp
             graphs/build_ricursive.cpp
             graphs/build_mistral3.cpp
+            graphs/build_nemochonk.cpp
             graphs/build_deci.cpp
             graphs/build_baichuan.cpp
             graphs/build_xverse.cpp

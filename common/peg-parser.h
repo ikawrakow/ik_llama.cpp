@@ -146,6 +146,7 @@ enum common_peg_parse_flags {
     COMMON_PEG_PARSE_FLAG_NONE    = 0,
     COMMON_PEG_PARSE_FLAG_LENIENT = 1 << 0,
     COMMON_PEG_PARSE_FLAG_DEBUG   = 1 << 1,
+    COMMON_PEG_PARSE_FLAG_FINAL_INPUT = 1 << 2,
 };
 
 inline common_peg_parse_flags operator|(common_peg_parse_flags a, common_peg_parse_flags b) {

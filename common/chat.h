@@ -133,7 +133,8 @@ struct common_chat_msg_diff {
     common_chat_tool_call tool_call_delta;
 
     static std::vector<common_chat_msg_diff> compute_diffs(const common_chat_msg & msg_prv,
-                                                           const common_chat_msg & msg_new);
+                                                           const common_chat_msg & msg_new,
+                                                           bool reasoning_may_reclassify = true);
 
     bool operator==(const common_chat_msg_diff & other) const {
         return content_delta == other.content_delta && tool_call_index == other.tool_call_index &&
@@ -162,6 +163,7 @@ enum common_chat_format {
     COMMON_CHAT_FORMAT_PEG_GEMMA4,
     COMMON_CHAT_FORMAT_PEG_MINIMAX_M3,
     COMMON_CHAT_FORMAT_PEG_K2_HORIZON,
+    COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER,
 
     COMMON_CHAT_FORMAT_COUNT,  // Not a format, just the # formats
 };

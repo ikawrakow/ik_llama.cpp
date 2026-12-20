@@ -182,6 +182,9 @@ struct llama_hparams {
     // indexer_types metadata if present, else derived from the GLM-5.2 config rule at load time.
     std::array<bool, LLAMA_MAX_LAYERS> indexer_is_full = {};
 
+    uint32_t nemochonk_gdp_householder_count = 0;
+    float    nemochonk_squared_relu_tanh_clamp_scale = 0.0f;
+
     // openPangu-2.0 (mHC / Hyper-Connections + learned param sink)
     uint32_t mhc_num_stream    = 1;
     uint32_t mhc_recur_norm    = 0;
@@ -345,6 +348,7 @@ struct llama_hparams {
         if (this->n_head_arr    != other.n_head_arr)    return true;
         if (this->n_head_kv_arr != other.n_head_kv_arr) return true;
         if (this->n_ff_arr      != other.n_ff_arr)      return true;
+        if (this->nemochonk_gdp_householder_count != other.nemochonk_gdp_householder_count) return true;
 
         if (this->n_rel_attn_bkts    != other.n_rel_attn_bkts)    return true;
         if (this->n_layer_dense_lead != other.n_layer_dense_lead) return true;
@@ -395,6 +399,7 @@ struct llama_hparams {
         if (!is_float_close(this->f_embedding_scale,     other.f_embedding_scale,     EPSILON)) return true;
         if (!is_float_close(this->f_attention_scale,     other.f_attention_scale,     EPSILON)) return true;
         if (!is_float_close(this->f_attn_v_scale,        other.f_attn_v_scale,        EPSILON)) return true;
+        if (!is_float_close(this->nemochonk_squared_relu_tanh_clamp_scale, other.nemochonk_squared_relu_tanh_clamp_scale, EPSILON)) return true;
 
         return false;
     }
@@ -529,6 +534,9 @@ struct llama_hparams {
             return (n_shortconv_l_cache - 1) * n_embd;
         }
         if (use_qnext_state_layout) {
+            if (nemochonk_gdp_householder_count > 0) {
+                return n_embd_v_s_id(ssm_dt_rank);
+            }
             // qwen3next recurrent state packs:
             // 1) conv state: (d_conv - 1) * (2 * key_dim + value_dim)
             // 2) delta-net state: head_v_dim * head_v_dim * num_v_heads
@@ -544,8 +552,24 @@ struct llama_hparams {
         return ssm_d_state * ssm_d_inner;
     }
 
+    struct gdp_layout {
+        uint32_t q_width, k_width, v_width;
+        uint32_t conv_feature_width, ssm_width;
+    };
+
+    gdp_layout gdp_dims() const {
+        const uint32_t q = ssm_n_group * ssm_d_state;
+        const uint32_t k = q * nemochonk_gdp_householder_count;
+        const uint32_t v = ssm_d_inner * nemochonk_gdp_householder_count;
+        return {q, k, v, q + k + v, ssm_d_inner * ssm_d_state};
+    }
+
     std::pair<uint32_t, uint32_t> n_embd_v_s_dims(int nv) const {
         if (ssm_n_group <= 0 || nv < 1 || ssm_dt_rank < 1) return {0, 0};
+        if (nemochonk_gdp_householder_count > 0) {
+            const auto gdp = gdp_dims();
+            return {gdp.conv_feature_width, gdp.ssm_width};
+        }
         int num_v_heads = ssm_dt_rank;
         int num_k_heads = ssm_n_group;
         int gqa_ratio   = num_v_heads / num_k_heads;
