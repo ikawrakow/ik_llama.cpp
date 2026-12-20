@@ -331,6 +331,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
     }
 
     const bool multi_seq = lctx.cparams.n_seq_max > 1 && lctx.qsa_multi_active;
+    const bool use_fused = lctx.cparams.flash_attn && lctx.cparams.fused_idx_topk;
     bool cellwise = false;
     int32_t n_blocks = multi_seq ? GGML_PAD((n_kv/r + 1)*lctx.cparams.n_seq_max, 32) : (n_kv + r - 1)/r;
     if (multi_seq) {
@@ -367,7 +368,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
             inp->cell_blk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
             inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tokens);
             inp->cut_mask = inp->bias;
-            if (n_tokens >= r && lctx.cparams.fused_idx_topk && width < n_kv && top_k_cells % r == 0) {
+            if (n_tokens >= r && use_fused && width < n_kv && top_k_cells % r == 0) {
                 int nbmask = (n_blocks + 31)/32;
                 inp->blk_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, nbmask + r, n_tokens);
             }
@@ -375,7 +376,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
         inp->win_blocks = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_win);
         inp->win_cells  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, r*n_win);
         inp->win_pos    = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, GGML_MROPE_SECTIONS*n_win);
-        if (lctx.cparams.fused_idx_topk) {
+        if (use_fused) {
             inp->head_w = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens);
         }
         if (inp->cell_blk) cb(inp->cell_blk, "qsa_cell_blk", -1);
@@ -459,7 +460,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
         // key would lose another sequence's block when they fork inside a block.
         const int32_t n_top = cellwise ? std::min(r*n_blocks, top_k_cells) : std::min(n_blocks, top_k_cells/r);
         ggml_tensor * top = nullptr;
-        if (lctx.cparams.fused_idx_topk && n_top < n_blocks) {
+        if (use_fused && n_top < n_blocks) {
             // the fused scorer over blocks, with the block mask as its cut and group size 1
             top = ggml_indexer_topk(ctx0, pooled, q, inp->head_w, inp->pool_mask, nullptr,
                     GGML_UNARY_OP_RELU, n_top, 1, false, nullptr);
@@ -492,7 +493,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
     // top-k selects cells, not blocks: every cell carries its own block's pooled key, so the
     // causal mask can still drop cells inside a selected block. The op scores and sorts
     // internally, so the n_kv by n_tokens score matrix is never materialized.
-    if (lctx.cparams.fused_idx_topk) {
+    if (use_fused) {
         ggml_tensor * fused = ggml_indexer_topk(ctx0, pooled, q, inp->head_w, cut_mask, inp->cell_blk,
                 GGML_UNARY_OP_RELU, width, r, false, nullptr);
         fused->src[6] = inp->blk_mask;
