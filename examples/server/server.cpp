@@ -843,13 +843,11 @@ int main(int argc, char ** argv) {
                         if (n_processing_slots > 0) {
                             LOG_INFO("hotswap: skipping tensor reload, slots are processing", {{"processing", n_processing_slots}});
                         } else if (llama_reload_changed_tensors(ctx_server.ctx)) {
-                            // KV cache entries and cached prompts were computed with the
-                            // previous weights; drop them so they cannot be reused.
-                            ctx_server.kv_cache_clear();
-                            for (auto & slot : ctx_server.slots) {
-                                slot.cache_tokens.clear();
-                            }
-                            LOG_INFO("hotswap: tensors reloaded; KV cache and cached prompts cleared", {});
+                            // KV cache entries, cached prompts, context checkpoints and the
+                            // system prompt KV were computed with the previous weights; drop
+                            // them so they cannot be reused.
+                            ctx_server.clear_caches_after_reload();
+                            LOG_INFO("hotswap: tensors reloaded; KV cache, cached prompts and checkpoints cleared", {});
                         }
                     }
 
