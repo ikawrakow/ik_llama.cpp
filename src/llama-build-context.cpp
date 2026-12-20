@@ -2547,9 +2547,7 @@ llm_expert_gating_func_type   gating_op,
             case LLM_FFN_RELU_SQR:
                 up = llm_build_relu_sqr_input(ctx, lctx.model.hparams, up);
                 cb(up, "relu_inp_2", il);
-                par = ggml_relu(ctx, up);
-                cb(par, "ffn_moe_relu", il);
-                par = ggml_sqr(ctx, par);
+                par = ggml_fused_mul_unary(ctx, up, up, GGML_UNARY_OP_RELU);
                 cb(par, "ffn_moe_relu_sqr", il);
                 break;
             case LLM_FFN_SILU:
