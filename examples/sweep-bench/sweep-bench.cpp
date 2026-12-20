@@ -125,7 +125,7 @@ int main(int argc, char ** argv) {
     llama_context_params ctx_params = common_context_params_to_llama(params);
 
     llama_context * ctx = llama_init_from_model(model, ctx_params);
-    if (ctx == NULL) {
+    if (ctx == NULL && common_oom_recovery_enabled(params)) {
         // Retry with smaller batch sizes so the compute buffers need less GPU memory.
         for (int attempt = 0; attempt < 4 && ctx == NULL; ++attempt) {
             if (params.n_batch <= 1 && params.n_ubatch <= 1) {
@@ -157,7 +157,7 @@ int main(int argc, char ** argv) {
     const unsigned int n_vocab  = llama_n_vocab(model);
 
     // decode in batches of ctx_params.n_batch tokens
-    auto decode_helper = [](llama_context * ctx, llama_batch & batch, int32_t n_batch) {
+    auto decode_helper = [&](llama_context * ctx, llama_batch & batch, int32_t n_batch) {
         for (int32_t i = 0; i < (int32_t) batch.n_tokens; ) {
             int32_t n_tokens = std::min(n_batch, (int32_t) (batch.n_tokens - i));
 
@@ -172,7 +172,7 @@ int main(int argc, char ** argv) {
             };
 
             int ret = llama_decode(ctx, batch_view);
-            for (int attempt = 0; ret > 0 && attempt < 4; ++attempt) {
+            for (int attempt = 0; ret > 0 && attempt < 4 && common_oom_recovery_enabled(params); ++attempt) {
                 LOG_TEE("failed to decode the batch, n_batch = %d, ret = %d; retrying with smaller batch\n", n_batch, ret);
                 n_batch = std::max(1, n_batch / 2);
                 n_tokens = std::min(n_batch, (int32_t) (batch.n_tokens - i));

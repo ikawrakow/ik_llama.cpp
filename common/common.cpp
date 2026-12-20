@@ -4563,7 +4563,7 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
     auto cparams = common_context_params_to_llama(params);
 
     llama_context * lctx = llama_init_from_model(model, cparams);
-    if (lctx == NULL) {
+    if (lctx == NULL && common_oom_recovery_enabled(params)) {
         // Retry with smaller batch sizes so the compute buffers need less GPU memory.
         for (int attempt = 0; attempt < 4 && lctx == NULL; ++attempt) {
             if (params.n_batch <= 1 && params.n_ubatch <= 1) {
@@ -4862,6 +4862,15 @@ void common_check_v_cache_types(const llama_context_params & cparams) {
         (ggml_is_quantized(cparams.type_v_last)  && cparams.n_v_last  > 0)) {
         throw std::runtime_error("Quantized V cache cannot be used without flash attention");
     }
+}
+
+bool common_oom_recovery_enabled(const gpt_params & params) {
+#ifdef GGML_USE_CUDA
+    return ggml_backend_cuda_oom_recovery_enabled(params.cuda_params.empty() ? nullptr : params.cuda_params.c_str());
+#else
+    (void) params;
+    return false;
+#endif
 }
 
 struct llama_context_params common_context_params_to_llama(const gpt_params & params) {

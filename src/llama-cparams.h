@@ -60,6 +60,7 @@ struct llama_cparams {
     enum llama_moe_cache_policy moe_cache_policy = LLAMA_MOE_CACHE_POLICY_LRU;
     float moe_cache_cpu_share = 0.0f;
     bool mtp;
+    bool oom_recovery = false; // opt-in: halve n_ubatch/n_batch and retry on compute-buffer OOM (-cuda oom-recovery=1)
     int  worst_graph_tokens;
     int  dflash_query_capacity = 0; // internal DFlash query capacity override
 
