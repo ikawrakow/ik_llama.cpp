@@ -2184,6 +2184,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 clean_spaces = false;
                 if (tokenizer_pre == "inkling2") {
                     ignore_merges = true;
+                    special_bos_id = LLAMA_TOKEN_NULL;
                 }
             } else if (
                 tokenizer_pre == "tiny_aya") {
@@ -2431,7 +2432,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 LLAMA_LOG_WARN("%s: override '%s' to 'true' for Gemma4\n", __func__, kv(LLM_KV_TOKENIZER_ADD_BOS).c_str());
             }
 
-            if (tokenizer_pre == "inkling2") {
+            if (tokenizer_pre == "inkling2" &&
+                    (ml.get_arch() == LLM_ARCH_INKLING2_LOOP || special_bos_id == LLAMA_TOKEN_NULL)) {
                 special_bos_id = LLAMA_TOKEN_NULL;
                 add_bos = false;
             }

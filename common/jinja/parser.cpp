@@ -85,6 +85,25 @@ private:
         return peek().t == token::identifier && peek().value == name;
     }
 
+    bool is_test_argument() const {
+        switch (peek().t) {
+            case token::identifier:
+                for (const char * word : {"and", "or", "if", "else", "in", "not", "is"}) {
+                    if (peek().value == word) {
+                        return false;
+                    }
+                }
+                return true;
+            case token::numeric_literal:
+            case token::string_literal:
+            case token::open_square_bracket:
+            case token::open_curly_bracket:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     bool is_statement(const std::vector<std::string> & names) const {
         if (peek(0).t != token::open_statement || peek(1).t != token::identifier) {
             return false;
@@ -429,8 +448,13 @@ private:
             bool negate = false;
             if (is_identifier("not")) { ++current; negate = true; }
             auto test_id = parse_primary_expression();
-            // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else if (is_test_argument()) {
+                statements args;
+                args.push_back(parse_call_member_expression());
+                test_id = mk_stmt<call_expression>(start_pos, std::move(test_id), std::move(args));
+            }
             operand = mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }
         return operand;

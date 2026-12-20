@@ -547,8 +547,13 @@ const func_builtins & global_builtins() {
         }},
         {"test_is_sameas", [](const func_args & args) -> value {
             // Check if an object points to the same memory address as another object
-            (void)args;
-            throw not_implemented_exception("sameas test not implemented");
+            args.ensure_count(2, 2);
+            value a = args.get_pos(0);
+            value b = args.get_pos(1);
+            bool res = a == b ||
+                (is_val<value_bool>(a) && is_val<value_bool>(b) && a->as_bool() == b->as_bool()) ||
+                (is_val<value_none>(a) && is_val<value_none>(b));
+            return mk_val<value_bool>(res);
         }},
         {"test_is_escaped", [](const func_args & args) -> value {
             (void)args;
