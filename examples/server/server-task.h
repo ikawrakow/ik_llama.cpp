@@ -95,6 +95,8 @@ struct server_task {
     struct slot_params params;
     server_tokens tokens;
 
+    std::vector<float> lora;
+
     server_task_type type;
     json data;
 
@@ -425,6 +427,9 @@ struct server_prompt {
 
     std::list<server_prompt_checkpoint> checkpoints;
 
+    // LoRA scales the state was computed with
+    std::vector<float> lora;
+
     size_t size() const;
 
     int n_tokens() const {
@@ -438,7 +443,8 @@ struct server_prompt {
             n_discarded_prompt,
             think_tokens,
             data,
-            checkpoints
+            checkpoints,
+            lora
         };
     }
 
@@ -479,7 +485,7 @@ struct server_prompt_cache {
 
     server_prompt* alloc(const server_prompt& prompt, size_t state_size);
 
-    bool load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction, bool use_lcp = false);
+    bool load(server_prompt& prompt, const server_tokens& tokens_new, const std::vector<float>& lora, llama_context* ctx, int32_t id_slot, float min_reusable_fraction, bool use_lcp = false);
 
     void update();
 };

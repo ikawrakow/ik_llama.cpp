@@ -6,6 +6,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -117,9 +118,13 @@ struct server_slot {
 
     server_prompt server_cached_prompt;
 
+    // LoRA scales of the current task and of the slot's KV cache
+    std::vector<float> lora;
+    int32_t lora_n_wait = 0; // iterations waited for its LoRA scales to be applied
+
     void prompt_save(server_prompt_cache& prompt_cache) const;
 
-    void prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, float min_reusable_fraction, bool use_lcp = false);
+    void prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, const std::vector<float>& lora, float min_reusable_fraction, bool use_lcp = false);
 
     llama_pos checkpoint_pos = -1;
     bool do_checkpoint = false;
@@ -246,6 +251,11 @@ struct server_context {
     std::vector<llama_lora_adapter_container> lora_adapters;
     std::vector<control_vector_container> control_vectors;
 
+    std::vector<float> lora_applied;   // LoRA scales currently set on ctx
+    int32_t lora_n_held = 0;           // iterations since lora_applied was last changed
+    std::vector<float> system_lora;    // LoRA scales the system prompt KV was computed with
+    std::map<std::string, std::vector<float>> lora_aliases; // --lora-alias: model name -> LoRA scales
+
     std::vector<std::string> vocab_pieces;
     size_t max_piece_len = 0;
 
@@ -307,6 +317,15 @@ struct server_context {
     void copy_data_to_cached_prompt(const server_tokens& tokens, server_slot& slot);
 
     server_slot* get_available_slot(const server_task& task);
+
+    bool parse_lora_request(const json& data, std::vector<float>& scales, std::string& error) const;
+
+    void apply_lora(const std::vector<float>& scales);
+
+    void select_batch_lora();
+    std::vector<float> lora_batch;
+
+    void slot_clear_cache(server_slot& slot);
 
     int32_t populate_vocab_pieces();
 

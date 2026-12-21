@@ -1466,6 +1466,20 @@ int main(int argc, char ** argv) {
              }},
             {"models", json::array({codex_model})},
         };
+        // --lora-alias names: the same base model with other LoRA adapters
+        for (const auto & alias : params.lora_aliases) {
+            if (alias.first == params.model_alias) {
+                continue;
+            }
+            models["data"].push_back({
+                {"id",       alias.first},
+                {"object",   "model"},
+                {"created",  std::time(0)},
+                {"owned_by", "llamacpp"},
+                {"meta",     model_meta},
+                {"max_model_len", params.n_ctx},
+            });
+        }
 
         res.set_content(models.dump(), "application/json; charset=utf-8");
     };
@@ -1793,20 +1807,18 @@ int main(int argc, char ** argv) {
 
     const auto handle_lora_adapters_apply = [&](const httplib::Request & req, httplib::Response & res) {
         log_prompt(ctx_server.params_base, json::parse(req.body));
-        const std::vector<json> body = json::parse(req.body);
-        int max_idx = ctx_server.lora_adapters.size();
-
-        // clear existing value
-        for (auto & la : ctx_server.lora_adapters) {
-            la.scale = 0.0f;
+        const json body = json::parse(req.body);
+        if (!body.is_array()) {
+            throw std::runtime_error("expected an array of {\"id\": int, \"scale\": float}");
         }
+        const int max_idx = ctx_server.lora_adapters.size();
 
-        // set value
-        for (auto entry : body) {
+        json scales = json::array();
+        for (const auto & entry : body) {
             int id      = entry.at("id");
             float scale = entry.at("scale");
             if (0 <= id && id < max_idx) {
-                ctx_server.lora_adapters[id].scale = scale;
+                scales.push_back({ {"id", id}, {"scale", scale} });
             } else {
                 throw std::runtime_error("invalid adapter id");
             }
@@ -1815,6 +1827,7 @@ int main(int argc, char ** argv) {
         server_task task;
         task.type = SERVER_TASK_TYPE_SET_LORA;
         task.id = ctx_server.queue_tasks.get_new_id();
+        task.data = json{ {"lora", scales} };
         const int id_task = task.id;
         ctx_server.queue_results.add_waiting_task_id(id_task);
         ctx_server.queue_tasks.post(std::move(task));
