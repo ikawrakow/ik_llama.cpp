@@ -2849,7 +2849,7 @@ static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backen
     ggml_backend_tensor_copy_async(dst_backend, dst_backend, &src, &dst);
 }
 
-bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data ckpt_type, int step, uint32_t slot) {
+bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched, ggml_backend_t backend_cpu, llama_ckpt_data ckpt_type, int step, uint32_t slot) {
     auto & ckpt = llama_get_ckpt(ckpt_type);
     if (ckpt.per_step_ssm.empty() || ckpt.per_step_max_allocated <= 1 ||
             step < 0 || step >= ckpt.per_step_max_allocated - 1) {
@@ -2934,7 +2934,8 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
 
     size_t host_bytes = 0;
     for (const auto & c : host_copies) host_bytes += c.bytes;
-    if (host_bytes >= (1u << 20) && ggml_parallel_host_copy(host_copies.data(), (int) host_copies.size())) {
+    // the CPU backend holds the thread count and affinity of this context's last graph
+    if (host_bytes >= (1u << 20) && ggml_backend_cpu_parallel_host_copy(backend_cpu, host_copies.data(), (int) host_copies.size())) {
         host_copies.clear();
     }
     for (const auto & c : host_copies) {
@@ -12756,7 +12757,7 @@ enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
                 }
                 return LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED;
             }
-            if (seq_id < 0 || !kv.per_step_restore(ctx->sched, ckpt_type, accepted_step, (uint32_t) seq_id)) {
+            if (seq_id < 0 || !kv.per_step_restore(ctx->sched, ctx->backend_cpu, ckpt_type, accepted_step, (uint32_t) seq_id)) {
                 return LLAMA_SPEC_CKPT_RESTORE_FAILED;
             }
             const llama_pos accepted_pos = n_past + accepted_step;
