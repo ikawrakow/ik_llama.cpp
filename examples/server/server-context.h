@@ -45,6 +45,7 @@ struct server_slot {
     int32_t n_ctx = 0;  // context size per slot
     int32_t n_past = 0;
     int32_t n_past_prompt = 0;
+    int32_t n_past_lcp = -1;
     int32_t n_decoded = 0;
     int32_t n_remaining = -1;
     int32_t n_discarded_prompt = 0;
@@ -118,10 +119,11 @@ struct server_slot {
 
     void prompt_save(server_prompt_cache& prompt_cache) const;
 
-    void prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, float min_reusable_fraction);
+    void prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, float min_reusable_fraction, bool use_lcp = false);
 
     llama_pos checkpoint_pos = -1;
     bool do_checkpoint = false;
+    bool do_checkpoint_lcp = false;
     bool do_rewind_chekpoint = false;
     bool image_just_processed = false;
 
