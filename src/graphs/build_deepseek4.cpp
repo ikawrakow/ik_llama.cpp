@@ -1417,11 +1417,10 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
 
     if (hparams.n_swa > 0 && !raw_compacted) {
         constexpr int k_fa_chunk = 256;
-        int n_swa = hparams.n_swa;
-        int ntokens = std::max(k_fa_chunk, int(q->ne[2]));
-        int nton = k_fa_chunk*((ntokens + n_swa + k_fa_chunk - 1)/k_fa_chunk);
-        int first = raw_k->ne[2] - nton;
-        if (first > 0) {
+        const auto view = llama_swa_calc_window_view(raw_k->ne[2], q->ne[2], hparams.n_swa, k_fa_chunk);
+        if (view.engaged) {
+            const int64_t first = view.win_off;
+            const int64_t nton = view.w_view;
             raw_k = ggml_view_4d(ctx0, raw_k, raw_k->ne[0], raw_k->ne[1], nton, raw_k->ne[3],
                     raw_k->nb[1], raw_k->nb[2], raw_k->nb[3], raw_k->nb[2]*first);
             raw_mask = ggml_view_4d(ctx0, raw_mask, nton, raw_mask->ne[1], raw_mask->ne[2], raw_mask->ne[3],
