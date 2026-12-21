@@ -18,16 +18,21 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
         if (!cache_only && n_kv > top_k) {
             q = llm_build_norm(ctx0, x, hparams, layer.indexer_q_norm, layer.indexer_q_norm_b, LLM_NORM, cb, il);
             q = llm_build_lora_mm(lctx, ctx0, layer.indexer_q_proj, q);
+            cb(q, "dsa_indexer_q", il);
             q = ggml_reshape_3d(ctx0, q, hparams.indexer_head_size, hparams.indexer_n_head, n_tokens);
             cb(q, "dsa_indexer_q", il);
         }
         auto k = llm_build_lora_mm(lctx, ctx0, layer.indexer_k_proj, x);
+        cb(k, "dsa_indexer_k", il);
         k = llm_build_norm(ctx0, k, hparams, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, cb, il);
         cb(k, "dsa_indexer_k", il);
         auto ids = build_dsa_top_k(gf, il, x, q, k, causal, top_k);
+        if (ids) cb(ids, "dsa_topk", il);
         if (store_only) {
             auto key = llm_build_lora_mm(lctx, ctx0, layer.wk, x);
+            cb(key, "store_key", il);
             auto value = llm_build_lora_mm(lctx, ctx0, layer.wv, x);
+            cb(value, "store_val", il);
             key = ggml_reshape_3d(ctx0, key, hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_tokens);
             if (cparams.k_cache_hadamard) {
                 if (int size = model.hadamard_size_k(il); size > 0) {
@@ -57,8 +62,11 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
         auto shortcut = llm_build_norm(ctx0, input, hparams,
                 layer.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, cb, il);
         auto logits = llm_build_lora_mm(lctx, ctx0, layer.ffn_gate_inp, shortcut, GGML_PREC_F32);
+        cb(logits, "ffn_logits", il);
         auto latent = llm_build_lora_mm(lctx, ctx0, layer.ffn_latent_down, shortcut);
         cb(latent, "ffn_moe_latent_down", il);
+        ggml_build_forward_expand(gf, logits);
+        ggml_build_forward_expand(gf, latent);
         auto routed = llm_build_moe_ffn(ctx0, lctx, latent, nullptr,
                 layer.ffn_up_exps, nullptr, layer.ffn_down_exps, layer.ffn_exp_probs_b,
                 n_expert, hparams.n_expert_used_arr[il], LLM_FFN_RELU_SQR,

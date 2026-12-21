@@ -5324,7 +5324,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             }
             break;
         case GGML_OP_SOFTCAP:
-            ggml_cuda_op_softcap(ctx, dst);
+            if (fusion && i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i+1]->op == GGML_OP_FUSED_MUL_UNARY &&
+                cgraph->nodes[i+1]->src[0] == dst &&
+                cgraph->nodes[i+1]->src[1] == dst) {
+                ggml_cuda_op_softcap_relu(ctx, cgraph->nodes[i+1]);
+                ++i;
+            } else {
+                ggml_cuda_op_softcap(ctx, dst);
+            }
             break;
         case GGML_OP_SQR:
             ggml_cuda_op_sqr(ctx, dst);
