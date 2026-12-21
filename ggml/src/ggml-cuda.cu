@@ -5784,7 +5784,11 @@ static inline const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
         mix((uint64_t) node->op);
         mix((uint64_t) node->type);
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            mix(node->src[j] ? 1ull : 0ull);
+            const ggml_tensor * src = node->src[j];
+            mix(src ? 1ull : 0ull);
+            if (src && src->buffer && ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                mix((uint64_t) (uintptr_t) src->data);
+            }
         }
     }
     return (const void *) (uintptr_t) h;
