@@ -2197,6 +2197,116 @@ inline void ggml_sycl_op_bin_bcast(ggml_backend_sycl_context & ctx, const ggml_t
     }
 }
 
+template<typename src_t, typename idx_t, typename dst_t>
+static void k_set_rows(const src_t * __restrict__ src0, const idx_t * __restrict__ src1,
+                       dst_t * __restrict__ dst,
+                       const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+                       const int64_t ne11, const int64_t ne12,
+                       const int64_t s01, const int64_t s02, const int64_t s03,
+                       const int64_t s10, const int64_t s11, const int64_t s12,
+                       const int64_t s1, const int64_t s2, const int64_t s3,
+                       const int64_t ne_total, const sycl::nd_item<1> & item_ct1) {
+    const int64_t i = item_ct1.get_global_id(0);
+    if (i >= ne_total) {
+        return;
+    }
+
+    const int64_t i03 = i / (ne00 * ne01 * ne02);
+    const int64_t i02 = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
+    const int64_t i01 = (i - i03 * ne00 * ne01 * ne02 - i02 * ne00 * ne01) / ne00;
+    const int64_t i00 = i - i03 * ne00 * ne01 * ne02 - i02 * ne00 * ne01 - i01 * ne00;
+
+    const int64_t i12 = i03 % ne12;
+    const int64_t i11 = i02 % ne11;
+    const int64_t i10 = i01;
+
+    const int64_t dst_row = *(src1 + i10 * s10 + i11 * s11 + i12 * s12);
+
+    const src_t * src0_row = src0 + i01 * s01 + i02 * s02 + i03 * s03;
+    dst_t * dst_row_ptr    = dst + dst_row * s1 + i02 * s2 + i03 * s3;
+
+    dst_row_ptr[i00] = static_cast<dst_t>(src0_row[i00]);
+}
+
+template<typename src_t, typename idx_t, typename dst_t>
+static void set_rows_sycl(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                          const src_t * src0_dd, const idx_t * src1_dd, dst_t * dst_dd,
+                          const queue_ptr & stream) {
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int64_t ne_total = ne00 * ne01 * ne02 * ne03;
+    const int64_t s01 = nb01 / sizeof(src_t);
+    const int64_t s02 = nb02 / sizeof(src_t);
+    const int64_t s03 = nb03 / sizeof(src_t);
+    const int64_t s10 = nb10 / sizeof(idx_t);
+    const int64_t s11 = nb11 / sizeof(idx_t);
+    const int64_t s12 = nb12 / sizeof(idx_t);
+    const int64_t s1  = nb1 / sizeof(dst_t);
+    const int64_t s2  = nb2 / sizeof(dst_t);
+    const int64_t s3  = nb3 / sizeof(dst_t);
+
+    constexpr int block_size = 256;
+    const int64_t num_blocks = (ne_total + block_size - 1) / block_size;
+
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(num_blocks * block_size), sycl::range<1>(block_size)),
+        [=](sycl::nd_item<1> item_ct1) {
+            k_set_rows(src0_dd, src1_dd, dst_dd,
+                       ne00, ne01, ne02, ne03, ne11, ne12,
+                       s01, s02, s03, s10, s11, s12, s1, s2, s3, ne_total, item_ct1);
+        });
+
+    (void) src0;
+    (void) src1;
+    (void) dst;
+}
+
+static void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                  const ggml_tensor * src1, ggml_tensor * dst,
+                                  const float * src0_d, const float * src1_d,
+                                  float * dst_d, const queue_ptr & stream) {
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src1->type == GGML_TYPE_I32 || src1->type == GGML_TYPE_I64);
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_F16);
+
+    const bool src_is_f16 = src0->type == GGML_TYPE_F16;
+    const bool idx_is_i64 = src1->type == GGML_TYPE_I64;
+    const bool dst_is_f16 = dst->type  == GGML_TYPE_F16;
+
+    if (src_is_f16) {
+        const sycl::half * s0 = (const sycl::half *) src0_d;
+        if (dst_is_f16) {
+            sycl::half * d = (sycl::half *) dst_d;
+            if (idx_is_i64) {
+                set_rows_sycl(src0, src1, dst, s0, (const int64_t *) src1_d, d, stream);
+            } else {
+                set_rows_sycl(src0, src1, dst, s0, (const int32_t *) src1_d, d, stream);
+            }
+        } else {
+            if (idx_is_i64) {
+                set_rows_sycl(src0, src1, dst, s0, (const int64_t *) src1_d, dst_d, stream);
+            } else {
+                set_rows_sycl(src0, src1, dst, s0, (const int32_t *) src1_d, dst_d, stream);
+            }
+        }
+    } else {
+        if (dst_is_f16) {
+            sycl::half * d = (sycl::half *) dst_d;
+            if (idx_is_i64) {
+                set_rows_sycl(src0, src1, dst, src0_d, (const int64_t *) src1_d, d, stream);
+            } else {
+                set_rows_sycl(src0, src1, dst, src0_d, (const int32_t *) src1_d, d, stream);
+            }
+        } else {
+            if (idx_is_i64) {
+                set_rows_sycl(src0, src1, dst, src0_d, (const int64_t *) src1_d, dst_d, stream);
+            } else {
+                set_rows_sycl(src0, src1, dst, src0_d, (const int32_t *) src1_d, dst_d, stream);
+            }
+        }
+    }
+}
+
 static void ggml_sycl_op_repeat(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                 const ggml_tensor *src1, ggml_tensor *dst,
                                 const float *src0_d, const float *src1_d,
@@ -3211,6 +3321,12 @@ static void ggml_sycl_get_rows(ggml_backend_sycl_context & ctx, const ggml_tenso
     GGML_SYCL_DEBUG("call %s done\n", __func__);
 }
 
+static void ggml_sycl_set_rows(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_SYCL_DEBUG("call %s\n", __func__);
+    ggml_sycl_op_flatten(ctx, src0, src1, dst, ggml_sycl_op_set_rows);
+    GGML_SYCL_DEBUG("call %s done\n", __func__);
+}
+
 static void ggml_sycl_add(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_SYCL_DEBUG("call %s\n", __func__);
     ggml_sycl_op_flatten(ctx, src0, src1, dst, ggml_sycl_op_add);
@@ -3580,9 +3696,13 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
         && src0->ne[0] % GGML_SYCL_DMMV_X == 0 && src1->ne[1] == 1;
 
+    // the mmvq kernels hang the GPU on Xe2 (Arc B-series); fall back to the
+    // oneMKL path, which is slower but completes
+    const bool mmvq_broken = ggml_sycl_info().devices[ctx.device].cc >= 2000;
     bool use_mul_mat_vec_q =  ggml_is_quantized(src0->type)
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
+        && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE
+        && !mmvq_broken;
 
     bool use_mul_mat_q =  ggml_sycl_supports_mmq(src0->type)
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
@@ -3990,6 +4110,9 @@ bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct ggml_tens
             break;
         case GGML_OP_GET_ROWS:
             func = ggml_sycl_get_rows;
+            break;
+        case GGML_OP_SET_ROWS:
+            func = ggml_sycl_set_rows;
             break;
         case GGML_OP_DUP:
             func = ggml_sycl_dup;
@@ -5168,6 +5291,17 @@ GGML_CALL static bool ggml_backend_sycl_supports_op(ggml_backend_t backend, cons
                         return false;
                 }
             } break;
+        case GGML_OP_SET_ROWS:
+            {
+                const ggml_type src0_type = op->src[0]->type;
+                const ggml_type src1_type = op->src[1]->type;
+                const ggml_type dst_type  = op->type;
+                if (src1_type != GGML_TYPE_I32 && src1_type != GGML_TYPE_I64) {
+                    return false;
+                }
+                return (src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_F16)
+                    && (dst_type  == GGML_TYPE_F32 || dst_type  == GGML_TYPE_F16);
+            } break;
         case GGML_OP_CPY:
             {
                 ggml_type src0_type = op->src[0]->type;
@@ -5202,6 +5336,20 @@ GGML_CALL static bool ggml_backend_sycl_supports_op(ggml_backend_t backend, cons
                 return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && src0_type != GGML_TYPE_I32 && src0_type != GGML_TYPE_I16 && dim == 2;
             } break;
         case GGML_OP_DUP:
+        case GGML_OP_CONT:
+            {
+                // both are implemented as a copy, so only the type pairs
+                // ggml_sycl_cpy handles can run on the sycl backend
+                switch (op->src[0]->type) {
+                    case GGML_TYPE_F32:
+                    case GGML_TYPE_F16:
+                    case GGML_TYPE_I32:
+                    case GGML_TYPE_I16:
+                        return true;
+                    default:
+                        return false;
+                }
+            } break;
         case GGML_OP_NONE:
         case GGML_OP_RESHAPE:
         case GGML_OP_REPEAT:
@@ -5216,7 +5364,6 @@ GGML_CALL static bool ggml_backend_sycl_supports_op(ggml_backend_t backend, cons
         case GGML_OP_SCALE:
         case GGML_OP_SQR:
         case GGML_OP_CLAMP:
-        case GGML_OP_CONT:
         case GGML_OP_DIAG_MASK_INF:
         case GGML_OP_SOFT_MAX:
             return true;
