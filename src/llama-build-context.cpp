@@ -1916,7 +1916,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
                 // exactly this, and two passes cost 2x the bandwidth on prefill
                 cur = llm_build_relu_sqr_input(ctx, lctx.model.hparams, cur);
                 cb(cur, "relu_inp_1", il);
-                cur = ggml_fused_mul_unary(ctx, cur, cur, GGML_UNARY_OP_RELU);
+                cur = ggml_fused_mul_unary_inplace(ctx, cur, cur, GGML_UNARY_OP_RELU);
                 cb(cur, "ffn_relu_sqr", il);
             } break;
         case LLM_FFN_SWIGLU:
@@ -2582,7 +2582,7 @@ llm_expert_gating_func_type   gating_op,
             case LLM_FFN_RELU_SQR:
                 up = llm_build_relu_sqr_input(ctx, lctx.model.hparams, up);
                 cb(up, "relu_inp_2", il);
-                par = ggml_fused_mul_unary(ctx, up, up, GGML_UNARY_OP_RELU);
+                par = ggml_fused_mul_unary_inplace(ctx, up, up, GGML_UNARY_OP_RELU);
                 cb(par, "ffn_moe_relu_sqr", il);
                 break;
             case LLM_FFN_SILU:
