@@ -5313,7 +5313,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
 
         const int ret = server_decode(ctx, batch_view);
         if (ret != 0) {
-            if (n_batch == 1 || ret < 0 || !common_oom_recovery_enabled(params_base)) {
+            if (n_batch == 1 || ret < 0) {
                 int user_cancel = -3;
                 if (ret == user_cancel) {
                     LLAMA_LOG_INFO("Decode process is canceled by user.\n");
