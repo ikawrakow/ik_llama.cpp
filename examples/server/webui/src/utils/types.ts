@@ -99,6 +99,7 @@ export type APIMessageContentPart =
 export type APIMessage = {
   role: Message['role'];
   content: string | APIMessageContentPart[];
+  reasoning_content?: string;
 };
 
 export interface Conversation {

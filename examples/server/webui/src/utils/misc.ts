@@ -187,6 +187,28 @@ export function filterThoughtFromMsgs(messages: APIMessage[]) {
   });
 }
 
+/**
+ * the webui stores reasoning inline as <think>...</think>; when thoughts are kept
+ * in the request, send them as reasoning_content so the server applies the chat
+ * template's own reasoning markers instead of a literal <think> in the content
+ */
+export function moveThoughtToReasoningContent(messages: APIMessage[]) {
+  return messages.map((msg) => {
+    if (msg.role !== 'assistant' || typeof msg.content !== 'string') {
+      return msg;
+    }
+    const m = msg.content.match(/^\s*<think>([\s\S]*?)(?:<\/think>([\s\S]*))?$/);
+    if (!m) {
+      return msg;
+    }
+    return {
+      role: msg.role,
+      content: m[2] ?? '',
+      reasoning_content: m[1],
+    } as APIMessage;
+  });
+}
+
 export function classNames(classes: Record<string, boolean>): string {
   return Object.entries(classes)
     .filter(([_, value]) => value)
