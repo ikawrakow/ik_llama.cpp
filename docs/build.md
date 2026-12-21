@@ -1,5 +1,115 @@
 # Build ik_llama.cpp locally
 
+## Qwen4 CPU image on k3s
+
+The published `ghcr.io/ikawrakow/ik-llama-cpp:cpu-server` image supports
+Linux amd64 and is built with `GGML_NATIVE=OFF` for portability. However,
+build 5325 (revision `64958a55`) cannot load the GGUF below: it reports
+`unknown pre-tokenizer type: 'qwen4'`. Architecture recognition alone is
+not enough to establish model compatibility.
+
+`docker/qwen4-cpu.k8s.yaml` deploys Qwen4-35B-A3B Q4_K_M on `mckube01`.
+It uses a locally built CPU image from upstream revision
+`cbccaf356e139553a06ad11f0ff22e77378ab524`, which includes the required
+tokenizer support. `.devops/llama-server-zen2.Dockerfile` targets the
+Threadripper PRO 3955WX's Zen 2 instruction set explicitly: AVX2, not
+AVX-512. To reproduce the image from the repository root:
+
+```powershell
+git fetch origin main
+$source = Join-Path $env:TEMP "ik-llama-qwen4-cbccaf356e13"
+New-Item -ItemType Directory -Path $source -Force
+git archive --format=tar --output="$source\source.tar" cbccaf356e139553a06ad11f0ff22e77378ab524
+tar -xf "$source\source.tar" -C $source
+Remove-Item -LiteralPath "$source\source.tar"
+docker build --platform linux/amd64 --build-arg SOURCE_REVISION=cbccaf356e139553a06ad11f0ff22e77378ab524 -f .devops\llama-server-zen2.Dockerfile -t ik-llama-server:qwen4-cbccaf356e13 $source
+docker save -o ik-llama-server-qwen4.tar ik-llama-server:qwen4-cbccaf356e13
+```
+
+Transfer the archive to `mckube01` and run
+`sudo k3s ctr images import ik-llama-server-qwen4.tar` there before applying
+the manifest. `imagePullPolicy: Never` requires the image on this specific
+node. This is a manual bootstrap, not a GitOps-managed image release.
+For GitOps, publish through the approved CI/private-registry flow and replace
+both container image references with the published digest and an appropriate
+pull policy. Retain the existing model PVC when adopting the resources.
+
+The manifest pins the model revision, verifies the downloaded GGUF's
+SHA-256 checksum, and retains it on a 50 GiB local-path PVC.
+The GGUF download is approximately 33.6 GiB; allow additional space for
+container images and other workloads.
+
+The target VM needs at least 64 GiB RAM for this configuration, with enough
+unreserved capacity for a 40 GiB memory request and four CPU cores. The
+server has a 48 GiB memory limit, four threads, one inference slot, and an
+8192-token context. Its CPU allocation is based on the VM's eight vCPUs,
+not the physical host's 16 cores. Benchmark before increasing concurrency
+or context length.
+
+With an approved Kubernetes context selected, apply the manifest from the
+repository root:
+
+```powershell
+kubectl apply -f docker\qwen4-cpu.k8s.yaml
+kubectl -n llm logs deployment/qwen4-cpu -c download-model -f
+kubectl -n llm rollout status deployment/qwen4-cpu --timeout=20m
+```
+
+The model download can take longer than the rollout timeout. A completed
+model is reused on subsequent starts after checksum verification.
+Local-path storage is tied to the selected node; do not delete the PVC
+unless removing the downloaded model is intended.
+
+The private service is `http://qwen4-cpu.llm.svc.cluster.local:8080`,
+with OpenAI-compatible endpoints under `/v1`. For workstation access:
+
+```powershell
+kubectl -n llm port-forward service/qwen4-cpu 8080:8080
+```
+
+This deployment serves text chat; no vision projector is downloaded.
+There is no public ingress or API authentication. Do not expose it outside
+the trusted cluster without adding appropriate access controls.
+
+### CUDA and CPU hybrid test
+
+The same Dockerfile can build a CUDA-enabled server while retaining the
+Zen 2 CPU kernels. From the repository root, with `$source` populated as
+above:
+
+```powershell
+docker build --platform linux/amd64 --build-arg BUILD_IMAGE=nvidia/cuda:12.6.3-devel-ubuntu24.04 --build-arg RUNTIME_IMAGE=nvidia/cuda:12.6.3-runtime-ubuntu24.04 --build-arg ENABLE_CUDA=ON --build-arg SOURCE_REVISION=cbccaf356e139553a06ad11f0ff22e77378ab524 -f .devops\llama-server-zen2.Dockerfile -t ik-llama-server:qwen4-cuda12-cbccaf356e13 $source
+docker save -o ik-llama-server-qwen4-cuda.tar ik-llama-server:qwen4-cuda12-cbccaf356e13
+```
+
+The default CUDA architectures are SM 75 and SM 86, matching the Quadro
+RTX 4000 and GeForce RTX 3060 Ti on the target VM. Each GPU has 8 GiB
+VRAM, so this is a hybrid configuration, not a fully GPU-resident model.
+CUDA builds use the upstream `docker/nvfatbin.lds` linker script and LLD
+to keep large CUDA fatbins from causing x86-64 relocation overflows.
+BuildKit retains the CMake build directory between builds.
+After importing the image on the node, record the current CPU deployment
+revision and apply the strategic-merge test patch:
+
+```powershell
+kubectl -n llm rollout history deployment/qwen4-cpu
+kubectl -n llm patch deployment qwen4-cpu --type=strategic --patch-file docker\qwen4-cuda-test.patch.yaml
+kubectl -n llm rollout status deployment/qwen4-cpu --timeout=20m
+```
+
+The test requests both GPUs through the NVIDIA runtime, keeps MoE expert
+weights on the CPU using a tensor override, and distributes offloaded
+layers across the GPUs. The large Qwen4 n-gram embedding remains in the
+loader's CPU input context. CPU threads, model, context size, and service
+address stay unchanged. Applying the patch restarts the single server;
+do not run a second copy alongside it with the existing RAM allocation.
+
+To restore the CPU pod template, undo to the recorded CPU revision with
+`kubectl -n llm rollout undo deployment/qwen4-cpu --to-revision=<CPU_REVISION>`.
+This also removes the GPU reservation and NVIDIA runtime selection.
+Keep this manual test separate from the eventual CI/private-registry and
+GitOps migration.
+
 `ik_llama.cpp` requires has a very minimal set of dependencies: `cmake`, a functional C++-17 compiler, and, if building with Nvidia GPU support, the CUDA toolkit. All these are available from the system package manager on Linux. If you are building on Windows and are worried about messing up your main OS, you may consider building in a virtual machine (VM). In that case, make sure you can copy files between the host OS and the VM.  
 
 **To get the Code:**

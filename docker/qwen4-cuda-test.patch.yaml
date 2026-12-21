@@ -1,0 +1,42 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen4-cpu
+  namespace: llm
+spec:
+  template:
+    spec:
+      runtimeClassName: nvidia
+      containers:
+        - name: server
+          image: docker.io/library/ik-llama-server:qwen4-cuda12-cbccaf356e13
+          imagePullPolicy: Never
+          args:
+            - "-m"
+            - /models/Qwen4-35B-A3B-Q4_K_M.gguf
+            - "-ngl"
+            - "99"
+            - "-sm"
+            - layer
+            - "-ts"
+            - "1,1"
+            - "-ot"
+            - 'blk\.[0-9]+\.ffn_.*_exps=CPU'
+            - "-t"
+            - "4"
+            - "-tb"
+            - "4"
+            - "-c"
+            - "8192"
+            - "--parallel"
+            - "1"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8080"
+            - "--jinja"
+          resources:
+            requests:
+              nvidia.com/gpu: "2"
+            limits:
+              nvidia.com/gpu: "2"

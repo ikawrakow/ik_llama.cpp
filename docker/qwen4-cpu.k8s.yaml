@@ -1,0 +1,137 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: qwen4-model
+  namespace: llm
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen4-cpu
+  namespace: llm
+  annotations:
+    source-revision: cbccaf356e139553a06ad11f0ff22e77378ab524
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 3600
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: qwen4-cpu
+  template:
+    metadata:
+      labels:
+        app: qwen4-cpu
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: mckube01
+      initContainers:
+        - name: download-model
+          image: docker.io/library/ik-llama-server:qwen4-cbccaf356e13
+          imagePullPolicy: Never
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              cd /models
+              file=Qwen4-35B-A3B-Q4_K_M.gguf
+              checksum=f471cd0986419792f35f7f8459f710490375c91eec7960a3a72bbde8fd50b88b
+              if [ -f "$file" ]; then
+                echo "$checksum  $file" | sha256sum -c -
+                exit 0
+              fi
+              curl --fail --location --show-error --retry 5 --retry-delay 10 \
+                --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
+                --continue-at - --output "$file.part" \
+                https://huggingface.co/lmstudio-community/Qwen4-35B-A3B-GGUF/resolve/bfb8d610311d828f233e15a756c7e99210ec1bf2/Qwen4-35B-A3B-Q4_K_M.gguf
+              echo "$checksum  $file.part" | sha256sum -c -
+              mv "$file.part" "$file"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: model
+              mountPath: /models
+      containers:
+        - name: server
+          image: docker.io/library/ik-llama-server:qwen4-cbccaf356e13
+          imagePullPolicy: Never
+          args:
+            - "-m"
+            - /models/Qwen4-35B-A3B-Q4_K_M.gguf
+            - "-ngl"
+            - "0"
+            - "-t"
+            - "4"
+            - "-tb"
+            - "4"
+            - "-c"
+            - "8192"
+            - "--parallel"
+            - "1"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8080"
+            - "--jinja"
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            requests:
+              cpu: "4"
+              memory: 40Gi
+            limits:
+              cpu: "4"
+              memory: 48Gi
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: model
+              mountPath: /models
+              readOnly: true
+      volumes:
+        - name: model
+          persistentVolumeClaim:
+            claimName: qwen4-model
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen4-cpu
+  namespace: llm
+spec:
+  type: ClusterIP
+  selector:
+    app: qwen4-cpu
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
