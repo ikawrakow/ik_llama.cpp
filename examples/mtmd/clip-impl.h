@@ -104,6 +104,8 @@
 #define TN_MM_PATCH_MERGER "mm.patch_merger.weight"     // glm4v
 #define TN_MM_PATCH_MERGER_B "mm.patch_merger.bias"     // glm4v
 #define TN_MM_POST_NORM    "mm.post_norm.%s"            // glm4v
+#define TN_MM_MERGER_FC1   "mm.merger.fc1.%s"           // minimax_m3 (llama.cpp layout)
+#define TN_MM_MERGER_FC2   "mm.merger.fc2.%s"           // minimax_m3 (llama.cpp layout)
 #define TN_TOK_IMG_BREAK   "v.token_embd.img_break"     // pixtral
 #define TN_TOK_IMG_START   "v.token_embd.img_start"     // deepseek4v
 #define TN_TOK_IMG_END     "v.token_embd.img_end"       // deepseek4v
@@ -256,6 +258,10 @@ static projector_type clip_projector_type_from_string(const std::string & str) {
     // "deepseek41v"; tensors, hparams and preprocessing are the ones PROJECTOR_TYPE_DEEPSEEK41 reads
     if (str == "deepseek41v") {
         return PROJECTOR_TYPE_DEEPSEEK41;
+    }
+    // upstream llama.cpp names the MiniMax-M3 vision projector "minimax_m3"; clip.cpp reads its tensor layout
+    if (str == "minimax_m3") {
+        return PROJECTOR_TYPE_MINIMAX_M3_VL;
     }
     return PROJECTOR_TYPE_UNKNOWN;
 }
