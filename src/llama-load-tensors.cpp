@@ -36,6 +36,7 @@ struct create_tensors_helper : public create_tensors_helper_interface {
     void unmerge_qkv(const LLM_TN & tn, int i, int bias);
 
     bool merge_qkv(const LLM_TN & tn, int i, int bias, bool ignore_attn_scale = false);
+    bool merge_qkv_simple(ggml_context * ctx, const LLM_TN & tn, int i, int n_embd, int nq, int nk, int nv, int flags);
 
     bool merge_up_gate_exps(const LLM_TN & tn, int i, int bias);
 
@@ -5662,9 +5663,7 @@ bool create_tensors_helper::create_nemochonk_tensors(const LLM_TN & tn) {
 
         layer.attn_norm = create_tensor(ctx, tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, flags);
         if (hparams.is_recurrent(il)) {
-            layer.wq = create_tensor(ctx, tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, gdp.q_width}, flags);
-            layer.wk = create_tensor(ctx, tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, gdp.k_width}, flags);
-            layer.wv = create_tensor(ctx, tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, gdp.v_width}, flags);
+            use_mmap_buffer &= !merge_qkv_simple(ctx, tn, il, n_embd, gdp.q_width, gdp.k_width, gdp.v_width, flags);
             layer.ssm_out = create_tensor(ctx, tn(LLM_TENSOR_ATTN_OUT, "weight", i), {value, n_embd}, flags);
             layer.wqkv_gate = create_tensor(ctx, tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, value}, flags);
             layer.ssm_conv1d = create_tensor(ctx, tn(LLM_TENSOR_SSM_CONV1D, "weight", i), {conv, gdp.conv_feature_width}, flags);
@@ -5677,6 +5676,7 @@ bool create_tensors_helper::create_nemochonk_tensors(const LLM_TN & tn) {
             layer.wq = create_tensor(ctx, tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, hparams.n_head(il) * hparams.n_embd_head_k_full}, flags);
             layer.wk = create_tensor(ctx, tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, hparams.n_embd_k_gqa(il)}, flags);
             layer.wv = create_tensor(ctx, tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, hparams.n_embd_v_gqa(il)}, flags);
+            //use_mmap_buffer &= !merge_qkv_simple(ctx, tn, il, n_embd, hparams.n_head(il) * hparams.n_embd_head_k_full, hparams.n_embd_k_gqa(il), hparams.n_embd_v_gqa(il), flags);
             layer.wo = create_tensor(ctx, tn(LLM_TENSOR_ATTN_OUT, "weight", i), {hparams.n_head(il) * hparams.n_embd_head_v_full, n_embd}, flags);
             layer.indexer_q_norm = create_tensor(ctx, tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", i), {n_embd}, flags);
             layer.indexer_q_norm_b = create_tensor(ctx, tn(LLM_TENSOR_INDEXER_Q_NORM, "bias", i), {n_embd}, flags);
@@ -6742,6 +6742,34 @@ bool create_tensors_helper::create_std_ffn_exps_from_meta(const LLM_TN & tn, int
     layer.ffn_down_exps = create_tensor(ffn_ctx, d_name, { d_meta->ne[0], d_meta->ne[1], d_meta->ne[2] }, 0);
 
     return merged;
+}
+
+bool create_tensors_helper::merge_qkv_simple(ggml_context * ctx, const LLM_TN & tn, int i, int n_embd, int nq, int nk, int nv, int flags) {
+    auto & layer = model.layers[i];
+    if (flags == 0 && ml.merge_qkv) {
+        auto wq_name = tn(LLM_TENSOR_ATTN_Q, "weight", i);
+        auto wk_name = tn(LLM_TENSOR_ATTN_K, "weight", i);
+        auto wv_name = tn(LLM_TENSOR_ATTN_V, "weight", i);
+        auto wq = ml.get_tensor_meta(wq_name.c_str());
+        auto wk = ml.get_tensor_meta(wk_name.c_str());
+        auto wv = ml.get_tensor_meta(wv_name.c_str());
+        if (wq && wk && wv && wq->type == wk->type && wq->type == wv->type &&
+            wq->ne[0] == wk->ne[0] && wq->ne[0] == wv->ne[0] &&
+            wq->ne[2] == wk->ne[2] && wq->ne[2] == wv->ne[2] &&
+            wq->ne[3] == wk->ne[3] && wq->ne[3] == wv->ne[3]) {
+            layer.wqkv = ggml_new_tensor_4d(ctx, wq->type, wq->ne[0], wq->ne[1] + wk->ne[1] + wv->ne[1], wq->ne[2], wq->ne[3]);
+            snprintf(layer.wqkv->name, GGML_MAX_NAME, "blk.%d.attn_qkv.weight", i);
+            layer.wq = ml.create_tensor_as_view(ctx, layer.wqkv, wq_name.c_str(), { wq->ne[0], wq->ne[1], wq->ne[2], wq->ne[3] }, 0);
+            layer.wk = ml.create_tensor_as_view(ctx, layer.wqkv, wk_name.c_str(), { wk->ne[0], wk->ne[1], wk->ne[2], wk->ne[3] }, wq->ne[1]*wq->nb[1]);
+            layer.wv = ml.create_tensor_as_view(ctx, layer.wqkv, wv_name.c_str(), { wv->ne[0], wv->ne[1], wv->ne[2], wv->ne[3] }, wq->ne[1]*wq->nb[1] + wk->ne[1]*wk->nb[1] );
+            LLAMA_LOG_INFO("Merged q/k/v into %s\n", layer.wqkv->name);
+            return true;
+        }
+    }
+    layer.wq = create_tensor(ctx, tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, nq}, flags);
+    layer.wk = create_tensor(ctx, tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, nk}, flags);
+    layer.wv = create_tensor(ctx, tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, nv}, flags);
+    return false;
 }
 
 bool create_tensors_helper::merge_qkv(const LLM_TN & tn, int i, int bias, bool ignore_attn_scale) {
