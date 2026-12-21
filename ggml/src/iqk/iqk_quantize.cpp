@@ -11418,10 +11418,6 @@ const QuantizerIQ3KT& iq3kt_quantizer() {
     return *quantizer;
 }
 
-// Sign of an exact zero: IQ3_KT keeps the signs in separate bits and has no zero level, so a zero is written with
-// a non-zero magnitude on the side its sign bit picks. A -0 keeps its sign. A +0 turns negative when the zeros of
-// the row so far lean positive, so that the zeros of a row add no common offset when the source does not keep the
-// sign of its zeros (same rule as iq_zero_is_negative in ggml-quants.c).
 static inline bool iqk_zero_is_negative(float x, int & lean) {
     const bool neg = std::signbit(x) || lean > 0;
     lean += neg ? -1 : 1;

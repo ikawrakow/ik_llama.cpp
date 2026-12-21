@@ -13089,11 +13089,6 @@ static int iq2_find_best_neighbour(const uint16_t * restrict neighbours, const u
     return grid_index;
 }
 
-// Sign of an exact zero for the quantizers that keep the signs in separate bits and have no zero level
-// (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S): a zero is written with a non-zero magnitude, so its sign bit decides
-// on which side of zero it lands. A -0 keeps its sign. A +0 turns negative when the zeros of the row so far
-// lean positive, so that the zeros of a row add no common offset when the source does not keep the sign of its
-// zeros. Sources without exact zeros are quantized exactly as before.
 static inline bool iq_zero_is_negative(float x, int * lean) {
     const bool neg = signbit(x) || *lean > 0;
     *lean += neg ? -1 : 1;
