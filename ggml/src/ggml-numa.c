@@ -56,20 +56,12 @@ void ggml_numa_order_cpus(struct ggml_numa_cpu * cpus, int count) {
     qsort(cpus, count, sizeof(*cpus), compare_cpus);
 }
 
+#if defined(__gnu_linux__)
 // Inverse boundary of ggml_numa_node_for_thread(), including odd teams.
 static int ggml_numa_first_thread(int node, int nth, int n_nodes) {
     return (node * nth + n_nodes - 1) / n_nodes;
 }
 
-// Fall back to the node mask for the entire group if the actual team
-// needs more CPUs than the node has available.
-int ggml_numa_shard_cpu_index(int node, int n_nodes, int ith, int nth, int count) {
-    const int first = ggml_numa_first_thread(node,     nth, n_nodes);
-    const int end   = ggml_numa_first_thread(node + 1, nth, n_nodes);
-    return end - first <= count ? ith - first : -1;
-}
-
-#if defined(__gnu_linux__)
 // The first CPU in a sysfs list identifies the whole group, even when that
 // CPU itself is outside the inherited mask. Never use it as a pin target.
 static int read_cpu_id(int cpu, const char * file) {
@@ -88,6 +80,7 @@ static int read_cpu_id(int cpu, const char * file) {
 static struct ggml_numa_placement {
     int ids[GGML_NUMA_MAX_CPUS];
     int count;
+    bool pin_partial;
 } g_placement[GGML_NUMA_MAX_NODES];
 
 static void init_node_placement(int node, const cpu_set_t * allowed) {
@@ -124,8 +117,13 @@ static void init_node_placement(int node, const cpu_set_t * allowed) {
         for (int i = 0; i < count; ++i) cpus[i].l3 = 0;
     }
     ggml_numa_order_cpus(cpus, count);
-    for (int i = 0; i < count; ++i) g_placement[node].ids[i] = cpus[i].id;
-    g_placement[node].count = count;
+    struct ggml_numa_placement * p = &g_placement[node];
+    p->count = count;
+    p->pin_partial = have_l3;
+    for (int i = 0; i < count; ++i) {
+        p->ids[i] = cpus[i].id;
+        if (cpus[i].sibling > 0) p->pin_partial = true;
+    }
 }
 
 void ggml_numa_shard_init_placement(const cpu_set_t * allowed, bool omp_bound) {
@@ -142,8 +140,15 @@ void ggml_numa_shard_init_placement(const cpu_set_t * allowed, bool omp_bound) {
 
 int ggml_numa_shard_cpu(int node, int ith, int nth) {
     const struct ggml_numa_placement * p = &g_placement[node];
-    const int rank = ggml_numa_shard_cpu_index(node, ggml_numa_node_count(), ith, nth, p->count);
-    return rank >= 0 ? p->ids[rank] : -1;
+    const int n = ggml_numa_node_count();
+    const int first = ggml_numa_first_thread(node, nth, n);
+    const int workers = ggml_numa_first_thread(node + 1, nth, n) - first;
+    // Without L3 information or SMT siblings to avoid, a prefix of CPU IDs
+    // can concentrate a partial team on just a few hidden cache domains.
+    if (workers > p->count || (workers < p->count && !p->pin_partial)) {
+        return -1;
+    }
+    return p->ids[ith - first];
 }
 #endif
 

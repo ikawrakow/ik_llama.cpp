@@ -27,7 +27,6 @@ struct ggml_numa_cpu {
     int sibling, rank;
 };
 void ggml_numa_order_cpus(struct ggml_numa_cpu * cpus, int count);
-int ggml_numa_shard_cpu_index(int node, int n_nodes, int ith, int nth, int count);
 #if defined(__gnu_linux__)
 void ggml_numa_shard_init_placement(const cpu_set_t * allowed, bool omp_bound);
 // Logical CPU for this worker, or -1 to use its node's allowed mask.
