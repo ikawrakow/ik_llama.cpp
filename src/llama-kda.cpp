@@ -28,8 +28,9 @@ static std::pair<ggml_tensor *, ggml_tensor *> build_kda_qkvz(llama_context & lc
         qkv = ggml_concat(ctx0, q, k, 0);
         cb(qkv, "qk_mixed", il);
         qkv = ggml_concat(ctx0, qkv, v, 0);
-        cb(qkv, "qkv_mixed", il);
     }
+    cb(qkv, "qkv_mixed", il);
+
     auto z = ssm_g
         ? llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_g, input)
         : llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_g_a, input);
