@@ -21082,8 +21082,10 @@ static void ggml_compute_forward_softcap_relu_f32(
     const int k_block_size = 1024;
     int64_t nelem = ggml_nelements(dst);
     int64_t nblocks = (nelem + k_block_size - 1)/k_block_size;
+    int64_t ib_first = nblocks*ith/nth;
+    int64_t ib_last  = nblocks*(ith + 1)/nth;
 
-    for (int64_t ib = ith; ib < nblocks; ib += nth) {
+    for (int64_t ib = ib_first; ib < ib_last; ++ib) {
         int64_t first = ib*k_block_size;
         int64_t last  = MIN(nelem, first + k_block_size);
         const float * x = (const float *)src->data + first;
