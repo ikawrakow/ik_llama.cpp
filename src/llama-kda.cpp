@@ -15,10 +15,12 @@ static std::pair<ggml_tensor *, ggml_tensor *> build_kda_qkvz(llama_context & lc
     auto z = ssm_g
         ? llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_g, input)
         : llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_g_a, input);
-    ggml_build_forward_expand(gf, q);
-    ggml_build_forward_expand(gf, k);
-    ggml_build_forward_expand(gf, v);
-    ggml_build_forward_expand(gf, z);
+    // For some people the following results in TG performance drop when running CPU-only
+    // Not so in my case, but still commenting out for now.
+    // ggml_build_forward_expand(gf, q);
+    // ggml_build_forward_expand(gf, k);
+    // ggml_build_forward_expand(gf, v);
+    // ggml_build_forward_expand(gf, z);
     cb(z, "z", il);
     if (ssm_g_b) {
         // GLM-5.3-Flash / kimi-k3 low-rank KDA: g = g_b(g_a(x)), two chained projections
