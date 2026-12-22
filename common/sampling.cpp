@@ -711,6 +711,8 @@ static llama_token llama_sampling_sample_impl(
         }
     }
 
+    ctx_sampling->n_valid = temp == 0.0f ? 0 : cur_p.size;
+
     if (grammar_first || !grammar_should_apply(ctx_sampling)) {
         return id;
     }
@@ -739,7 +741,6 @@ static llama_token llama_sampling_sample_impl(
             return llama_sampling_sample_impl(ctx_sampling, ctx_main, ctx_cfg, idx, /* is_resampling= */ true);
         }
     }
-    ctx_sampling->n_valid = temp == 0.0f ? 0 : cur_p.size;
 
     return id;
 }
@@ -934,7 +935,7 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
         const llama_token id = res->data[res->selected].id;
 
         std::sort(res->data, res->data + res->size, [](const llama_token_data & a, const llama_token_data & b) {
-            return a.p > b.p;
+            return a.p > b.p || (a.p == b.p && a.logit > b.logit);
             });
 
         // restore the selected token after sorting

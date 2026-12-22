@@ -486,6 +486,7 @@ int main(int argc, char ** argv) {
                 }
 
                 common_sampler_sample(drafts[s].ctx_sampling, ctx_dft, drafts[s].i_batch_dft);
+                const auto * live = common_sampler_get_candidates(drafts[s].ctx_sampling, true);
 
                 const auto & cur_p = drafts[s].ctx_sampling->cur;
 
@@ -498,7 +499,7 @@ int main(int argc, char ** argv) {
 
                 // attempt to split the branch if the probability is high enough
                 for (int f = 1; f < 8; ++f) {
-                    if (n_seq_cur < n_seq_dft && cur_p[f].p > p_split) {
+                    if (n_seq_cur < n_seq_dft && cur_p.data() + f < live->data + live->size && cur_p[f].p > p_split) {
                         LOG("splitting seq %3d into %3d\n", s, n_seq_cur);
 
                         llama_kv_cache_seq_rm(ctx_dft,    n_seq_cur, -1, -1);
