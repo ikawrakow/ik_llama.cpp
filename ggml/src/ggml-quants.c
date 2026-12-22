@@ -13089,7 +13089,14 @@ static int iq2_find_best_neighbour(const uint16_t * restrict neighbours, const u
     return grid_index;
 }
 
+static inline bool iq_zero_is_negative(float x, int * lean) {
+    const bool neg = signbit(x) || *lean > 0;
+    *lean += neg ? -1 : 1;
+    return neg;
+}
+
 static void quantize_row_iq2_xxs_impl(const float * restrict x, void * restrict vy, int64_t n, const float * restrict quant_weights) {
+    int zero_lean = 0;
 
     const int gindex = iq2_data_index(GGML_TYPE_IQ2_XXS);
 
@@ -13144,9 +13151,10 @@ static void quantize_row_iq2_xxs_impl(const float * restrict x, void * restrict 
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    const float v = xb[8*k + i];
+                    if (v > 0 || (v == 0 && !iq_zero_is_negative(v, &zero_lean))) xval[8*k + i] = v;
                     else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
+                        xval[8*k + i] = -v; ++nflip; s |= (1 << i);
                     }
                 }
                 if (nflip%2) {
@@ -13274,6 +13282,7 @@ static int iq1_sort_helper(const void * left, const void * right) {
 }
 
 static void quantize_row_iq2_xs_impl(const float * restrict x, void * restrict vy, int64_t n, const float * restrict quant_weights) {
+    int zero_lean = 0;
 
     const int gindex = iq2_data_index(GGML_TYPE_IQ2_XS);
 
@@ -13334,9 +13343,10 @@ static void quantize_row_iq2_xs_impl(const float * restrict x, void * restrict v
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    const float v = xb[8*k + i];
+                    if (v > 0 || (v == 0 && !iq_zero_is_negative(v, &zero_lean))) xval[8*k + i] = v;
                     else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
+                        xval[8*k + i] = -v; ++nflip; s |= (1 << i);
                     }
                 }
                 if (nflip%2) {
@@ -13786,6 +13796,7 @@ static int iq3_find_best_neighbour(const uint16_t * restrict neighbours, const u
 
 static void quantize_row_iq3_xxs_impl(int grid_size, const float * restrict x, void * restrict vy, int64_t n,
         const float * restrict quant_weights) {
+    int zero_lean = 0;
 
     const int gindex = iq3_data_index(grid_size);
 
@@ -13859,9 +13870,10 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * restrict x, v
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    const float v = xb[8*k + i];
+                    if (v > 0 || (v == 0 && !iq_zero_is_negative(v, &zero_lean))) xval[8*k + i] = v;
                     else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
+                        xval[8*k + i] = -v; ++nflip; s |= (1 << i);
                     }
                 }
                 if (nflip%2) {
@@ -14035,6 +14047,7 @@ static void quantize_row_iq3_s_impl(int block_size, const float * restrict x, vo
         bool    * is_on_grid,
         bool    * is_on_grid_aux,
         uint8_t * block_signs) {
+    int zero_lean = 0;
 
     const int gindex = iq3_data_index(512);
 
@@ -14087,9 +14100,10 @@ static void quantize_row_iq3_s_impl(int block_size, const float * restrict x, vo
             for (int k = 0; k < bs8; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    const float v = xb[8*k + i];
+                    if (v > 0 || (v == 0 && !iq_zero_is_negative(v, &zero_lean))) xval[8*k + i] = v;
                     else {
-                        xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
+                        xval[8*k + i] = -v; s |= (1 << i);
                     }
                 }
                 block_signs[k] = s;
@@ -15427,6 +15441,7 @@ void quantize_row_iq4_xs_ref(const float * restrict x, block_iq4_xs * restrict y
 // =============================== 2.5625 bpw
 
 static void quantize_row_iq2_s_impl(const float * restrict x, void * restrict vy, int64_t n, const float * restrict quant_weights) {
+    int zero_lean = 0;
 
     const int gindex = iq2_data_index(GGML_TYPE_IQ2_S);
 
@@ -15481,9 +15496,10 @@ static void quantize_row_iq2_s_impl(const float * restrict x, void * restrict vy
             for (int k = 0; k < 2; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    const float v = xb[8*k + i];
+                    if (v > 0 || (v == 0 && !iq_zero_is_negative(v, &zero_lean))) xval[8*k + i] = v;
                     else {
-                        xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
+                        xval[8*k + i] = -v; s |= (1 << i);
                     }
                 }
                 block_signs[k] = s;

@@ -11418,6 +11418,12 @@ const QuantizerIQ3KT& iq3kt_quantizer() {
     return *quantizer;
 }
 
+static inline bool iqk_zero_is_negative(float x, int & lean) {
+    const bool neg = std::signbit(x) || lean > 0;
+    lean += neg ? -1 : 1;
+    return neg;
+}
+
 void quantize_row_iq3_kt_impl(const float * x, void * vy, int n_per_row, const float * quant_weights, float * all_scales,
         float * all_weights, float * qtmp) {
 
@@ -11565,6 +11571,7 @@ void quantize_row_iq3_kt_impl(const float * x, void * vy, int n_per_row, const f
     for (int iloop = 0; iloop < 1; ++iloop) {
 
         float sumqx = 0, sumq2 = 0;
+        int zero_lean = 0;
         for (int ibl = 0; ibl < nblock; ++ibl) {
 
             uint16_t * ql = (uint16_t *)y[ibl].ql;
@@ -11577,7 +11584,7 @@ void quantize_row_iq3_kt_impl(const float * x, void * vy, int n_per_row, const f
                 const float * weight = all_weights + ibl*Q::kSuperBlockSize + ib*Q::kBlockSize;
                 for (int j = 0; j < Q::kBlockSize; ++j) {
                     xaux[j] = std::abs(xb[j]);
-                    if (xb[j] < 0) y[ibl].qh[j] |= (1 << ib);
+                    if (xb[j] < 0 || (xb[j] == 0 && iqk_zero_is_negative(xb[j], zero_lean))) y[ibl].qh[j] |= (1 << ib);
                 }
                 int ls = (y[ibl].scales[ib%(Q::kNblock/2)] >> 4*(ib/(Q::kNblock/2))) & 0xf;
                 float dl = d*ls;
