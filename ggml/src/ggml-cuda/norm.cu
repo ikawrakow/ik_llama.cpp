@@ -1191,7 +1191,7 @@ static __global__ void fused_rms_add_rms_f32(int ncols, float * dst1, float * ds
     for (int col = tid; col < ncols; col += block_size) {
         float y   = scale1 * c1[col] * (float)x[col] + a[col];
         dst2[col] = scale2 * c2[col] * y;
-        dst1[col] = y;
+        if (dst1 != dst2) dst1[col] = y;
     }
 }
 
