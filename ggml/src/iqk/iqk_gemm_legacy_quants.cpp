@@ -2214,57 +2214,88 @@ static void mul_mat_q8_0_r8_q8_2(int n, const void * vx, size_t bx, const DataIn
         }
     }
 }
-static IQK_NOINLINE void q8_0_r16_fill_tab8(int nb4, const char * const * yc, int32_t * tab) {
-    const __m512i zero = _mm512_setzero_si512();
-    const __m512i idx_0 = _mm512_setr_epi64(0, 2, 4, 6,  8, 10, 12, 14);
-    const __m512i idx_1 = _mm512_setr_epi64(1, 3, 5, 7,  9, 11, 13, 15);
-    for (int ib4 = 0; ib4 < nb4/4; ++ib4) {
-        __m512i e01[2], e23[2];
-        for (int k = 0; k < 2; ++k) {
-            auto v = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i *)((const block_q8_2_x4 *)yc[4*k+0] + ib4)->d));
-            v = _mm512_inserti32x4(v, _mm_loadu_si128((const __m128i *)((const block_q8_2_x4 *)yc[4*k+1] + ib4)->d), 1);
-            v = _mm512_inserti32x4(v, _mm_loadu_si128((const __m128i *)((const block_q8_2_x4 *)yc[4*k+2] + ib4)->d), 2);
-            v = _mm512_inserti32x4(v, _mm_loadu_si128((const __m128i *)((const block_q8_2_x4 *)yc[4*k+3] + ib4)->d), 3);
-            auto d = _mm512_unpacklo_epi16(zero, v);
-            auto m = _mm512_sub_epi32(zero, _mm512_srai_epi32(_mm512_unpackhi_epi16(zero, v), 9));
-            e01[k] = _mm512_unpacklo_epi32(d, m);
-            e23[k] = _mm512_unpackhi_epi32(d, m);
-        }
-        auto t = (__m512i *)(tab + 64*ib4);
-        _mm512_storeu_si512(t + 0, _mm512_permutex2var_epi64(e01[0], idx_0, e01[1]));
-        _mm512_storeu_si512(t + 1, _mm512_permutex2var_epi64(e01[0], idx_1, e01[1]));
-        _mm512_storeu_si512(t + 2, _mm512_permutex2var_epi64(e23[0], idx_0, e23[1]));
-        _mm512_storeu_si512(t + 3, _mm512_permutex2var_epi64(e23[0], idx_1, e23[1]));
-    }
-}
-template <int nrc_y>
-static IQK_NOINLINE void q8_0_r16_main(int nb, int nb4, const void * vx, size_t bx, const DataInfo& info, int nrc_x,
-        const int32_t * tab, const char * const * yc, const char * yn) {
-    __m512  acc[nrc_y];
-    __m512i sumi[nrc_y];
-    for (int ix = 0; ix < nrc_x; ix += 16) {
-        auto xb = (const block_q8_0_r16 *)((const char *)vx + ix*bx);
-        const int32_t * tb = tab;
-        const char * pf = yn + 144*nb*((ix >> 4) & 1);
-        for (int iy = 0; iy < nrc_y; ++iy) acc[iy] = _mm512_setzero_ps();
-        for (int ib = 0; ib < nb; ++ib) {
-            const int off = ib < nb4 ? 144*(ib >> 2) + 16 + 32*(ib & 3) : 36*ib + 4;
-            if constexpr (nrc_y == 8) _mm_prefetch(pf + 144*ib, _MM_HINT_T1);
-            for (int iy = 0; iy < nrc_y; ++iy) sumi[iy] = _mm512_set1_epi32(tb[2*iy+1]);
-            for (int j = 0; j < 8; ++j) {
-                auto qx = _mm512_loadu_si512((const __m512i *)xb->qs + j);
+#ifdef __GNUC__
+typedef int dpbusd_acc_t __attribute__((vector_size(64)));
+#else
+typedef __m512i dpbusd_acc_t;
+#endif
+template <int nr, int nrc_y>
+static IQK_NOINLINE void q8_0_r16_main(int nb, int nb4, const void * vx, size_t bx, const DataInfo& info, int first_x, int last_x) {
+    const auto voff = _mm_set1_epi32(-128 & 0xffff);
+    const char * yc[nrc_y];
+    for (int iy = 0; iy < nrc_y; ++iy) yc[iy] = info.src1_row(iy);
+    const char * yn = info.row_mapping ? yc[0] : yc[0] + nrc_y*info.by;
+    const block_q8_0_r16 * xb[nr];
+    float   dy[4*nrc_y];
+    int32_t my[4*nrc_y];
+    __m512       acc[nr*nrc_y];
+    dpbusd_acc_t sumi[nr*nrc_y];
+    __m512i      qx[nr];
+    __m512       dx[nr];
+    for (int ix = first_x; ix < last_x; ix += 16*nr) {
+        for (int r = 0; r < nr; ++r) xb[r] = (const block_q8_0_r16 *)((const char *)vx + (ix + 16*r)*bx);
+        const char * pf = yn + (nr == 1 ? 144*nb*((ix >> 4) & 1) : 0);
+        _Pragma("GCC unroll 16")
+        for (int iy = 0; iy < nr*nrc_y; ++iy) acc[iy] = _mm512_setzero_ps();
+        for (int ib = 0, nk; ib < nb; ib += nk) {
+            int off;
+            if (ib < nb4) {
+                nk  = 4;
+                off = 36*ib + 16;
+                _Pragma("GCC unroll 8")
                 for (int iy = 0; iy < nrc_y; ++iy) {
-                    sumi[iy] = _mm512_dpbusd_epi32(sumi[iy], qx, _mm512_set1_epi32(*(const int32_t *)(yc[iy] + off + 4*j)));
+                    auto v = _mm_loadu_si128((const __m128i *)(yc[iy] + 36*ib));
+                    _mm_storeu_ps(dy + 4*iy, _mm_castsi128_ps(_mm_unpacklo_epi16(_mm_setzero_si128(), v)));
+                    _mm_storeu_si128((__m128i *)(my + 4*iy), _mm_madd_epi16(_mm_unpackhi_epi16(v, _mm_setzero_si128()), voff));
+                }
+            } else {
+                nk  = 1;
+                off = 36*ib + 4;
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    auto y = (const block_q8_2 *)yc[iy] + ib;
+                    _mm_store_ss(dy + 4*iy, _mm_castsi128_ps(_mm_cvtsi32_si128((int32_t)y->d << 16)));
+                    my[4*iy] = -128*(int32_t)*(const int16_t *)&y->s;
                 }
             }
-            auto dx = _mm512_loadu_ps(xb->d);
-            for (int iy = 0; iy < nrc_y; ++iy) {
-                acc[iy] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sumi[iy]), _mm512_mul_ps(dx, _mm512_set1_ps(*(const float *)(tb + 2*iy))), acc[iy]);
+            for (int k = 0; k < nk; ++k) {
+                if constexpr (nrc_y == 8) {
+                    _mm_prefetch(pf + 144*(ib + k), _MM_HINT_T1);
+                    if constexpr (nr == 2) _mm_prefetch(pf + 144*(nb + ib + k), _MM_HINT_T1);
+                }
+                _Pragma("GCC unroll 8")
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    auto m = _mm512_set1_epi32(my[4*iy+k]);
+                    _Pragma("GCC unroll 2")
+                    for (int r = 0; r < nr; ++r) sumi[nr*iy+r] = (dpbusd_acc_t)m;
+                }
+                _Pragma("GCC unroll 8")
+                for (int j = 0; j < 8; ++j) {
+                    _Pragma("GCC unroll 2")
+                    for (int r = 0; r < nr; ++r) qx[r] = _mm512_loadu_si512((const __m512i *)xb[r][ib+k].qs + j);
+                    _Pragma("GCC unroll 8")
+                    for (int iy = 0; iy < nrc_y; ++iy) {
+                        auto y = _mm512_set1_epi32(*(const int32_t *)(yc[iy] + off + 32*k + 4*j));
+                        _Pragma("GCC unroll 2")
+                        for (int r = 0; r < nr; ++r) sumi[nr*iy+r] = (dpbusd_acc_t)_mm512_dpbusd_epi32((__m512i)sumi[nr*iy+r], qx[r], y);
+                    }
+                }
+                _Pragma("GCC unroll 2")
+                for (int r = 0; r < nr; ++r) dx[r] = _mm512_loadu_ps(xb[r][ib+k].d);
+                _Pragma("GCC unroll 8")
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    auto d = _mm512_set1_ps(dy[4*iy+k]);
+                    _Pragma("GCC unroll 2")
+                    for (int r = 0; r < nr; ++r) {
+                        acc[nr*iy+r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps((__m512i)sumi[nr*iy+r]), _mm512_mul_ps(dx[r], d), acc[nr*iy+r]);
+                    }
+                }
             }
-            ++xb;
-            tb += 2*nrc_y;
         }
-        for (int iy = 0; iy < nrc_y; ++iy) info.store(ix, iy, acc[iy]);
+        _Pragma("GCC unroll 8")
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            _Pragma("GCC unroll 2")
+            for (int r = 0; r < nr; ++r) info.store(ix + 16*r, iy, acc[nr*iy+r]);
+        }
     }
 }
 template <int nrc_y>
@@ -2272,36 +2303,12 @@ static void mul_mat_q8_0_r16_q8_2(int n, const void * vx, size_t bx, const DataI
     GGML_ASSERT(nrc_x%16 == 0);
     const int nb  = n / QK8_0;
     const int nb4 = 4*(nb/4);
-    thread_local std::vector<int32_t> aux;
-    if (aux.size() < (size_t)2*nrc_y*nb + 16) aux.resize(2*nrc_y*nb + 16);
-    int32_t * tab = (int32_t *)(((uintptr_t)aux.data() + 63) & ~(uintptr_t)63);
-    const char * yc[nrc_y];
-    for (int iy = 0; iy < nrc_y; ++iy) {
-        yc[iy] = info.src1_row(iy);
-        if constexpr (nrc_y != 8) {
-            auto y4 = (const block_q8_2_x4 *)yc[iy];
-            for (int ib4 = 0; ib4 < nb4/4; ++ib4) {
-                auto v = _mm_loadu_si128((const __m128i *)y4[ib4].d);
-                auto d = _mm_slli_epi32(_mm_cvtepu16_epi32(v), 16);
-                auto m = _mm_sub_epi32(_mm_setzero_si128(), _mm_slli_epi32(_mm_cvtepi16_epi32(_mm_srli_si128(v, 8)), 7));
-                auto e01 = _mm_unpacklo_epi32(d, m);
-                auto e23 = _mm_unpackhi_epi32(d, m);
-                int32_t * t = tab + 2*(4*ib4*nrc_y + iy);
-                _mm_storel_epi64((__m128i *)(t + 0*nrc_y), e01);
-                _mm_storeh_pd((double *)(t + 2*nrc_y), _mm_castsi128_pd(e01));
-                _mm_storel_epi64((__m128i *)(t + 4*nrc_y), e23);
-                _mm_storeh_pd((double *)(t + 6*nrc_y), _mm_castsi128_pd(e23));
-            }
-        }
-        auto y1 = (const block_q8_2 *)yc[iy];
-        for (int ib = nb4; ib < nb; ++ib) {
-            tab[2*(ib*nrc_y + iy) + 0] = (int32_t)y1[ib].d << 16;
-            tab[2*(ib*nrc_y + iy) + 1] = -128*(int32_t)*(const int16_t *)&y1[ib].s;
-        }
-    }
-    if constexpr (nrc_y == 8) q8_0_r16_fill_tab8(nb4, yc, tab);
-    const char * yn = info.row_mapping ? yc[0] : yc[0] + nrc_y*info.by;
-    q8_0_r16_main<nrc_y>(nb, nb4, vx, bx, info, nrc_x, tab, yc, yn);
+    int first_x = 0;
+#ifndef GGML_CPU_INTEL_CLIENT
+    first_x = 32*(nrc_x/32);
+    if (first_x > 0) q8_0_r16_main<2, nrc_y>(nb, nb4, vx, bx, info, 0, first_x);
+#endif
+    if (first_x < nrc_x) q8_0_r16_main<1, nrc_y>(nb, nb4, vx, bx, info, first_x, nrc_x);
 }
 
 #else
