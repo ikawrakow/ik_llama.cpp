@@ -695,6 +695,13 @@ static inline void ggml_bitset_clear(ggml_bitset_t * bitset, size_t i) {
     bitset[i >> BITSET_SHR] &= ~(1u << (i & BITSET_MASK));
 }
 
+// FNV-1a 64-bit hash mixing
+static inline uint64_t ggml_fnv1a_mix(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 0x100000001b3ULL;
+    return h;
+}
+
 // hash set
 
 #define GGML_HASHSET_FULL ((size_t)-1)
