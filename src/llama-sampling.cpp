@@ -157,6 +157,36 @@ void llama_sample_top_p_impl(struct llama_sampling * smpl, llama_token_data_arra
         return;
     }
 
+    if (!candidates->sorted) {
+        const int64_t t_start_sample_us = ggml_time_us();
+
+        float max_l = candidates->data[0].logit;
+        for (size_t i = 1; i < candidates->size; ++i) {
+            max_l = std::max(max_l, candidates->data[i].logit);
+        }
+        double sum = 0;
+        for (size_t i = 0; i < candidates->size; ++i) {
+            sum += expf(candidates->data[i].logit - max_l);
+        }
+        // every token of the top-p set has a probability above (1 - p)/size
+        llama_sample_min_p_impl(nullptr, candidates, (1 - p)*sum/candidates->size, min_keep);
+        llama_sort(candidates, -1);
+
+        double cum_sum = 0;
+        size_t n_keep = 0;
+        do {
+            const float prob = expf(candidates->data[n_keep].logit - max_l);
+            candidates->data[n_keep++].p = prob/sum;
+            cum_sum += prob;
+        } while (n_keep < candidates->size && (!(cum_sum >= p*sum) || n_keep < min_keep));
+        candidates->size = n_keep;
+
+        if (smpl) {
+            smpl->t_sample_us += ggml_time_us() - t_start_sample_us;
+        }
+        return;
+    }
+
     llama_sample_softmax_impl(smpl, candidates);
 
     const int64_t t_start_sample_us = ggml_time_us();
