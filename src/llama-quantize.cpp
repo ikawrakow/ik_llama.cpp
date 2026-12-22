@@ -1308,6 +1308,8 @@ static void do_quantize_slabbed(int nthread, const ggml_tensor * tensor, ggml_ty
 
 static void estimate_imatrix_internal(const std::string & fname_inp,
         const llama_model_quantize_params * params, std::unordered_map<std::string, std::vector<float>> & new_imatrix);
+static void debias_imatrix(const std::string & fname_inp,
+        const llama_model_quantize_params * params, std::unordered_map<std::string, std::vector<float>> & imatrix);
 
 static std::string nt_companion_name(const std::string & name, const char * suffix) {
     const std::string w = ".weight";
@@ -1441,6 +1443,10 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
     auto the_imatrix = params->imatrix;
     if (params->estimate_imatrix) {
         estimate_imatrix_internal(fname_inp, params, new_imatrix);
+        the_imatrix = &new_imatrix;
+    } else if (params->estimate_debias && params->imatrix) {
+        new_imatrix = *static_cast<const std::unordered_map<std::string, std::vector<float>>*>(params->imatrix);
+        debias_imatrix(fname_inp, params, new_imatrix);
         the_imatrix = &new_imatrix;
     }
 
@@ -2455,6 +2461,7 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
     struct tensor_sums {
         std::vector<float> sum_c;
         std::vector<float> sum_r;
+        std::vector<float> deb_fac;   // --estimate-debias factor when an input imatrix is merged
     };
 
     std::unordered_map<std::string, tensor_sums> sum_map;
@@ -2596,7 +2603,7 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
                 if (sum_c > 0) {
                     float norm = float(1./sum_c);
                     for (int j = 0; j < int(tensor->ne[0]); ++j) result_c[j] = 2.0f + result_c[j]*norm;
-                    if (debias) {
+                    if (debias && !imatrix_data) {
                         double dm = 0;
                         for (int j = 0; j < int(tensor->ne[0]); ++j) dm += double(deb[size_t(j)]);
                         dm /= double(tensor->ne[0] * tensor->ne[1]);
@@ -2616,6 +2623,17 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
             auto & entry = sum_map[std::move(name)];
             entry.sum_c = std::move(sum_c);
             entry.sum_r = std::move(sum_r);
+            if (debias && imatrix_data) {
+                // with an input imatrix the de-bias is applied to the merged imatrix, after combining
+                entry.deb_fac.assign(size_t(tensor->ne[0]), 1.f);
+                double dm = 0;
+                for (int j = 0; j < int(tensor->ne[0]); ++j) dm += double(deb[size_t(j)]);
+                dm /= double(tensor->ne[0] * tensor->ne[1]);
+                if (dm > 1e-30) for (int j = 0; j < int(tensor->ne[0]); ++j) {
+                    const double dj = double(deb[size_t(j)]) / double(tensor->ne[1]);
+                    entry.deb_fac[j] = float(dm / std::max(dj, 1e-30));
+                }
+            }
         }
 
         if (ml.use_mmap) {
@@ -2727,6 +2745,94 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
                 float norm = float(0.125*sum1/sum2);
                 for (int j = 0; j < int(values.size()); ++j) values[j] = imatrix[j] + norm*values[j];
             }
+        }
+        if (!sums.deb_fac.empty() && values.size() == sums.deb_fac.size()) {
+            for (int j = 0; j < int(values.size()); ++j) values[j] *= sums.deb_fac[j];
+        }
+    }
+}
+
+// --estimate-debias with a provided imatrix (and no --estimate-imatrix):
+// recompute the per-column de-bias factor from the model weights and apply it to the loaded imatrix.
+static void debias_imatrix(const std::string & fname_inp,
+        const llama_model_quantize_params * params,
+        std::unordered_map<std::string, std::vector<float>> & imatrix) {
+
+    int nthread = params->nthread;
+    if (nthread <= 0) {
+        nthread = std::thread::hardware_concurrency();
+    }
+
+#if defined(__linux__) || defined(_WIN32)
+    constexpr bool use_mmap = true;
+#else
+    constexpr bool use_mmap = false;
+#endif
+
+    llama_model_loader ml(fname_inp, 0, use_mmap, /*check_tensors*/ true, /* repack_tensors */ false,
+            /* use_thp */ false, /* merge_qkv */ false, /* merge_up_gate_exps */ false,
+            /* defer_experts */ false, nullptr, nullptr);
+    ml.init_mappings(false);
+
+    std::vector<std::thread> workers;
+    workers.reserve(nthread);
+    std::vector<no_init<uint8_t>> read_data;
+    std::vector<no_init<float>> f32_conv_buf;
+
+    for (int i = 0; i < ml.n_tensors; ++i) {
+        auto weight = ml.get_weight(i);
+        struct ggml_tensor * tensor = weight->tensor;
+        if (!tensor || ggml_n_dims(tensor) < 2) continue;
+        auto it = imatrix.find(ggml_get_name(tensor));
+        if (it == imatrix.end()) continue;
+        if ((int64_t)it->second.size() != tensor->ne[0]*tensor->ne[2]) continue;
+
+        if (!ml.use_mmap) {
+            if (read_data.size() < ggml_nbytes(tensor)) {
+                read_data.resize(ggml_nbytes(tensor));
+            }
+            tensor->data = read_data.data();
+        }
+        ml.load_data_for(tensor);
+
+        float * f32_data = nullptr;
+        if (tensor->type == GGML_TYPE_F32) {
+            f32_data = (float *) tensor->data;
+        } else if (ggml_is_quantized(tensor->type) && !params->allow_requantize) {
+            // cannot read the weights -> leave this tensor alone
+        } else if (ggml_is_quantized(tensor->type) || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16) {
+            llama_tensor_dequantize_internal(tensor, f32_conv_buf, workers, ggml_nelements(tensor), nthread);
+            f32_data = (float *) f32_conv_buf.data();
+        }
+
+        if (f32_data) {
+            std::vector<float> deb(size_t(tensor->ne[0]), 0.f);
+            for (int i02 = 0; i02 < int(tensor->ne[2]); ++i02) {
+                auto values = f32_data + i02*tensor->ne[0]*tensor->ne[1];
+                for (int row = 0; row < int(tensor->ne[1]); ++row) {
+                    float sum = 0;
+                    for (int j = 0; j < int(tensor->ne[0]); ++j) sum += values[j]*values[j];
+                    const float ms = sum / float(tensor->ne[0]);
+                    for (int j = 0; j < int(tensor->ne[0]); ++j) {
+                        deb[size_t(j)] += sqrtf(ms + values[j]*values[j]);
+                    }
+                    values += tensor->ne[0];
+                }
+            }
+            double dm = 0;
+            for (int j = 0; j < int(tensor->ne[0]); ++j) dm += double(deb[size_t(j)]);
+            dm /= double(tensor->ne[0] * tensor->ne[1]);
+            if (dm > 1e-30) for (int j = 0; j < int(tensor->ne[0]); ++j) {
+                const double dj = double(deb[size_t(j)]) / double(tensor->ne[1]);
+                const float f = float(dm / std::max(dj, 1e-30));
+                for (int i02 = 0; i02 < int(tensor->ne[2]); ++i02) {
+                    it->second[size_t(i02)*tensor->ne[0] + j] *= f;
+                }
+            }
+        }
+
+        if (ml.use_mmap) {
+            ml.mappings.at(weight->idx)->unmap_fragment(weight->offs, weight->offs + ggml_nbytes(tensor));
         }
     }
 }

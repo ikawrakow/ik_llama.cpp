@@ -201,7 +201,7 @@ static void usage(const char * executable) {
     printf("  --partial-requant: quantize only missing split files in the split quantized .gguf destination directory\n");
     printf("  --analytical-imatrix output_file: Compute an estimate of the imatrix and store it in output_file. If an input imatrix is provided, it will be combined with the estimate. Nothing else happens when this option is specified\n");
     printf("  --estimate-imatrix: Use an estimated imatrix for quantization, possibly combining with the input imatrix (if specified)\n");
-    printf("  --estimate-debias: Undo the quantizer's sqrt(sigma^2 + w^2) column weighting in the estimated imatrix (needs --estimate-imatrix)\n");
+    printf("  --estimate-debias: Undo the quantizer's sqrt(sigma^2 + w^2) column weighting in the imatrix in use (needs --estimate-imatrix and/or --imatrix)\n");
     printf("  --override-kv KEY=TYPE:VALUE\n");
     printf("      Advanced option to override model metadata by key in the quantized model. May be specified multiple times.\n\n");
     printf("Note: --include-weights and --exclude-weights cannot be used together\n");
