@@ -74,6 +74,7 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
                 (llm_expert_gating_func_type) hparams.expert_gating_func,
                 cb, il, gf, false, nullptr, nullptr, logits);
         routed = llm_build_norm(ctx0, routed, hparams, layer.ffn_routed_norm, nullptr, LLM_NORM_RMS, cb, il);
+        cb(routed, "ffn_moe_normed", il);
         routed = llm_build_lora_mm(lctx, ctx0, layer.ffn_latent_up, routed);
         cb(routed, "ffn_moe_latent_up", il);
         return routed;

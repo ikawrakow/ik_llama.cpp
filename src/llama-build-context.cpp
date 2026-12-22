@@ -2692,6 +2692,9 @@ llm_expert_gating_func_type   gating_op,
     if (lctx.cparams.force_experts_offload_device) {
         experts->op_params[11] = lctx.model.default_layer_device[il] + 1;
     }
+    if (graph) {
+        ggml_build_forward_expand(graph, experts);
+    }
     experts = add_lora_mm_id(lctx, ctx, experts, down_exps, par, selected_experts, &lora_delta);
     if (lora_delta) {
         cb(lora_delta, "ffn_moe_lora", il);
