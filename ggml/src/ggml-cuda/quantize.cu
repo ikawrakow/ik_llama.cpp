@@ -46,6 +46,45 @@ static __global__ void quantize_q8_1(const float * __restrict__ x, void * __rest
     reinterpret_cast<half&>(y[ib].ds.y) = sum;
 }
 
+static __global__ void quantize_q8_1_relu_softcap(const float * __restrict__ x, void * __restrict__ vy, const int64_t kx, const int64_t kx0_padded, float s_before, float s_after) {
+    const int64_t ix0 = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (ix0 >= kx0_padded) {
+        return;
+    }
+
+    const int64_t ix1 = blockIdx.y;
+
+    const int64_t i_padded = ix1*kx0_padded + ix0;
+
+    block_q8_1 * y = (block_q8_1 *) vy;
+
+    const int64_t ib = i_padded / QK8_1; // block index
+    const int64_t iqs = i_padded % QK8_1; // quant index
+
+    float xi = ix0 < kx ? x[ix1*kx + ix0] : 0.0f;
+    xi = s_before*xi;
+    xi = s_after * tanh(xi);
+    xi = xi > 0.0f ? xi*xi : 0.0f;
+
+    float amax = warp_reduce_max(xi);
+
+    const float d = amax / 127;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const float sum = d*warp_reduce_sum(float(q));
+
+    y[ib].qs[iqs] = q;
+
+    if (iqs > 0) {
+        return;
+    }
+
+    y[ib].ds = make_half2(d, sum);
+
+    //reinterpret_cast<half&>(y[ib].ds.x) = d;
+    //reinterpret_cast<half&>(y[ib].ds.y) = sum;
+}
+
 static __global__ void quantize_q8_1(const float * __restrict__ x, void * __restrict__ vy, const int64_t kx, const int64_t kx0_padded, const uint64_t stride) {
     const int64_t ix0 = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
 
@@ -367,6 +406,23 @@ void quantize_row_q8_1_cuda(
         return;
     }
     quantize_q8_1<<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx0_padded);
+}
+
+void quantize_row_q8_1_relu_softcap_cuda(
+    const float * x, void * vy, const int64_t kx0, const int64_t kx1, const int64_t channels,
+    const int64_t kx0_padded, const ggml_type type_x, cudaStream_t stream, float s_before, float s_after) {
+
+    GGML_ASSERT(kx0_padded % QK8_1 == 0);
+
+    const int64_t block_num_x = (kx0_padded + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
+    const dim3 num_blocks(block_num_x, kx1*channels, 1);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+    if ((type_x == GGML_TYPE_IQ4_NT || type_x == GGML_TYPE_IQ3_NT) && kx1 > 1) {
+        GGML_ASSERT(kx0_padded % 256 == 0);
+        quantize_q8_1_nt<<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx0_padded);
+        return;
+    }
+    quantize_q8_1_relu_softcap<<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx0_padded, s_before, s_after);
 }
 
 void quantize_mmq_q8_1_cuda(
