@@ -589,6 +589,7 @@ void server_slot::reset() {
     n_past = 0;
     n_past_prompt = 0;
     n_past_lcp = -1;
+    n_past_msg = -1;
     n_discarded_prompt = 0;
     n_kept_prompt = 0;
     prompt_batch_i0 = -1;
@@ -1291,6 +1292,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     slot.oai_resp_fc_id.clear();
     slot.params.timings_per_token = json_value(data, "timings_per_token", false);
     slot.params.return_tokens = json_value(data, "return_tokens", false);
+    slot.params.n_last_content = json_value(data, "n_last_content", 0);
     slot.params.stream = json_value(data, "stream", false);
     auto stream_opt = json_value(data, "stream_options", json::object());
     slot.params.include_usage = json_value(stream_opt, "include_usage", false);
@@ -4735,6 +4737,20 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
     return do_checkpoint;
 }
 
+static int32_t last_message_start(const server_slot & slot) {
+    int32_t n_bytes = slot.params.n_last_content;
+    for (int32_t i = slot.n_prompt_tokens - 1; n_bytes > 0 && i >= 64; --i) {
+        if (slot.prompt_tokens[i] == LLAMA_TOKEN_NULL) {
+            break;
+        }
+        n_bytes -= (int32_t)common_token_to_piece(slot.ctx, slot.prompt_tokens[i], true).size();
+        if (n_bytes <= 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t n_batch,  int32_t & batch_type) {
     if (params_base.cont_batching || batch.n_tokens == 0) {
         for (auto& slot : slots) {
@@ -4940,6 +4956,10 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         }
                     }
                     apply_checkpoint(slot);
+                    if (params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP && params_base.do_checkpoint &&
+                        slot.params.cache_prompt && slot.n_past_prompt == 0) {
+                        slot.n_past_msg = last_message_start(slot);
+                    }
                     slot.n_prompt_tokens_cache = slot.n_past_prompt;
                     slot.n_prompt_tokens_processed = 0;
                 }
@@ -5076,6 +5096,10 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         slot.do_checkpoint = true;
                         slot.do_checkpoint_lcp = true;
                         slot.n_past_lcp = -1;
+                    }
+                    if (slot.n_past_prompt == slot.n_past_msg) {
+                        slot.do_checkpoint = true;
+                        slot.do_checkpoint_lcp = true;
                     }
                     if (params_base.do_checkpoint && slot.n_prompt_tokens - slot.n_past_prompt == params_base.ctx_checkpoints_tolerance) {
                         slot.do_checkpoint = true;
