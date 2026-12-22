@@ -477,6 +477,10 @@ void server_context::init() {
         params_base.cache_ram_mib    = 0;
         reuse_forced_off = true;
     }
+    if (params_base.ctx_checkpoints_n < 2 && params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP) {
+        // lcp needs a root and a prompt-end checkpoint
+        params_base.ctx_checkpoint_eviction = COMMON_CHECKPOINT_EVICTION_VARIANCE;
+    }
 
     if (params_base.cache_ram_mib != 0 && llama_model_supports_partial_kv_reuse(model)) {
         if (params_base.cache_ram_mib < 0) {
@@ -4653,9 +4657,7 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
         const int64_t t_start = ggml_time_us();
         const bool is_lcp = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP;
         const bool mark_lcp_root = is_lcp && slot.do_checkpoint_lcp;
-        const size_t effective_cap = is_lcp
-            ? std::max<size_t>(2, (size_t)params_base.ctx_checkpoints_n)
-            : (size_t)params_base.ctx_checkpoints_n;
+        const size_t effective_cap = (size_t)params_base.ctx_checkpoints_n;
         // with 2 checkpoints a root and a prompt end fill the list
         if (is_lcp && !prompt_end && slot.server_cached_prompt.checkpoints.size() >= effective_cap &&
             slot.server_cached_prompt.checkpoints.back().prompt_end &&
