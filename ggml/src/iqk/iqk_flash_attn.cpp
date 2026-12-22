@@ -8,6 +8,9 @@
 #include "iqk_mul_mat.h"
 #include "iqk_flash_impl.h"
 #include "ggml.h"
+#ifdef GGML_NUMA_SHARD
+#include "ggml-numa.h"
+#endif
 
 #if defined IQK_IMPLEMENT && defined GGML_IQK_FLASH_ATTENTION
 
@@ -440,6 +443,29 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                          this_qkv, nullptr, nullptr)) return false;
                 return true;
             }
+            auto work_k = (char *)work_buffer_in + ith*work_size;
+#ifdef GGML_NUMA_SHARD
+            // Shared-list QSA verification. Give each (query, KV head) its own worker
+            // and keep the original private scratch slot. Each head still visits the
+            // same selected cells in order, with no cross-worker softmax reduction.
+            if (neq1 >= 2 && neq1 <= 7 && nek2 > 1 && nek2 == nev2 && neq2 % nek2 == 0 && nek2 <= nth/neq1 &&
+                    !mask && !sinks && !rs && k != v && ggml_numa_shard_active()) {
+                // Spread jobs over the full team so both sockets use their local K/V.
+                const int jobs = neq1 * nek2;
+                const int job = int(int64_t(ith) * jobs / nth);
+                if (job == int64_t(ith + 1) * jobs / nth) return true;
+                const int head = job % nek2;
+                row_size_k /= nek2;
+                row_size_v /= nek2;
+                neq2 /= nek2;
+                k = (const char *)k + head*nbk2;
+                v = (const char *)v + head*nbv2;
+                q = (const char *)q + head*neq2*nbq2;
+                qkv += head*neq2*nb1/sizeof(float);
+                ith = job / nek2;
+                nek2 = 1;
+            }
+#endif
             int npt = (neq1 + nth - 1)/nth;
             int ith_mid = nth;
             int neq1_this_thread = npt;
@@ -452,7 +478,6 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                     first = ith_mid*npt + (ith - ith_mid)*neq1_this_thread;
                 }
             }
-            auto work_k = (char *)work_buffer_in + ith*work_size;
             auto work_v = work_k + row_size_k*indexer->ne[0];
             auto work_m = (ggml_fp16_t *)(work_v + row_size_v*indexer->ne[0]);
             thread_local std::vector<int> last_idx;
