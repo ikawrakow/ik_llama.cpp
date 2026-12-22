@@ -25,7 +25,9 @@ ggml_cgraph * llm_build_context::build_muse_glimmer() {
     struct ggml_tensor * inp_pos = build_inp_pos();
 
     ggml_tensor * KQ_mask     = build_inp_KQ_mask();
-    ggml_tensor * KQ_mask_swa = build_inp_KQ_mask_swa();
+    ggml_tensor * KQ_mask_swa = kv_self.any_compacted()
+        ? build_swa_mask_for_graph(hparams.n_swa, true)
+        : build_inp_KQ_mask_swa();
 
     auto inp_out_ids = n_tokens > 1 ? build_inp_out_ids() : nullptr;
 

@@ -869,6 +869,7 @@ struct llama_model {
             || arch == LLM_ARCH_RICURSIVE
             || arch == LLM_ARCH_INKLING2_LOOP
             || arch == LLM_ARCH_DORY
+            || arch == LLM_ARCH_MUSE_GLIMMER
             || supports_dflash_swa_compress() ;
     }
 
