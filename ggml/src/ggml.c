@@ -15720,6 +15720,7 @@ static void ggml_compute_forward_mul_f32(
     const struct ggml_tensor * src1 = dst->src[1];
 
     GGML_ASSERT(ggml_can_repeat(src1, src0) && ggml_are_same_shape(src0, dst));
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16);
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -15750,6 +15751,47 @@ static void ggml_compute_forward_mul_f32(
 
     GGML_ASSERT( nb0 == sizeof(float));
     GGML_ASSERT(nb00 == sizeof(float));
+
+    if (src1->type != GGML_TYPE_F32) {
+        GGML_ASSERT(nb10 == ggml_type_size(src1->type));
+        for (int64_t ir = ith; ir < nr; ir += nth) {
+            const int64_t i03 = ir/(ne02*ne01);
+            const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+            const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
+
+            const int64_t i13 = i03 % ne13;
+            const int64_t i12 = i02 % ne12;
+            const int64_t i11 = i01 % ne11;
+            const int64_t nr0 = ne00 / ne10;
+
+            float * dst_ptr  = (float *) ((char *) dst->data  + i03*nb3  + i02*nb2  + i01*nb1 );
+            float * src0_ptr = (float *) ((char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
+            char  * src1_ptr = (char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11;
+
+            if (ne10 == 1) {
+                float c = src1->type == GGML_TYPE_F16 ? GGML_FP16_TO_FP32(*(const ggml_half *)src1_ptr) : GGML_BF16_TO_FP32(*(const ggml_bf16_t *)src1_ptr);
+                for (int i = 0; i < (int)ne00; ++i) dst_ptr[i] = c * src0_ptr[i];
+            } else {
+                for (int r = 0; r < nr0; ++r) {
+                    if (src1->type == GGML_TYPE_F16) {
+                        const ggml_half * src1_f16 = (const ggml_half *)src1_ptr;
+                        for (int i = 0; i < (int)ne10; ++i) {
+                            dst_ptr[i] = src0_ptr[i] * GGML_FP16_TO_FP32(src1_f16[i]);
+                        }
+                    } else {
+                        const ggml_bf16_t * src1_bf16 = (const ggml_bf16_t *)src1_ptr;
+                        for (int i = 0; i < (int)ne10; ++i) {
+                            dst_ptr[i] = src0_ptr[i] * GGML_BF16_TO_FP32(src1_bf16[i]);
+                        }
+                    }
+                    src0_ptr += ne10;
+                    dst_ptr  += ne10;
+                }
+            }
+        }
+
+        return;
+    }
 
     if (nb10 == sizeof(float)) {
         for (int64_t ir = ith; ir < nr; ir += nth) {
@@ -15818,7 +15860,7 @@ static void ggml_compute_forward_mul(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
-    GGML_ASSERT(src1->type == GGML_TYPE_F32 && "only f32 src1 supported for now");
+    GGML_ASSERT((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16) && "only float src1 supported for now");
 
     switch (src0->type) {
         case GGML_TYPE_F32:
