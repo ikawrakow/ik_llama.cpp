@@ -137,7 +137,7 @@ void llama_sample_top_k_impl(struct llama_sampling * smpl, llama_token_data_arra
     const int64_t t_start_sample_us = ggml_time_us();
 
     if (k <= 0) {
-        k = candidates->size;
+        return;
     }
 
     k = std::max(k, (int) min_keep);
@@ -195,24 +195,22 @@ void llama_sample_min_p_impl(struct llama_sampling * smpl, llama_token_data_arra
 
     // if the candidates aren't sorted, try the unsorted implementation first
     if (!candidates->sorted) {
-        std::vector<llama_token_data> filtered_tokens;
-
         float max_logit = -FLT_MAX;
         for (size_t i = 0; i < candidates->size; ++i) {
             max_logit = std::max(max_logit, candidates->data[i].logit);
         }
         const float min_logit = max_logit + logf(p); // min logit for p_i >= p * p_max
 
+        size_t n_keep = 0;
         for (size_t i = 0; i < candidates->size; ++i) {
             if (candidates->data[i].logit >= min_logit) {
-                filtered_tokens.push_back(candidates->data[i]);
+                std::swap(candidates->data[n_keep++], candidates->data[i]);
             }
         }
 
         // if we have enough values the operation was a success
-        if (filtered_tokens.size() >= min_keep) {
-            memcpy(candidates->data, filtered_tokens.data(), filtered_tokens.size()*sizeof(llama_token_data));
-            candidates->size = filtered_tokens.size();
+        if (n_keep >= min_keep) {
+            candidates->size = n_keep;
             min_p_applied = true;
         }
     }
@@ -510,7 +508,7 @@ void llama_sample_top_n_sigma_impl(struct llama_sampling * smpl, llama_token_dat
     int n_use = 0;
     for (int i = 0; i < (int)candidates->size; ++i) {
         if (candidates->data[i].logit >= thresh) {
-            candidates->data[n_use++] = candidates->data[i];
+            std::swap(candidates->data[n_use++], candidates->data[i]);
         }
     }
     if (n_use < (int)candidates->size) {
