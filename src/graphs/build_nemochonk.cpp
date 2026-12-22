@@ -153,7 +153,7 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
         return build_mhc_weighted_sum(residual, weights, n_embd, streams);
     };
     auto write = [&](ggml_tensor * update, ggml_tensor * mix, ggml_tensor * gain) {
-        if (mix->type != GGML_TYPE_F32) {
+        if (mix->type != GGML_TYPE_F32 && mix->type != GGML_TYPE_F16 && mix->type != GGML_TYPE_BF16) {
             mix = ggml_cast(ctx0, mix, GGML_TYPE_F32);
         }
         auto keep = ggml_view_2d(ctx0, mix, 1, streams, mix->nb[0] + mix->nb[1], 0);
