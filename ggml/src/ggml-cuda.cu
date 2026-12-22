@@ -4007,17 +4007,20 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
         0, src0->ne[1], 1, src1_padded_col_size, stream);
     CUDA_CHECK(cudaGetLastError());
 
-    // TODO: fuse this into ggml_cuda_op_mul_mat_vec_q_id
-    ggml_cuda_op_softcap_relu(ctx, relu);
-    CUDA_CHECK(cudaGetLastError());
+    //// TODO: fuse this into ggml_cuda_op_mul_mat_vec_q_id
+    //ggml_cuda_op_softcap_relu(ctx, relu);
+    //CUDA_CHECK(cudaGetLastError());
 
     const int64_t dst_padded_col_size = GGML_PAD(relu->ne[0], MATRIX_ROW_PADDING);
     GGML_ASSERT(relu->ne[0] % QK8_1 == 0);
     auto dst_row_size = dst_padded_col_size*sizeof(block_q8_1)/QK8_1;
     auto dst_ddq_size = n_ids*dst_row_size;
     ggml_cuda_pool_alloc<char> dst_quantized(ctx.pool(), dst_ddq_size*Ny);
-    quantize_row_q8_1_cuda((const float *)relu->data, (void *)dst_quantized.get(), relu->ne[0], 1, n_ids*Ny,
-                dst_padded_col_size, down->src[0]->type, stream);
+    //quantize_row_q8_1_cuda((const float *)relu->data, (void *)dst_quantized.get(), relu->ne[0], 1, n_ids*Ny,
+    //            dst_padded_col_size, down->src[0]->type, stream);
+    auto scales = (const float *)softcap->op_params;
+    quantize_row_q8_1_relu_softcap_cuda((const float *)dst->data, (void *)dst_quantized.get(), relu->ne[0], 1, n_ids*Ny,
+                dst_padded_col_size, down->src[0]->type, stream, scales[0], scales[1]);
     CUDA_CHECK(cudaGetLastError());
 
     auto local_next = *down;
