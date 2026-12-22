@@ -4922,6 +4922,11 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             // ple.* layout: the shared Engram table (qwen4exp: the PLE table), host-resident and read by get_rows like engram_embd
             continue;
         }
+        if (model.arch == LLM_ARCH_DEEPSEEK41 && name.find(".engram_embd.weight") != std::string::npos) {
+            // per-layer Engram tables (e.g. from the separate ngram GGUF) are created in the
+            // input/host context and are not layer tensors; do not count them in fit sizing
+            continue;
+        }
         if (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_RAON1_NANO) {
             if (name == "per_layer_token_embd.weight" ||
                 name == "per_layer_model_proj.weight" ||
