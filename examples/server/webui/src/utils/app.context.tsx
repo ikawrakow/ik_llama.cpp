@@ -11,6 +11,7 @@ import {
 import StorageUtils from './storage';
 import {
   filterThoughtFromMsgs,
+  moveThoughtToReasoningContent,
   normalizeMsgsForAPI,
   normalizeMsgsForTextAPI,
   getSSEStreamAsync,
@@ -235,6 +236,8 @@ export const AppContextProvider = ({
       let prompt='';
       if (config.excludeThoughtOnReq) {
         messages = filterThoughtFromMsgs(messages);
+      } else if (config.completionType !== 'Text') {
+        messages = moveThoughtToReasoningContent(messages);
       }
       let isText = config.completionType==='Text';
       if (isText) {
