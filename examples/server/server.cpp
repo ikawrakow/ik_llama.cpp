@@ -1329,7 +1329,7 @@ int main(int argc, char ** argv) {
                                 sink.write(ev_done.data(), ev_done.size());
                             }
                             sink.done();
-                            return false; // no more data, go to on_complete()
+                            return true; // no more data, go to on_complete()
                         }
                     }
 
@@ -1368,7 +1368,7 @@ int main(int argc, char ** argv) {
                             sink.write(ev_done.data(), ev_done.size());
                         }
                         sink.done();
-                        return false; // no more data, go to on_complete()
+                        return true; // no more data, go to on_complete()
                     }
 
                     // has next data, continue
