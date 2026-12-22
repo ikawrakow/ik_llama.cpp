@@ -2465,12 +2465,6 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
 
         std::string name = ggml_get_name(tensor);
 
-        if (is_repack_forbidden(name)) {
-            // We do not want to spend time estimating an imatrix for token embeddings,
-            // per layer embeddings, engrams, etc.
-            continue;
-        }
-
         if (!ml.use_mmap) {
             if (read_data.size() < ggml_nbytes(tensor)) {
                 read_data.resize(ggml_nbytes(tensor));
@@ -2569,6 +2563,13 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
             std::memset(sum_c.data(), 0, tensor->ne[0]*tensor->ne[2]*sizeof(float));
             auto result_c = sum_c.data();
             auto result_r = sum_r.data();
+            // --estimate-debias: the quantizer weights each element by
+            //   sqrt(sigma^2 + w^2),  sigma^2 = mean of the row,
+            // so the importance a column gets back from the quantizer is proportional to the
+            // mean of sqrt(sigma^2 + w_ij^2) over its rows.  Undo that: divide the column
+            // importance by that mean (and renormalise by its global mean).
+            const bool debias = params->estimate_debias;
+            std::vector<float> deb(debias ? size_t(tensor->ne[0]) : 0, 0.f);
             for (int i02 = 0; i02 < int(tensor->ne[2]); ++i02) {
                 auto values = f32_data + i02*tensor->ne[0]*tensor->ne[1];
                 for (int row = 0; row < int(tensor->ne[1]); ++row) {
@@ -2577,6 +2578,12 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
                         float v2 = values[j]*values[j];
                         result_c[j] += values[j]*values[j];
                         sum += v2;
+                    }
+                    if (debias) {
+                        const float ms = sum / float(tensor->ne[0]);
+                        for (int j = 0; j < int(tensor->ne[0]); ++j) {
+                            deb[size_t(j)] += sqrtf(ms + values[j]*values[j]);
+                        }
                     }
                     result_r[row] = sum;
                     values += tensor->ne[0];
@@ -2589,6 +2596,15 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
                 if (sum_c > 0) {
                     float norm = float(1./sum_c);
                     for (int j = 0; j < int(tensor->ne[0]); ++j) result_c[j] = 2.0f + result_c[j]*norm;
+                    if (debias) {
+                        double dm = 0;
+                        for (int j = 0; j < int(tensor->ne[0]); ++j) dm += double(deb[size_t(j)]);
+                        dm /= double(tensor->ne[0] * tensor->ne[1]);
+                        if (dm > 1e-30) for (int j = 0; j < int(tensor->ne[0]); ++j) {
+                            const double dj = double(deb[size_t(j)]) / double(tensor->ne[1]);
+                            result_c[j] = float(double(result_c[j]) * (dm / std::max(dj, 1e-30)));
+                        }
+                    }
                 }
                 if (sum_r > 0) {
                     float norm = float(1./sum_r);
