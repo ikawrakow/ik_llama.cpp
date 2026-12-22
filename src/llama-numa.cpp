@@ -410,7 +410,13 @@ static bool llama_name_ends_with(const char * name, const char * suffix) {
 // Token-indexed embeddings and expert-routing tables stay complete in one original buffer,
 // with their two halves placed on the two nodes. A tied output head is copied to both nodes instead.
 static bool llama_numa_is_lookup_table(const ggml_tensor * t) {
-    for (const char * suffix : { "token_embd.weight", "ffn_gate_tid2eid.weight" }) {
+    for (const char * suffix : {
+            "token_embd.weight",
+            "ffn_gate_tid2eid.weight",
+            "selector_predecessor.weight",
+            "selector_successor.weight",
+            "markov_w1.weight",
+    }) {
         if (llama_name_ends_with(t->name, suffix)) return true;
     }
     return false;
