@@ -81,10 +81,12 @@ static void llama_sort(llama_token_data_array * candidates, int32_t k) {
             bucket_ptrs.push_back(ptr);
             ptr += histo[j];
         }
+        int nsel = 0;
         for (int i = 0; i < (int)candidates->size; ++i) {
             int j = bucket_idx[i];
             if (j >= ib) {
                 *bucket_ptrs[nbuckets-1-j]++ = candidates->data[i];
+                candidates->data[i] = candidates->data[nsel++];
             }
         }
 
@@ -97,7 +99,7 @@ static void llama_sort(llama_token_data_array * candidates, int32_t k) {
         }
         std::partial_sort(ptr, ptr + k - ndone, ptr + histo[ib], comp);
 
-        std::memcpy(candidates->data, tmp_tokens.data(), k*sizeof(llama_token_data));
+        std::memcpy(candidates->data, tmp_tokens.data(), nhave*sizeof(llama_token_data));
 
     }
     candidates->sorted = true;
