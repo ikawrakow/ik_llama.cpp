@@ -2672,7 +2672,6 @@ void ggml_cuda_op_mul_mat(
                 if (src1_is_contiguous) {
                     quantize_src1(dev[id].src1_ddf, dev[id].src1_ddq, ne10, ne11, ne12*ne13, src1_padded_col_size, src0->type, stream);
                 } else {
-                    //printf("Calling quantize_tensor_q8_1_cuda for %s\n", src0->name);
                     quantize_tensor_q8_1_cuda(src1, dev[id].src1_ddq, src0->type, stream);
                 }
                 CUDA_CHECK(cudaGetLastError());
@@ -2766,7 +2765,6 @@ void ggml_cuda_op_mul_mat(
                     }
                 } else if (src1_on_device && !src1_is_contiguous) {
                     if (!quantization_done) {
-                        //printf("Copying %s\n", src1->name);
                         CUDA_CHECK(ggml_cuda_cpy_tensor_2d(
                                     src1_ddf_i, src1, i03, i02, src1_col_0, src1_col_0+src1_ncols, stream));
                     }
@@ -2775,7 +2773,6 @@ void ggml_cuda_op_mul_mat(
                 }
 
                 if (quantize_src1 && !src1_is_contiguous && !quantization_done) {
-                    //printf("Quantizing %s\n", src1->name);
                     quantize_src1(src1_ddf_i, src1_ddq_i, ne10, src1_ncols, 1, src1_padded_col_size, src0->type, stream);
                     CUDA_CHECK(cudaGetLastError());
                 }
@@ -5886,8 +5883,10 @@ static inline ggml_cuda_graph * ggml_cuda_get_graph(ggml_backend_cuda_context & 
     return graph.get();
 }
 
-static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph * graph, ggml_cgraph * cgraph,
-    bool use_cuda_graph, cudaStream_t stream) {
+static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_backend_cuda_context & ctx, ggml_cuda_graph * graph,
+        ggml_cgraph * cgraph, bool use_cuda_graph) {
+
+    auto stream = ctx.stream();
 
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
     graph->cpy_dest_ptrs.clear();
@@ -5908,12 +5907,20 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
             break;
         }
 
-        if (node->op == GGML_OP_MUL_MAT_ID && (node->ne[2] != 1 || node->src[2]->ne[0] != 1) && !ggml_cuda_mul_mat_id_thin_ok(node)) {
-            use_cuda_graph = false; // This node type is not supported by CUDA graph capture
+        if (node->op == GGML_OP_MUL_MAT_ID && !ggml_cuda_mul_mat_id_thin_ok(node)) {
+            auto src0 = node->src[0];
+            auto src1 = node->src[1];
+            auto & dev = ggml_cuda_info().devices[ctx.device];
+            if (!((src1->ne[2] <= ctx.mmq_id_thresh*src0->ne[2] ||
+                (ggml_cuda_can_mul_mat_nvfp4_id(src0, src1, dev.cc) && ggml_cuda_can_compute_row_ids(ctx.device, src1->ne[2]))) &&
+                ggml_is_quantized(src0->type) &&
+                ggml_cuda_can_use_mmq_id(src0->type, dev.cc, src1->ne[2]))) {
+                use_cuda_graph = false; // This node type is not supported by CUDA graph capture
 #ifndef NDEBUG
-            GGML_CUDA_LOG_DEBUG("%s(%s): disabling CUDA graphs due to unsupported node type %ld %ld\n",
+                GGML_CUDA_LOG_DEBUG("%s(%s): disabling CUDA graphs due to unsupported node type %ld %ld\n",
                     __func__, node->src[0]->name, node->ne[2], node->src[2]->ne[0]);
 #endif
+            }
         }
         if (node->op == GGML_OP_MOE_FUSED_UP_GATE) {
             auto src0_1 = node->src[0];
@@ -6199,7 +6206,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     if (use_cuda_graph) {
         cuda_graph_update_required = is_cuda_graph_update_required(graph, cgraph);
 
-        use_cuda_graph = check_node_graph_compatibility_and_refresh_copy_ops(graph, cgraph, use_cuda_graph, cuda_ctx->stream());
+        use_cuda_graph = check_node_graph_compatibility_and_refresh_copy_ops(*cuda_ctx, graph, cgraph, use_cuda_graph);
 
         // Disable CUDA graphs (from the next token) if the use-case is demanding too many consecutive graph updates.
         if (use_cuda_graph) {
@@ -6210,7 +6217,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             }
         }
 
-        if (graph->number_consecutive_updates >= 4) {
+        if (graph->number_consecutive_updates >= 8) { // 4) {
             graph->disable_due_to_too_many_updates = true;
             use_cuda_graph = false;
             cuda_ctx->cur_graph = nullptr;
