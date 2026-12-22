@@ -355,6 +355,10 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     auto w = dst->src[9];
     if (rs && (Dk != 128 || Dv != 128)) return false;
 
+    if (indexer && neq1 == 1 && nek1 < neq2/nek2*indexer->ne[0]) {
+        indexer = nullptr;
+    }
+
     if (indexer && indexer->type == GGML_TYPE_I32) {
         // an unsupported K/V type must reach the abort below, as without the indexer, not the generic indexer path
         if (indexer->ne[0] < nek1 && neq3 == 1 && nek3 == 1 && nev3 == 1 && nek2 > 1 && indexer->ne[1] == nek2 &&
