@@ -105,15 +105,22 @@ static void llama_sort(llama_token_data_array * candidates, int32_t k) {
     candidates->sorted = true;
 }
 
-void llama_sample_softmax_impl(struct llama_sampling * smpl, llama_token_data_array * candidates, bool normalize) {
+void llama_sample_softmax_impl(struct llama_sampling * smpl, llama_token_data_array * candidates, bool normalize, bool sort) {
     GGML_ASSERT(candidates->size > 0);
 
     const int64_t t_start_sample_us = ggml_time_us();
 
     // Sort the logits in descending order if necessary
-    llama_sort(candidates, -1);
+    if (sort) {
+        llama_sort(candidates, -1);
+    }
 
     float max_l = candidates->data[0].logit;
+    if (!candidates->sorted) {
+        for (size_t i = 1; i < candidates->size; ++i) {
+            max_l = std::max(max_l, candidates->data[i].logit);
+        }
+    }
     float cum_sum = 0.0f;
     for (size_t i = 0; i < candidates->size; ++i) {
         float p = expf(candidates->data[i].logit - max_l);
