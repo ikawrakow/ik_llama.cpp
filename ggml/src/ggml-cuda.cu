@@ -6808,6 +6808,7 @@ struct cuda_params {
     bool use_cuda_graph = false;
 #endif
     bool enable_p2p = true;
+    bool oom_recovery = false;
 };
 
 static std::vector<std::string> string_split(const std::string& str, const std::string& delimiter) {
@@ -6892,12 +6893,21 @@ static cuda_params ggml_cuda_parse_params(const char * params_string) {
                 is_good = read_value(parsed[1], params.max_graphs);
             }
 #endif
+            else if (parsed[0] == "oom-recovery") {
+                is_good = read_value(parsed[1], params.oom_recovery);
+            }
         }
         if (!is_good) {
             GGML_CUDA_LOG_WARN("%s: invalid parameter %s (%d) -> ignored\n", __func__, value.c_str(), (int)parsed.size());
         }
     }
     return params;
+}
+
+GGML_CALL bool ggml_backend_cuda_oom_recovery_enabled(const void * param_string) {
+    if (!param_string) return false;
+    auto params = ggml_cuda_parse_params((const char *)param_string);
+    return params.oom_recovery;
 }
 
 GGML_CALL ggml_backend_t ggml_backend_cuda_init(int device, [[maybe_unused]] const void * param_string, const void * model) {
