@@ -4616,7 +4616,6 @@ static void enforce_checkpoint_memory(server_slot & slot, int cap_total, int ram
     auto & ckpts = slot.server_cached_prompt.checkpoints;
     const bool is_lcp = eviction == COMMON_CHECKPOINT_EVICTION_LCP;
     const bool use_variance = eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
-                              eviction == COMMON_CHECKPOINT_EVICTION_AUTO ||
                               (is_lcp && cap_total >= 4);
     if (!dir.empty() && ram_live >= 0) {
         while ((int) count_resident_ckpts(ckpts) > ram_live) {
@@ -4708,9 +4707,7 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
                     it = it_root;
                 }
             } else {
-                const bool use_variance = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
-                                          params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_AUTO;
-                it = select_checkpoint_victim(ckpts, use_variance, false);
+                it = select_checkpoint_victim(ckpts, params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE, false);
             }
             if (it == slot.server_cached_prompt.checkpoints.end()) {
                 break;
