@@ -1165,6 +1165,7 @@ public:
             std::unordered_set<std::string> required;
             std::vector<std::pair<std::string, json>> properties;
             std::map<std::string, size_t> enum_values;
+            std::vector<json> leaves;
             const std::string& hybrid_name = name;
             std::function<void(const json &, bool)> add_component = [&](const json & comp_schema, bool is_required) {
                 if (comp_schema.contains("$ref")) {
@@ -1184,8 +1185,10 @@ public:
                         }
                         enum_values[rule] += 1;
                     }
-                } else {
-                  // todo warning
+                } else if (is_required && !comp_schema.empty()) {
+                    // Direct non-structural children are used for merging. anyOf alternatives are not merged.
+                    // Empty schemas are skipped.
+                    leaves.push_back(comp_schema);
                 }
             };
             for (const auto & t : schema["allOf"]) {
@@ -1206,6 +1209,50 @@ public:
                 }
                 if (!enum_intersection.empty()) {
                     return _add_rule(rule_name, "(" + string_join(enum_intersection, " | ") + ") space");
+                }
+            }
+            if (properties.empty() && !leaves.empty()) {
+                if (leaves.size() == 1) {
+                    return visit(leaves[0], name);
+                }
+                bool all_numeric = true;
+                bool any_integer = false;
+                int64_t lo = std::numeric_limits<int64_t>::min();
+                int64_t hi = std::numeric_limits<int64_t>::max();
+                for (const auto & leaf : leaves) {
+                    const json leaf_type = leaf.contains("type") ? leaf["type"] : json();
+                    if (leaf_type == "integer") {
+                        any_integer = true;
+                        if (leaf.contains("minimum")) {
+                            lo = std::max(lo, leaf["minimum"].get<int64_t>());
+                        } else if (leaf.contains("exclusiveMinimum")) {
+                            lo = std::max(lo, leaf["exclusiveMinimum"].get<int64_t>() + 1);
+                        }
+                        if (leaf.contains("maximum")) {
+                            hi = std::min(hi, leaf["maximum"].get<int64_t>());
+                        } else if (leaf.contains("exclusiveMaximum")) {
+                            hi = std::min(hi, leaf["exclusiveMaximum"].get<int64_t>() - 1);
+                        }
+                    } else if (leaf_type != "number") {
+                        all_numeric = false;
+                    }
+                }
+                if (all_numeric) {
+                    if (lo > hi) {
+                        _errors.push_back("allOf has an empty numeric range");
+                        return "";
+                    }
+                    if (any_integer) {
+                        json merged = {{"type", "integer"}};
+                        if (lo != std::numeric_limits<int64_t>::min()) {
+                            merged["minimum"] = lo;
+                        }
+                        if (hi != std::numeric_limits<int64_t>::max()) {
+                            merged["maximum"] = hi;
+                        }
+                        return visit(merged, name);
+                    }
+                    return visit(leaves[0], name);
                 }
             }
             return _add_rule(rule_name, _build_object_rule(properties, required, hybrid_name, json()));
