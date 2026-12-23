@@ -252,8 +252,8 @@ struct server_context {
     std::vector<control_vector_container> control_vectors;
 
     std::vector<float> lora_applied;   // LoRA scales currently set on ctx
+    std::vector<float> lora_batch;     // LoRA scales of the current batch
     int32_t lora_n_held = 0;           // iterations since lora_applied was last changed
-    std::vector<float> system_lora;    // LoRA scales the system prompt KV was computed with
     std::map<std::string, std::vector<float>> lora_aliases; // --lora-alias: model name -> LoRA scales
 
     std::vector<std::string> vocab_pieces;
@@ -318,12 +318,13 @@ struct server_context {
 
     server_slot* get_available_slot(const server_task& task);
 
+    std::vector<float> default_lora() const;
+
     bool parse_lora_request(const json& data, std::vector<float>& scales, std::string& error) const;
 
     void apply_lora(const std::vector<float>& scales);
 
     void select_batch_lora();
-    std::vector<float> lora_batch;
 
     void slot_clear_cache(server_slot& slot);
 

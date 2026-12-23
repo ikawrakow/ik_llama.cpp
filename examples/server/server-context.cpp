@@ -248,6 +248,11 @@ server_context::~server_context() {
     llama_batch_free(batch);
 }
 
+// very large scales overflow and leave NaNs in the KV cache that break all later requests
+static bool lora_scale_valid(double scale) {
+    return std::fabs(scale) <= 1000.0;
+}
+
 bool server_context::load_model(const gpt_params& params_) {
     params_base = params_;
 
@@ -267,10 +272,7 @@ bool server_context::load_model(const gpt_params& params_) {
             la.scale = 0.0f;
         }
     }
-    lora_applied.clear();
-    for (const auto & la : lora_adapters) {
-        lora_applied.push_back(la.scale);
-    }
+    lora_applied = default_lora();
 
     // --lora-alias NAME=ID[:SCALE][,ID[:SCALE]...]
     lora_aliases.clear();
@@ -299,13 +301,17 @@ bool server_context::load_model(const gpt_params& params_) {
                     id = -1;
                 }
                 if (colon != std::string::npos) {
-                    scale = std::stof(item.substr(colon + 1));
+                    const std::string str = item.substr(colon + 1);
+                    scale = std::stof(str, &n);
+                    if (n != str.size() || !lora_scale_valid(scale)) {
+                        id = -1;
+                    }
                 }
             } catch (const std::exception &) {
                 id = -1;
             }
             if (id < 0 || id >= (int) scales.size()) {
-                LOG_ERROR("invalid --lora-alias: bad adapter id", { {"alias", name}, {"spec", spec}, {"n_adapters", scales.size()} });
+                LOG_ERROR("invalid --lora-alias: bad adapter id or scale", { {"alias", name}, {"spec", spec}, {"n_adapters", scales.size()} });
                 return false;
             }
             scales[id] = scale;
@@ -2239,11 +2245,6 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     } while (false);
     slot.prev_elb_states = slot.ctx_sampling->elb_states;
 
-    if (!system_tokens.empty() && task.lora != system_lora) {
-        send_error(task, "system_prompt is computed with the default LoRA adapters and cannot be used with other \"lora\" scales", ERROR_TYPE_INVALID_REQUEST);
-        return false;
-    }
-
     // the KV cache of the slot is only valid for the LoRA scales it was computed with
     if (slot.lora != task.lora) {
         if (!slot.cache_tokens.empty()) {
@@ -2264,11 +2265,16 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     return true;
 }
 
-bool server_context::parse_lora_request(const json& data, std::vector<float>& scales, std::string& error) const {
-    scales.clear();
+std::vector<float> server_context::default_lora() const {
+    std::vector<float> scales;
     for (const auto & la : lora_adapters) {
         scales.push_back(la.scale);
     }
+    return scales;
+}
+
+bool server_context::parse_lora_request(const json& data, std::vector<float>& scales, std::string& error) const {
+    scales = default_lora();
     const auto it = data.find("lora");
     if (it == data.end() || it->is_null()) {
         const auto it_model = data.find("model");
@@ -2291,12 +2297,17 @@ bool server_context::parse_lora_request(const json& data, std::vector<float>& sc
             error = "invalid \"lora\" entry, expected {\"id\": int, \"scale\": float}";
             return false;
         }
-        const int id = entry.at("id").get<int>();
-        if (id < 0 || id >= (int) scales.size()) {
+        const int64_t id = entry.at("id").get<int64_t>();
+        if (id < 0 || id >= (int64_t) scales.size()) {
             error = "invalid adapter id " + std::to_string(id) + " in \"lora\" (" + std::to_string(scales.size()) + " adapters loaded)";
             return false;
         }
-        scales[id] = entry.at("scale").get<float>();
+        const double scale = entry.at("scale").get<double>();
+        if (!lora_scale_valid(scale)) {
+            error = "invalid \"scale\" in \"lora\", must be between -1000 and 1000";
+            return false;
+        }
+        scales[id] = (float) scale;
     }
     return true;
 }
@@ -2319,27 +2330,31 @@ void server_context::select_batch_lora() {
         return slot.state == SLOT_STATE_PROCESSING ||
               (slot.state == SLOT_STATE_IDLE && slot.command == SLOT_COMMAND_LOAD_PROMPT);
     };
-    // keep the applied scales for at least max_wait iterations while a slot uses them,
-    // then switch to the scales of the slot that has waited longest
+    // switch to the scales of the slot that has waited longest: after max_wait iterations of
+    // generation, or after every iteration while a prompt is being processed
     const server_slot * oldest = nullptr;
     bool any_applied = false;
+    bool applied_prompt = false;
     for (const auto & slot : slots) {
         if (!is_pending(slot)) {
             continue;
         }
         if (slot.lora == lora_applied) {
             any_applied = true;
+            if (slot.state == SLOT_STATE_IDLE && slot.command == SLOT_COMMAND_LOAD_PROMPT) {
+                applied_prompt = true;
+            }
         } else if (oldest == nullptr || slot.lora_n_wait > oldest->lora_n_wait) {
             oldest = &slot;
         }
     }
     constexpr int32_t max_wait = 16;
-    if (oldest != nullptr && (!any_applied || lora_n_held >= max_wait)) {
+    if (oldest != nullptr && (!any_applied || applied_prompt || lora_n_held >= max_wait)) {
         lora_batch = oldest->lora;
         lora_n_held = 0;
     } else {
         lora_batch = lora_applied;
-        lora_n_held++;
+        lora_n_held = std::min(lora_n_held + 1, max_wait);
     }
     for (auto & slot : slots) {
         if (!is_pending(slot) || slot.lora == lora_batch) {
@@ -2458,11 +2473,7 @@ void server_context::system_prompt_update() {
         system_tokens = ::common_tokenize(ctx, system_prompt, true);
 
         // the shared system prompt KV is computed with the default LoRA scales
-        system_lora.clear();
-        for (const auto & la : lora_adapters) {
-            system_lora.push_back(la.scale);
-        }
-        apply_lora(system_lora);
+        apply_lora(default_lora());
 
         const int32_t n_batch = llama_n_batch(ctx);
         const int32_t n_tokens_prompt = system_tokens.size();
@@ -3310,11 +3321,12 @@ static bool load_spilled_checkpoint(server_prompt_checkpoint & ckpt) {
     return true;
 }
 
-static size_t save_server_tokens_to_file(const std::string & filename, const server_tokens & tokens) {
+static size_t save_server_tokens_to_file(const std::string & filename, const server_tokens & tokens, const std::vector<float> & lora) {
     std::ofstream file(filename, std::ios::binary);
     json token_json = tokens.to_json();
     token_json["magic"] = LLAMA_SERVER_MAGIC;
     token_json["version"] = LLAMA_SERVER_VERSION;
+    token_json["lora"] = lora;
     size_t pos = 0;
     if (file.is_open()) {
         file << token_json;
@@ -3324,7 +3336,8 @@ static size_t save_server_tokens_to_file(const std::string & filename, const ser
     return pos;
 }
 
-static size_t load_server_tokens_from_file(const std::string & filename,  server_tokens & tokens) {
+static size_t load_server_tokens_from_file(const std::string & filename,  server_tokens & tokens, std::vector<float> & lora) {
+    lora.clear();
     std::ifstream file(filename, std::ios::binary);
     if (!file.is_open()) {
         return 0;
@@ -3343,6 +3356,9 @@ static size_t load_server_tokens_from_file(const std::string & filename,  server
         return 0;
     }
     tokens.from_json(token_json);
+    if (token_json.contains("lora") && token_json.at("lora").is_array()) {
+        lora = token_json.at("lora").get<std::vector<float>>();
+    }
 
     return pos;
 }
@@ -3361,6 +3377,13 @@ void server_context::process_single_task(server_task&& task) {
             std::string error;
             if (!parse_lora_request(task.data, task.lora, error)) {
                 send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
+                break;
+            }
+            const std::string sys_prompt = task.data.contains("system_prompt")
+                ? json_value(task.data, "system_prompt", std::string())
+                : system_prompt;
+            if (!sys_prompt.empty() && task.lora != default_lora()) {
+                send_error(task, "system_prompt is computed with the default LoRA adapters and cannot be used with other \"lora\" scales", ERROR_TYPE_INVALID_REQUEST);
                 break;
             }
         }
@@ -3538,7 +3561,7 @@ void server_context::process_single_task(server_task&& task) {
 
         std::string filename = task.data.at("filename");
         std::string filepath = task.data.at("filepath");
-        save_server_tokens_to_file(filepath+".tokens.json", slot->cache_tokens);
+        save_server_tokens_to_file(filepath+".tokens.json", slot->cache_tokens, slot->lora);
         create_checkpoint(*slot);
         size_t saved = save_checkpoints_to_file(filepath + ".checkpoints", slot->server_cached_prompt.checkpoints);
 
@@ -3588,7 +3611,7 @@ void server_context::process_single_task(server_task&& task) {
             send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
             break;
         }
-        load_server_tokens_from_file(filepath+".tokens.json", slot->cache_tokens);
+        load_server_tokens_from_file(filepath+".tokens.json", slot->cache_tokens, slot->lora);
         size_t loaded = load_checkpoints_from_file(filepath + ".checkpoints", slot->server_cached_prompt.checkpoints);
 
         const int64_t t_end = ggml_time_us();
@@ -3646,8 +3669,27 @@ void server_context::process_single_task(server_task&& task) {
             send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
             break;
         }
+        // the system prompt KV depends on the default scales, recompute it when all slots are idle
+        const bool update_system = !system_prompt.empty() && scales != default_lora();
+        if (update_system) {
+            bool busy = false;
+            for (const auto & slot : slots) {
+                if (slot.state != SLOT_STATE_IDLE || slot.command != SLOT_COMMAND_NONE) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (busy) {
+                queue_tasks.defer(std::move(task));
+                break;
+            }
+        }
         for (size_t i = 0; i < lora_adapters.size(); ++i) {
             lora_adapters[i].scale = scales[i];
+        }
+        if (update_system) {
+            system_prompt_set(system_prompt);
+            system_prompt_update();
         }
         server_task_result result;
         result.id = task.id;

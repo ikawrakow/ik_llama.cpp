@@ -1809,31 +1809,25 @@ int main(int argc, char ** argv) {
         log_prompt(ctx_server.params_base, json::parse(req.body));
         const json body = json::parse(req.body);
         if (!body.is_array()) {
-            throw std::runtime_error("expected an array of {\"id\": int, \"scale\": float}");
-        }
-        const int max_idx = ctx_server.lora_adapters.size();
-
-        json scales = json::array();
-        for (const auto & entry : body) {
-            int id      = entry.at("id");
-            float scale = entry.at("scale");
-            if (0 <= id && id < max_idx) {
-                scales.push_back({ {"id", id}, {"scale", scale} });
-            } else {
-                throw std::runtime_error("invalid adapter id");
-            }
+            res_err(res, format_error_response("expected an array of {\"id\": int, \"scale\": float}", ERROR_TYPE_INVALID_REQUEST));
+            return;
         }
 
         server_task task;
         task.type = SERVER_TASK_TYPE_SET_LORA;
         task.id = ctx_server.queue_tasks.get_new_id();
-        task.data = json{ {"lora", scales} };
+        task.data = json{ {"lora", body} };
         const int id_task = task.id;
         ctx_server.queue_results.add_waiting_task_id(id_task);
         ctx_server.queue_tasks.post(std::move(task));
 
         server_task_result result = ctx_server.queue_results.recv(id_task);
         ctx_server.queue_results.remove_waiting_task_id(id_task);
+
+        if (result.error) {
+            res_err(res, result.data);
+            return;
+        }
 
         res.set_content(result.data.dump(), "application/json");
         res.status = 200; // HTTP OK
