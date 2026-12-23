@@ -51,6 +51,27 @@ static bool f8_w8a8(const ggml_tensor * weight, int cc) {
 }
 
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+static __device__ __forceinline__ void f8_mma_e4m3(
+        float & d0, float & d1, float & d2, float & d3,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ == 1200)
+    constexpr uint32_t unit_scale = 0x7fu;
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(unit_scale), "r"(unit_scale));
+#else
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
 static __device__ __forceinline__ uint8_t f8_encode(float value, float scale) {
     return scale == 0 ? 0 : __nv_cvt_float_to_fp8(__fdiv_rn(value, scale), __NV_SATFINITE, __NV_E4M3);
 }
@@ -346,10 +367,8 @@ static __global__ void __launch_bounds__(NW*32, 1) mul_mat_f8_pp(
                             tile<16, 8, float> acc;
 #pragma unroll
                             for (int k = 0; k < G/32; ++k) {
-                                asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                    : "+f"(acc.x[0]), "+f"(acc.x[1]), "+f"(acc.x[2]), "+f"(acc.x[3])
-                                    : "r"(at[i][k][0]), "r"(at[i][k][1]), "r"(at[i][k][2]), "r"(at[i][k][3]), "r"(bt[k][0]), "r"(bt[k][1]));
+                                f8_mma_e4m3(acc.x[0], acc.x[1], acc.x[2], acc.x[3],
+                                    at[i][k][0], at[i][k][1], at[i][k][2], at[i][k][3], bt[k][0], bt[k][1]);
                             }
                             float row_scale[2];
                             if constexpr (blocked) {
@@ -384,10 +403,8 @@ static __global__ void __launch_bounds__(NW*32, 1) mul_mat_f8_pp(
 #pragma unroll
                         for (int i = 0; i < 2; ++i) {
                             auto & acc = partial[i][j];
-                            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                : "+f"(acc.x[0]), "+f"(acc.x[1]), "+f"(acc.x[2]), "+f"(acc.x[3])
-                                : "r"(at[i][0]), "r"(at[i][1]), "r"(at[i][2]), "r"(at[i][3]), "r"(b0), "r"(b1));
+                            f8_mma_e4m3(acc.x[0], acc.x[1], acc.x[2], acc.x[3],
+                                at[i][0], at[i][1], at[i][2], at[i][3], b0, b1);
                         }
                     }
                     if ((k0+k+32)%G == 0 || k0+k+32 >= n) {
@@ -819,10 +836,7 @@ static __global__ void __launch_bounds__(256, 1) mul_mat_f8_tma(int K, int M, in
                         const uint4 bv = b[q/2], x0 = a[t][i][0][q/2], x1 = a[t][i][1][q/2];
                         const uint32_t b0 = q%2 ? bv.z : bv.x, b1 = q%2 ? bv.w : bv.y;
                         const uint32_t a0 = q%2 ? x0.z : x0.x, a2 = q%2 ? x0.w : x0.y, a1 = q%2 ? x1.z : x1.x, a3 = q%2 ? x1.w : x1.y;
-                        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                            : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                        f8_mma_e4m3(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1);
                     }
                     if constexpr (BLK) {
                         total[t][i][j][0] = fmaf(acc[0], e0*bw[t][i][0], total[t][i][j][0]);
