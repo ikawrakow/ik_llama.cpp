@@ -310,6 +310,9 @@ struct MulMat {
             case GGML_TYPE_IQ4_KS_R16: return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ5_KS_R16: return nrc_y >= 32 ? q8_k_type : type;
 #endif
+#if defined __AVX512F__ && !defined __AVX512BF16__
+            case GGML_TYPE_BF16   : return nrc_y >= 32 ? GGML_TYPE_BF16_R16 : type;
+#endif
             case GGML_TYPE_IQ4_NT : return nrc_y >= k_min_nrc_y ? GGML_TYPE_Q8_K128_R16 : type;
             case GGML_TYPE_IQ3_NT : return nrc_y >= k_min_nrc_y ? GGML_TYPE_Q8_K128_R16 : type;
             case GGML_TYPE_IQ4_KSS: return nrc_y >= k_min_nrc_y ? q8_k_type : type;
@@ -536,7 +539,10 @@ bool iqk_convert_repack(int typeA, int n, const void * vx, size_t bx, void * vy,
             return iqk_convert_nt3_q8_k128_r16(n, vx, bx, vy, nrc_x);
         //case GGML_TYPE_F16:
         //case GGML_TYPE_F32:
-        //case GGML_TYPE_BF16:
+#if defined __AVX512F__ && !defined __AVX512BF16__
+        case GGML_TYPE_BF16:
+            return iqk_convert_bf16_r16(n, vx, bx, vy, nrc_x);
+#endif
         //case GGML_TYPE_BF16_R16:
         //    return iqk_set_kernels_float(ne00, typeA, typeB, mm.funcs);
         case GGML_TYPE_Q2_K:
@@ -710,7 +716,8 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
     const bool f8_q80 = is_f8_q80(typeA, typeB);
     if (Nx/nth < k_min_step && !f8_q80) {
         if (auto dequant_type = MulMat::is_dequant_better(ggml_type(typeA), Ny); Ny >= 64 && dequant_type != ggml_type(typeA) &&
-                Nx%MulMat::num_rows(dequant_type) == 0 && MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
+                Nx%MulMat::num_rows(dequant_type) == 0 && (typeA != GGML_TYPE_BF16 || (Nx/16)*((Ny + 63)/64) >= nth) &&
+                MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
             constexpr int k_y_step = 64;
             const int x_step  = std::max(16, MulMat::num_rows(dequant_type));
             const int ntile_x = (Nx + x_step - 1)/x_step;
@@ -1069,7 +1076,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
 
     auto etypeA = ggml_type(typeA);
     const bool f8_q80 = is_f8_q80(typeA, typeB);
-    if (auto dequant_type = f8_q80 ? f8_q80_type(Nx, Ny) : typeA == GGML_TYPE_F8_E4M3_KS ? etypeA : MulMat::is_dequant_better(etypeA, Ny); dequant_type != etypeA) {
+    if (auto dequant_type = f8_q80 ? f8_q80_type(Nx, Ny) : typeA == GGML_TYPE_F8_E4M3_KS ? etypeA : MulMat::is_dequant_better(etypeA, Ny); dequant_type != etypeA && Nx%MulMat::num_rows(dequant_type) == 0) {
         if (MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
 
             constexpr int k_x_step = 64;

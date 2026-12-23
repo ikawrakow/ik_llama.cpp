@@ -6,6 +6,10 @@
 
 #include <array>
 
+#if defined __AVX512F__ && !defined __AVX512BF16__
+bool iqk_convert_bf16_r16(int n, const void * vx, size_t bx, void * vy, int nrc_x);
+#endif
+
 bool iqk_set_kernels_float(int ne00, int typeA, int typeB, std::array<mul_mat_t, IQK_MAX_NY>& kernels);
 
 bool iqk_set_kernels_f8(int typeA, int typeB, std::array<mul_mat_t, IQK_MAX_NY>& kernels);
