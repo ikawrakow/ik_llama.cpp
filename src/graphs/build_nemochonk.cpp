@@ -82,8 +82,8 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
 
     auto ffn = [&](ggml_tensor * input, ggml_tensor * routed, int il) {
         const auto & layer = model.layers[il];
-        auto up = routed ? layer.ffn_up_shexp : layer.ffn_up;
-        auto down = routed ? layer.ffn_down_shexp : layer.ffn_down;
+        auto up = layer.ffn_up_shexp ? layer.ffn_up_shexp : layer.ffn_up;
+        auto down = layer.ffn_down_shexp ? layer.ffn_down_shexp : layer.ffn_down;
         return llm_build_ffn(ctx0, lctx, layer.ffn_norm, input,
                 up, nullptr, nullptr, nullptr, nullptr, nullptr, down, nullptr, nullptr, nullptr,
                 LLM_FFN_RELU_SQR, LLM_FFN_SEQ, cb, il, gf, false, false, routed);
@@ -164,20 +164,46 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
 
     for (int il = 0; il < blocks; ++il) {
         const auto & layer = model.layers[il];
+        const bool sliced = il == blocks - 1 && !cparams.mtp && n_outputs > 0 && n_outputs < n_tokens;
+        // routed experts read the residual before the mixer writes to it
+        const bool overlap = layer.ffn_up_shexp && !sliced && !lctx.moe_cache &&
+            ggml_backend_buffer_is_host(layer.ffn_up_exps->buffer) && !ggml_backend_buffer_is_host(layer.ffn_gate_inp->buffer);
+        ggml_tensor * routed = nullptr;
+        int first_routed = 0;
+        if (overlap) {
+            ggml_build_forward_expand(gf, residual);
+            first_routed = gf->n_nodes;
+            routed = routed_moe(read(layer.hc_moe_read), il);
+            ggml_build_forward_expand(gf, routed);
+        }
+        const int first_mixer = gf->n_nodes;
         auto x = llm_build_norm(ctx0, read(layer.hc_attn_read), hparams, layer.attn_norm, nullptr, LLM_NORM_RMS, cb, il);
         auto mixer = hparams.is_recurrent(il) ? delta.build_gdp(ctx0, gf, x, il, cb) : sparse_mqa(x, il);
-        if (il == blocks - 1 && !cparams.mtp && n_outputs > 0 && n_outputs < n_tokens) {
+        if (sliced) {
             auto ids = build_inp_out_ids();
             auto flat = ggml_reshape_2d(ctx0, residual, n_embd * streams, n_tokens);
             residual = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, flat, ids), n_embd, streams, n_outputs);
             mixer = ggml_get_rows(ctx0, mixer, ids);
         }
-        auto routed = layer.ffn_gate_inp ? routed_moe(read(layer.hc_moe_read), il) : nullptr;
+        if (!overlap && layer.ffn_gate_inp) {
+            routed = routed_moe(read(layer.hc_moe_read), il);
+        }
         write(mixer, layer.hc_attn_mix, layer.hc_attn_write);
 
         auto update = routed;
         if (layer.ffn_up || layer.ffn_up_shexp) {
-            update = ffn(read(layer.hc_ffn_read), routed, il);
+            update = ffn(read(layer.hc_ffn_read), overlap ? nullptr : routed, il);
+        }
+        if (overlap) {
+            ggml_build_forward_expand(gf, update);
+            auto nodes = gf->nodes;
+            auto experts = std::find_if(nodes + first_routed, nodes + first_mixer, [](auto t) { return t->op == GGML_OP_MUL_MAT_ID; });
+            auto start = std::find_if(nodes + first_mixer, nodes + gf->n_nodes, [](auto t) { return !ggml_is_noop(t); });
+            llm_moe_cache_detail::mark_share_split_start(*start);
+            llm_moe_cache_detail::mark_share_split_start(*experts);
+            std::rotate(experts, nodes + first_mixer, nodes + gf->n_nodes);
+            update = ggml_add(ctx0, update, routed);
+            cb(update, "ffn_out_with_inp", il);
         }
         if (update) {
             write(update, layer.hc_ffn_mix, layer.hc_ffn_write);

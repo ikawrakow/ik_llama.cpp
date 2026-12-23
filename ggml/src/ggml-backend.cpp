@@ -2717,7 +2717,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     size_t moe_next  = 0; // first moe_infos entry with split >= current split
     size_t moe_enq   = 0; // moe_infos entries already enqueued for lookahead
 
-    // MoE overlap: inputs of a CPU split copied ahead, see below. Only triggers on splits the MoE cache
+    // MoE overlap: inputs of a CPU split copied ahead, see below. Only triggers on splits
     // marked for overlap.
     ggml_backend_event_t ovl_event = nullptr;
     int ovl_precopied = -1;
@@ -2781,7 +2781,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (ec != GGML_STATUS_SUCCESS) {
             return ec;
         }
-        // MoE overlap: pattern GPU split i (lookups) | GPU split i+1 (cached experts, marked) | CPU split i+2.
+        // MoE overlap: pattern GPU split i (lookups) | GPU split i+1 (cached experts or other work, marked) | CPU split i+2.
         // The inputs of i+2 are produced in split i or earlier, so copy them to the CPU now (before i+1 is
         // queued) and record an event; split i+2 then only waits for that event and the CPU computes its
         // experts while the GPU runs split i+1.
@@ -2798,7 +2798,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 if (hot->graph.n_nodes <= 0) return false;
                 const ggml_tensor * first = hot->graph.nodes[0];
                 if (first->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] != 0xff) return false;
-                if (is_expert_op(first)) return true;
+                if (is_expert_op(first) || is_expert_op(cpu->graph.nodes[0])) return true;
                 if (first->op != GGML_OP_GET_ROWS) return false;
                 for (int n = 1; n < hot->graph.n_nodes; ++n) {
                     const ggml_tensor * node = hot->graph.nodes[n];
@@ -2816,9 +2816,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 // inputs the copy callback handles itself (MoE cache) keep the regular path
                 if (sched->callback_copy && sched->callback_copy(cpu_backend, in, tensor_copy(in, cpu->backend_id, sched->cur_copy),
                         &cpu->graph, GGML_BACKEND_SCHED_COPY_PHASE_QUERY, sched->callback_copy_user_data)) { ok = false; break; }
+                // the copy may reuse the memory of a host input that split i+1 has yet to read
+                const char * copy = (const char *) tensor_copy(in, cpu->backend_id, sched->cur_copy)->data;
+                for (int k = 0; ok && k < hot->n_inputs; ++k) {
+                    const char * data = (const char *) hot->inputs[k]->data;
+                    ok = copy + ggml_nbytes(in) <= data || data + ggml_nbytes(hot->inputs[k]) <= copy;
+                }
                 // must not be produced by the GPU expert split
                 const ggml_tensor * root = in->view_src ? in->view_src : in;
-                for (int n = 0; n < hot->graph.n_nodes; ++n) {
+                for (int n = 0; ok && n < hot->graph.n_nodes; ++n) {
                     const ggml_tensor * node = hot->graph.nodes[n];
                     if (node == in || node == root || (node->view_src && node->view_src == root)) { ok = false; break; }
                 }
