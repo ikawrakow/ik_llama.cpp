@@ -561,6 +561,56 @@ void mul_mat_fX_fY_Tx8(int n, const void * vx, size_t bx, const DataInfo& info, 
 #endif
 
 
+#if defined __AVX512F__ && !defined __AVX512BF16__
+template <int nrc_y, int np>
+static void mul_mat_bf16_r16_f32_T(int n, const char * cx, size_t bx, int ix0, const DataInfo& info) {
+    const __m512i odd = _mm512_set1_epi32(0xffff0000);
+    const float * y[nrc_y];
+    static_for<nrc_y>([&](const int iy) { y[iy] = (const float *)info.src1_row(iy); });
+    const ggml_bf16_t * x[np];
+    static_for<np>([&](const int ip) { x[ip] = (const ggml_bf16_t *)(cx + (ix0 + 16*ip)*bx); });
+    __m512 acc[np*nrc_y] = {};
+    __m512 x0[np], x1[np];
+    for (int i = 0; i < n; i += 2) {
+        static_for<np>([&](const int ip) {
+            auto v = _mm512_loadu_si512((const __m512i *)(x[ip] + 16*i));
+            x0[ip] = _mm512_castsi512_ps(_mm512_slli_epi32(v, 16));
+            x1[ip] = _mm512_castsi512_ps(_mm512_and_si512(v, odd));
+        });
+        static_for<nrc_y>([&](const int iy) {
+            auto vy = _mm512_set1_ps(y[iy][i]);
+            static_for<np>([&](const int ip) { acc[np*iy + ip] = _mm512_fmadd_ps(vy, x0[ip], acc[np*iy + ip]); });
+        });
+        static_for<nrc_y>([&](const int iy) {
+            auto vy = _mm512_set1_ps(y[iy][i+1]);
+            static_for<np>([&](const int ip) { acc[np*iy + ip] = _mm512_fmadd_ps(vy, x1[ip], acc[np*iy + ip]); });
+        });
+    }
+    static_for<nrc_y>([&](const int iy) {
+        static_for<np>([&](const int ip) { info.store(ix0 + 16*ip, iy, acc[np*iy + ip]); });
+    });
+}
+
+template <int nrc_y>
+static void mul_mat_bf16_r16_f32(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    GGML_ASSERT(nrc_x%16 == 0);
+    int ix = 0;
+    for (; ix + 32 <= nrc_x; ix += 32) mul_mat_bf16_r16_f32_T<nrc_y, 2>(n, (const char *)vx, bx, ix, info);
+    if (ix < nrc_x) mul_mat_bf16_r16_f32_T<nrc_y, 1>(n, (const char *)vx, bx, ix, info);
+}
+
+void set_mul_mat_bf16_r16_f32(std::array<mul_mat_t, IQK_MAX_NY>& funcs) {
+    funcs[0] = mul_mat_bf16_r16_f32<1>;
+    funcs[1] = mul_mat_bf16_r16_f32<2>;
+    funcs[2] = mul_mat_bf16_r16_f32<3>;
+    funcs[3] = mul_mat_bf16_r16_f32<4>;
+    funcs[4] = mul_mat_bf16_r16_f32<5>;
+    funcs[5] = mul_mat_bf16_r16_f32<6>;
+    funcs[6] = mul_mat_bf16_r16_f32<7>;
+    funcs[7] = mul_mat_bf16_r16_f32<8>;
+}
+#endif
+
 template <typename FloatX, typename FloatY>
 void set_mul_mat_f(std::array<mul_mat_t, IQK_MAX_NY>& funcs) {
     for (auto& f : funcs) f = nullptr;
@@ -606,6 +656,47 @@ void set_mul_mat_bf16_r16(std::array<mul_mat_t, IQK_MAX_NY>& funcs) {
 
 } // namespace
 
+#if defined __AVX512F__ && !defined __AVX512BF16__
+bool iqk_convert_bf16_r16(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    if (n%16 || nrc_x%16) return false;
+    __m512i * y = (__m512i *)vy;
+    __m512i a[16], b[16];
+    for (int ix = 0; ix < nrc_x; ix += 16) {
+        const char * cx = (const char *)vx + ix*bx;
+        for (int i = 0; i < n; i += 32) {
+            const bool full = i + 32 <= n;
+            for (int k = 0; k < 16; ++k) {
+                a[k] = _mm512_maskz_loadu_epi32(full ? 0xffff : 0x00ff, (const ggml_bf16_t *)(cx + k*bx) + i);
+            }
+            for (int k = 0; k < 16; k += 2) {
+                b[k+0] = _mm512_unpacklo_epi32(a[k], a[k+1]);
+                b[k+1] = _mm512_unpackhi_epi32(a[k], a[k+1]);
+            }
+            for (int k = 0; k < 16; k += 4) {
+                a[k+0] = _mm512_unpacklo_epi64(b[k+0], b[k+2]);
+                a[k+1] = _mm512_unpackhi_epi64(b[k+0], b[k+2]);
+                a[k+2] = _mm512_unpacklo_epi64(b[k+1], b[k+3]);
+                a[k+3] = _mm512_unpackhi_epi64(b[k+1], b[k+3]);
+            }
+            for (int k = 0; k < 4; ++k) {
+                auto t0 = _mm512_shuffle_i32x4(a[k+0], a[k+ 4], 0x88);
+                auto t1 = _mm512_shuffle_i32x4(a[k+0], a[k+ 4], 0xdd);
+                auto t2 = _mm512_shuffle_i32x4(a[k+8], a[k+12], 0x88);
+                auto t3 = _mm512_shuffle_i32x4(a[k+8], a[k+12], 0xdd);
+                _mm512_storeu_si512(y + k + 0, _mm512_shuffle_i32x4(t0, t2, 0x88));
+                _mm512_storeu_si512(y + k + 4, _mm512_shuffle_i32x4(t1, t3, 0x88));
+                if (full) {
+                    _mm512_storeu_si512(y + k +  8, _mm512_shuffle_i32x4(t0, t2, 0xdd));
+                    _mm512_storeu_si512(y + k + 12, _mm512_shuffle_i32x4(t1, t3, 0xdd));
+                }
+            }
+            y += full ? 16 : 8;
+        }
+    }
+    return true;
+}
+#endif
+
 bool iqk_set_kernels_float(int ne00, int typeA, int typeB, std::array<mul_mat_t, IQK_MAX_NY>& kernels) {
 
     if (typeA == GGML_TYPE_BF16) {
@@ -633,6 +724,8 @@ bool iqk_set_kernels_float(int ne00, int typeA, int typeB, std::array<mul_mat_t,
         switch (typeB) {
 #ifdef __AVX512BF16__
             case GGML_TYPE_BF16: set_mul_mat_bf16_r16(kernels); break;
+#elif defined __AVX512F__
+            case GGML_TYPE_F32: set_mul_mat_bf16_r16_f32(kernels); break;
 #endif
             default: return false;
         }
