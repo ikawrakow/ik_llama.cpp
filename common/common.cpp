@@ -718,11 +718,12 @@ common_webui common_webui_from_name(const std::string& format) {
 common_checkpoint_eviction common_checkpoint_eviction_from_name(const std::string & format) {
     if (format == "fifo") {
         return COMMON_CHECKPOINT_EVICTION_FIFO;
+    } else if (format == "variance") {
+        return COMMON_CHECKPOINT_EVICTION_VARIANCE;
     } else if (format == "lcp" || format == "auto") {
         return COMMON_CHECKPOINT_EVICTION_LCP;
-    } else {
-        return COMMON_CHECKPOINT_EVICTION_VARIANCE;
     }
+    throw std::invalid_argument("error: unknown checkpoint eviction: " + format + " (use fifo, variance, lcp or auto)");
 }
 
 thinking_tokens thinking_tokens_from_string(const std::string& format) {
