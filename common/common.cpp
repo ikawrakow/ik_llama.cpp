@@ -4530,7 +4530,9 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
 #ifdef GGML_NUMA_SHARD
 
     if (params.numa == GGML_NUMA_STRATEGY_SHARD && ggml_numa_node_count() != 2) {
-        fprintf(stderr, "%s: --numa shard supports exactly 2 NUMA nodes (found %d)\n", __func__, ggml_numa_node_count());
+        fprintf(stderr, "%s: --numa shard supports exactly 2 NUMA nodes (found %d with allowed CPUs and memory); "
+                "on a larger system, restrict the process to two nodes, e.g. numactl --cpunodebind=2,3\n",
+                __func__, ggml_numa_node_count());
         return iparams;
     }
 #endif

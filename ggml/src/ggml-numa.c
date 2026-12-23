@@ -90,7 +90,7 @@ static void init_node_placement(int node, const cpu_set_t * allowed) {
         if (CPU_ISSET(cpu, allowed)) cpus[count++].id = cpu;
     }
     if (count == 0) {
-        GGML_ABORT("--numa shard needs at least one allowed CPU on node %d", node);
+        GGML_ABORT("--numa shard needs at least one allowed CPU on node %d", ggml_numa_node_id(node));
     }
 
     // Cache indices are not necessarily cache levels. L3 sharing is optional.
@@ -126,6 +126,7 @@ static void init_node_placement(int node, const cpu_set_t * allowed) {
     }
 }
 
+// allowed[] is indexed by system node id
 void ggml_numa_shard_init_placement(const cpu_set_t * allowed, bool omp_bound) {
     if (!ggml_numa_shard_active()) return;
     if (omp_bound) {
@@ -134,7 +135,7 @@ void ggml_numa_shard_init_placement(const cpu_set_t * allowed, bool omp_bound) {
     }
     const int n = ggml_numa_node_count();
     for (int node = 0; node < n; ++node) {
-        init_node_placement(node, &allowed[node]);
+        init_node_placement(node, &allowed[ggml_numa_node_id(node)]);
     }
 }
 
@@ -291,14 +292,15 @@ static void * ggml_numa_map(size_t size, int node, bool reserve_only) {
     }
     // bind the pages to the node (strict); this also exempts them from automatic NUMA balancing. Without the
     // binding the pages would land wherever they are first touched, so a failure fails the allocation.
-    if (node >= 0 && node < (int) ggml_numa_detected_node_count()) {
+    const int id = ggml_numa_node_id(node);
+    if (id >= 0 && id < (int) ggml_numa_detected_node_count()) {
         const size_t bits = 8 * sizeof(unsigned long);
         unsigned long nodemask[(GGML_NUMA_MAX_NODES + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long))];
         memset(nodemask, 0, sizeof(nodemask));
-        nodemask[node / bits] |= 1UL << (node % bits);
+        nodemask[id / bits] |= 1UL << (id % bits);
         if (ggml_sys_mbind(p, aligned, MPOL_BIND, nodemask, GGML_NUMA_MAX_NODES + 1, 0) != 0) {
             const int err = errno;
-            fprintf(stderr, "%s: binding %zu bytes to NUMA node %d failed: %s\n", __func__, aligned, node, strerror(err));
+            fprintf(stderr, "%s: binding %zu bytes to NUMA node %d failed: %s\n", __func__, aligned, id, strerror(err));
             munmap(p, aligned);
             errno = err;
             return NULL;
@@ -364,7 +366,8 @@ void ggml_numa_advise_huge_pages(void * ptr, size_t size, bool huge) {
 // given node. Used to make node 0's "copy" (which aliases the original buffer) node-0-local.
 bool ggml_numa_bind(void * ptr, size_t size, int node) {
 #if defined(__gnu_linux__)
-    if (!ptr || node < 0 || node >= (int) ggml_numa_detected_node_count()) {
+    const int id = ggml_numa_node_id(node);
+    if (!ptr || id < 0 || id >= (int) ggml_numa_detected_node_count()) {
         errno = EINVAL;
         return false;
     }
@@ -375,7 +378,7 @@ bool ggml_numa_bind(void * ptr, size_t size, int node) {
     const size_t bits = 8 * sizeof(unsigned long);
     unsigned long nodemask[(GGML_NUMA_MAX_NODES + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long))];
     memset(nodemask, 0, sizeof(nodemask));
-    nodemask[node / bits] |= 1UL << (node % bits);
+    nodemask[id / bits] |= 1UL << (id % bits);
     return ggml_sys_mbind((void *) aligned_start, len, MPOL_BIND, nodemask, GGML_NUMA_MAX_NODES + 1, MPOL_MF_MOVE) == 0;
 #else
     UNUSED(ptr); UNUSED(size); UNUSED(node);
@@ -387,15 +390,16 @@ bool ggml_numa_bind(void * ptr, size_t size, int node) {
 bool ggml_numa_bind_load(void * ptr, size_t size, int node) {
 #if defined(__gnu_linux__)
     const size_t pg = ggml_numa_page_size();
+    const int id = ggml_numa_node_id(node);
     if (!ptr || !size || (uintptr_t) ptr % pg || size % pg ||
-        node < 0 || node >= GGML_NUMA_MAX_NODES || node >= (int) ggml_numa_detected_node_count()) {
+        id < 0 || id >= GGML_NUMA_MAX_NODES || id >= (int) ggml_numa_detected_node_count()) {
         errno = EINVAL;
         return false;
     }
     const size_t bits = 8 * sizeof(unsigned long);
     unsigned long nodemask[(GGML_NUMA_MAX_NODES + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long))];
     memset(nodemask, 0, sizeof(nodemask));
-    nodemask[node / bits] |= 1UL << (node % bits);
+    nodemask[id / bits] |= 1UL << (id % bits);
     // Absent pages must fault on this node, even under page-cache pressure. Present pages must
     // migrate too: silently accepting an unmovable (e.g. pinned) page would defeat the load plan.
     return ggml_sys_mbind(ptr, size, MPOL_BIND, nodemask, GGML_NUMA_MAX_NODES + 1,

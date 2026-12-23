@@ -207,6 +207,8 @@ if (GGML_NUMA_SHARD AND GGML_IQK_MUL_MAT AND GGML_EXPERT_CHUNKING AND CMAKE_SYST
     set_tests_properties(test-numa-barrier PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "OMP_DYNAMIC=FALSE")
     llama_build_and_test(test-numa-resync.cpp)
     set_tests_properties(test-numa-resync PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build_and_test(test-numa-nodes.cpp)
+    set_tests_properties(test-numa-nodes PROPERTIES SKIP_RETURN_CODE 77)
     if (GGML_OPENMP)
         find_package(OpenMP)
         if (OpenMP_CXX_FOUND)

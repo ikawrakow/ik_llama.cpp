@@ -223,7 +223,7 @@ static size_t llama_get_available_ram_bytes() { return 0; }
 static std::vector<int> llama_numa_node_cpus(int node) {
     std::vector<int> cpus;
 #if defined(__linux__)
-    std::ifstream f("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist");
+    std::ifstream f("/sys/devices/system/node/node" + std::to_string(ggml_numa_node_id(node)) + "/cpulist");
     std::string line;
     if (!std::getline(f, line)) {
         return cpus;
@@ -505,7 +505,7 @@ static size_t llama_count_maps() {
 // MemFree + reclaimable file pages of a node (host-wide sysfs view), 0 if unreadable
 static size_t llama_numa_node_available(int node) {
     char path[96];
-    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", node);
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", ggml_numa_node_id(node));
     FILE * f = fopen(path, "r");
     if (!f) return 0;
     size_t free_kb = 0, file_kb = 0, shmem_kb = 0;
@@ -536,6 +536,10 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
     if (ggml_numa_node_count() != 2) {
         LLAMA_LOG_ERROR("%s: --numa shard supports exactly 2 NUMA nodes\n", __func__);
         return false;
+    }
+    if (ggml_numa_node_id(0) != 0 || ggml_numa_node_id(1) != 1) {
+        LLAMA_LOG_INFO("%s: NUMA shard: shard nodes 0 and 1 are system nodes %d and %d\n", __func__,
+                ggml_numa_node_id(0), ggml_numa_node_id(1));
     }
     const size_t page = ggml_numa_page_size();
     const size_t huge = 2u << 20;
@@ -794,13 +798,14 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
                     if (ggml_numa_query_pages(a.data(), a.size(), st.data()) < 0) continue;   // stays unknown
                     for (size_t j = 0; j < a.size(); ++j) status[idx[j]] = st[j];
                 }
+                const int id0 = ggml_numa_node_id(0), id1 = ggml_numa_node_id(1);
                 for (size_t c = 0; c < n_chunks; ++c) {
                     int n0 = 0, n1 = 0, nv = 0;
                     for (int k = 0; k < k_samples; ++k) {
                         const size_t i = c * k_samples + k;
                         if (!addrs[i]) continue;
                         ++nv;
-                        if (status[i] == 0) ++n0; else if (status[i] == 1) ++n1;
+                        if (status[i] == id0) ++n0; else if (status[i] == id1) ++n1;
                     }
                     if (nv == 0) continue;
                     frac[c] = { (double) n0 / nv, (double) n1 / nv, (double) (nv - n0 - n1) / nv };
