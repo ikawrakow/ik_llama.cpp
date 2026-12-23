@@ -3267,9 +3267,8 @@ static llama_pos llama_kv_cache_seq_pos_min(const struct llama_kv_cache & cache,
     llama_pos result = -1;
 
     for (uint32_t i = 0; i < cache.size; ++i) {
-        if (cache.cells[i].has_seq_id(seq_id)) {
+        if (cache.cells[i].has_seq_id(seq_id) && (result < 0 || cache.cells[i].pos < result)) {
             result = cache.cells[i].pos;
-            break;
         }
     }
 
@@ -14656,7 +14655,8 @@ struct llama_data_read {
         }
 
         // scalars before rows: they set the placement offset, and seq_rm inside meta resets head_swa
-        const bool partial_keep = ctx->model.arch == LLM_ARCH_QWEN4EXP && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 && seq_id != -1 && !compact_blob;
+        const bool partial_keep = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 && seq_id != -1 && !compact_blob &&
+                                  !kv_self.recurrent && !llm_arch_is_dsv4(ctx->model.arch);
         bool res = partial_keep ? read_kv_cache_meta_partial_keep(ctx, cell_count, seq_id)
                                 : read_kv_cache_meta(ctx, cell_count, seq_id);
         if (res && compact_blob) {
