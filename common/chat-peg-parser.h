@@ -11,7 +11,8 @@ class common_chat_peg_mapper {
   public:
     common_chat_msg & result;
 
-    common_chat_peg_mapper(common_chat_msg & msg) : result(msg) {}
+    common_chat_peg_mapper(common_chat_msg & msg, bool trim_string_values = true)
+        : result(msg), trim_string_values(trim_string_values) {}
 
     virtual ~common_chat_peg_mapper() = default;
 
@@ -25,6 +26,7 @@ class common_chat_peg_mapper {
       common_chat_tool_call *              current_tool          = nullptr;
       int                                  arg_count             = 0;
       bool                                 closing_quote_pending = false;
+      bool                                 trim_string_values    = true;
       std::string                          args_buffer;  // Buffer to delay arguments until tool name is known
 
       // Returns a reference to the active argument destination string.

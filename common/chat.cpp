@@ -2996,26 +2996,147 @@ static common_chat_params common_chat_params_init_inkling2(const common_chat_tem
 static common_chat_params common_chat_params_init_muse_glimmer_15(const common_chat_template & tmpl,
                                                                  const autoparser::generation_params & inputs) {
     common_chat_params data;
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, json::array());
+
+    const bool has_tools           = inputs.tools.is_array() && !inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    const bool has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    const bool include_grammar     = has_response_format || has_tools;
+    const bool extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+
+    std::optional<json> additional_context;
+    if (has_response_format) {
+        additional_context = json{
+            { "response_format", {
+                { "type", "json_schema" },
+                { "json_schema", {
+                    { "schema", inputs.json_schema },
+                } },
+            } },
+        };
+    }
+
+    data.prompt = common_chat_template_direct_apply_impl(
+        tmpl,
+        inputs,
+        std::nullopt,
+        has_tools ? std::optional<json>(inputs.tools) : std::optional<json>(json::array()),
+        additional_context);
     data.format            = COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER;
     data.supports_thinking = true;
     data.preserved_tokens  = { "<|start|>", "<|message|>", "<|eom|>", "<|eot|>" };
 
-    const bool extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
-        auto start = p.literal("<|start|>assistant");
-        auto end = p.literal("<|eom|>");
-        auto reasoning_open = start + p.literal(" to=self<|message|>");
-        auto body = p.until("<|eom|>");
-        auto reasoning = extract_reasoning
-            ? reasoning_open + p.reasoning(body) + end
-            : p.atomic(p.content(reasoning_open)) + p.content(body + end);
-        auto commentary = start + p.literal(" to=commentary<|message|>") + p.content(body) + end;
-        auto answer = start + p.literal(" to=user<|message|>") +
-                      p.content(p.until("<|eot|>")) + p.optional(p.literal("<|eot|>"));
-        return p.zero_or_more(reasoning | commentary) + p.optional(answer) + p.end();
+        auto start = p.rule("start", p.literal("<|start|>assistant"));
+        auto msg   = p.literal("<|message|>");
+        auto eom   = p.literal("<|eom|>");
+        auto eot   = p.literal("<|eot|>");
+        auto body  = p.until("<|eom|>");
+
+        auto reasoning_open = start + p.literal(" to=self") + msg;
+        auto reasoning = p.rule("reasoning", extract_reasoning
+            ? reasoning_open + p.reasoning(body) + eom
+            : p.atomic(p.content(reasoning_open)) + p.content(body + eom));
+        auto commentary = p.rule("commentary", start + p.literal(" to=commentary") + msg + p.content(body) + eom);
+        auto preamble   = p.zero_or_more(reasoning | commentary);
+        auto answer     = p.rule("answer", p.literal(" to=user") + msg + p.content(p.until("<|eot|>")) + p.optional(eot));
+
+        if (has_response_format) {
+            auto response_json = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+            auto response_body = (p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json;
+            auto response_msg  = p.rule("response-format", p.literal(" to=user") + msg + response_body + p.optional(eot));
+            return p.zero_or_more(reasoning) + start + response_msg + p.end();
+        }
+
+        if (has_tools) {
+            auto string_value = p.tool_arg_string_value(p.until("</atem:parameter>")) +
+                                p.tool_arg_close(p.literal("</atem:parameter>"));
+
+            auto tool_choice = p.choice();
+            size_t tool_index = 0;
+            foreach_function(inputs.tools, [&](const json & tool) {
+                const auto &      function = tool.at("function");
+                const std::string name     = function.at("name");
+                json              schema   = (function.contains("parameters") && function.at("parameters").is_object())
+                    ? function.at("parameters")
+                    : json::object();
+
+                auto schema_info = common_schema_info();
+                schema_info.resolve_refs(schema);
+
+                auto args = p.eps();
+                if (schema.contains("properties") && schema.at("properties").is_object() && !schema.at("properties").empty()) {
+                    auto arg_choices = p.choice();
+                    size_t param_index = 0;
+                    for (const auto & prop : schema.at("properties").items()) {
+                        const std::string & key         = prop.key();
+                        const json &        prop_schema = prop.value();
+                        const bool has_type_constraint  = prop_schema.is_object() && (
+                            prop_schema.contains("type")  ||
+                            prop_schema.contains("anyOf") ||
+                            prop_schema.contains("oneOf") ||
+                            prop_schema.contains("allOf") ||
+                            prop_schema.contains("$ref")  ||
+                            prop_schema.contains("enum")  ||
+                            prop_schema.contains("const"));
+                        const bool is_string = !has_type_constraint || schema_info.resolves_to_string(prop_schema);
+
+                        auto value_parser = is_string
+                            ? string_value
+                            : (p.space() +
+                               p.tool_arg_json_value(p.schema(p.json(),
+                                    "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema",
+                                    common_schema_with_root(prop_schema, schema), false)) +
+                               p.space() +
+                               p.tool_arg_close(p.literal("</atem:parameter>")));
+
+                        arg_choices |= p.rule("glimmer-arg-" + std::to_string(tool_index) + "-" + std::to_string(param_index++),
+                            p.tool_arg(
+                                p.tool_arg_open(p.literal("<atem:parameter name=\"") + p.tool_arg_name(p.literal(key)) + p.literal("\">")) +
+                                value_parser) + p.space());
+                    }
+                    args = p.zero_or_more(arg_choices);
+                }
+
+                auto open = p.tool_open(p.literal(" to=") + p.tool_name(p.literal(name)) + msg);
+                auto call = p.tool(
+                    open +
+                    p.literal("<atem:function_calls>") + p.space() +
+                    p.literal("<atem:invoke name=\"" + name + "\">") + p.space() +
+                    p.tool_args(args) +
+                    p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
+                tool_choice |= p.rule("glimmer-tool-" + std::to_string(tool_index++), call);
+            });
+
+            auto more       = inputs.parallel_tool_calls ? p.zero_or_more(eom + preamble + start + tool_choice) : p.eps();
+            auto tool_calls = p.trigger_rule("tool-call", tool_choice + more + p.optional(eot | eom));
+
+            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+                return preamble + start + tool_calls + p.end();
+            }
+            return preamble + p.optional(start + (tool_calls | answer)) + p.end();
+        }
+
+        return preamble + p.optional(start + answer) + p.end();
     });
+
     data.parser = parser.save();
+
+    if (include_grammar) {
+        data.grammar_lazy = !has_response_format && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+        if (data.grammar_lazy) {
+            std::string names;
+            foreach_function(inputs.tools, [&](const json & tool) {
+                names += (names.empty() ? "" : "|") + regex_escape(tool.at("function").at("name").get<std::string>());
+            });
+            data.grammar_triggers = {
+                { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, "^ to=(?:" + names + ")<\\|message\\|>" },
+                { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, "<\\|start\\|>assistant( to=(?:" + names + ")<\\|message\\|>)" },
+            };
+        }
+    }
+
     return data;
 }
 
@@ -3037,8 +3158,7 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         return common_chat_params_init_inkling2(tmpl, params);
     }
 
-    if (is_muse_glimmer_15_template(src) && params.json_schema.is_null() &&
-            (params.tools.empty() || params.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE)) {
+    if (is_muse_glimmer_15_template(src)) {
         return common_chat_params_init_muse_glimmer_15(tmpl, params);
     }
 
@@ -3400,6 +3520,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
                 mapper = std::make_unique<common_chat_peg_gemma4_mapper>(msg);
             } else if (params.format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
                 mapper = std::make_unique<common_chat_peg_minimax_m3_mapper>(msg);
+            } else if (params.format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER) {
+                mapper = std::make_unique<common_chat_peg_mapper>(msg, /* trim_string_values = */ false);
             } else {
                 mapper = std::make_unique<common_chat_peg_mapper>(msg);
             }
@@ -3423,6 +3545,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         mapper = std::make_unique<common_chat_peg_gemma4_mapper>(msg);
     } else if (params.format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
         mapper = std::make_unique<common_chat_peg_minimax_m3_mapper>(msg);
+    } else if (params.format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER) {
+        mapper = std::make_unique<common_chat_peg_mapper>(msg, /* trim_string_values = */ false);
     } else {
         mapper = std::make_unique<common_chat_peg_mapper>(msg);
     }
