@@ -124,7 +124,7 @@ struct server_slot {
 
     void prompt_save(server_prompt_cache& prompt_cache) const;
 
-    void prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, const std::vector<float>& lora, float min_reusable_fraction, bool use_lcp = false);
+    void prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, float min_reusable_fraction, bool use_lcp = false);
 
     llama_pos checkpoint_pos = -1;
     bool do_checkpoint = false;
@@ -253,7 +253,7 @@ struct server_context {
 
     std::vector<float> lora_applied;   // LoRA scales currently set on ctx
     std::vector<float> lora_batch;     // LoRA scales of the current batch
-    int32_t lora_n_held = 0;           // iterations since lora_applied was last changed
+    int32_t lora_n_held = 0;           // iterations with the current lora_applied
     int lora_pending_id = -1;          // POST /lora-adapters task that waits for idle slots to recompute the system prompt
     std::map<std::string, std::vector<float>> lora_aliases; // --lora-alias: model name -> LoRA scales
 
@@ -321,11 +321,17 @@ struct server_context {
 
     std::vector<float> default_lora() const;
 
+    bool parse_lora_aliases();
+
+    bool parse_lora_scales(const json& data, std::vector<float>& scales, std::string& error) const;
+
     bool parse_lora_request(const json& data, std::vector<float>& scales, std::string& error) const;
 
     void apply_lora(const std::vector<float>& scales);
 
     void select_batch_lora();
+
+    void slot_set_lora(server_slot& slot, const std::vector<float>& lora);
 
     void slot_clear_cache(server_slot& slot);
 

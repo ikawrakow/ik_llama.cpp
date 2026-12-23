@@ -250,7 +250,6 @@ server:
          --lora-alias NAME=ID[:SCALE][,...]
                                   requests with "model": NAME use these LoRA adapters (ids in --lora order, scale 1 by default,
                                   empty list = no adapter); can be repeated; an explicit "lora" field in the request wins
-         --lora-default NAME      --lora-alias used by requests with no "lora" field and no known "model" name
 
 logging:
 
@@ -1096,11 +1095,11 @@ If an adapter is disabled, the scale will be set to 0.
 With `--lora-alias`, OpenAI-compatible clients can select adapters through the `model` field instead of `lora`:
 
 ```
-llama-server -m base.gguf --lora tools.gguf --lora legal.gguf --lora-init-without-apply --alias base \
-  --lora-alias base:tools=0 --lora-alias base:legal=1 --lora-alias base:none= --lora-default base:tools
+llama-server -m base.gguf --lora tools.gguf --lora-scaled legal.gguf 0 --alias base \
+  --lora-alias base:tools=0 --lora-alias base:legal=1 --lora-alias base:none=
 ```
 
-A request with `"model": "base:legal"` uses the second adapter. An explicit `lora` field takes precedence; unknown names use the defaults (`--lora-default`, otherwise `--lora`/`--lora-scaled` or POST `/lora-adapters`). `/v1/models` lists the alias names. The embedding and decision endpoints always use the defaults.
+A request with `"model": "base:legal"` uses the second adapter. An explicit `lora` field takes precedence; unknown names use the defaults (`--lora`, `--lora-scaled` or POST `/lora-adapters`). `/v1/models` lists the alias names. The embedding and decision endpoints always use the defaults.
 
 ### POST `/lora-adapters`: Set list of LoRA adapters
 

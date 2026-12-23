@@ -267,61 +267,8 @@ bool server_context::load_model(const gpt_params& params_) {
     }
     lora_applied = default_lora();
 
-    // --lora-alias NAME=ID[:SCALE][,ID[:SCALE]...]
-    lora_aliases.clear();
-    for (const auto & alias : params_base.lora_aliases) {
-        const std::string & name = alias.first;
-        const std::string & spec = alias.second;
-        std::vector<float> scales(lora_adapters.size(), 0.0f);
-        size_t pos = 0;
-        while (pos < spec.size()) {
-            size_t end = spec.find(',', pos);
-            if (end == std::string::npos) {
-                end = spec.size();
-            }
-            const std::string item = spec.substr(pos, end - pos);
-            pos = end + 1;
-            if (item.empty()) {
-                continue;
-            }
-            const size_t colon = item.find(':');
-            int id = -1;
-            float scale = 1.0f;
-            try {
-                size_t n = 0;
-                id = std::stoi(item.substr(0, colon), &n);
-                if (n != (colon == std::string::npos ? item.size() : colon)) {
-                    id = -1;
-                }
-                if (colon != std::string::npos) {
-                    const std::string str = item.substr(colon + 1);
-                    scale = std::stof(str, &n);
-                    if (n != str.size() || !lora_scale_valid(scale)) {
-                        id = -1;
-                    }
-                }
-            } catch (const std::exception &) {
-                id = -1;
-            }
-            if (id < 0 || id >= (int) scales.size()) {
-                LOG_ERROR("invalid --lora-alias: bad adapter id or scale", { {"alias", name}, {"spec", spec}, {"n_adapters", scales.size()} });
-                return false;
-            }
-            scales[id] = scale;
-        }
-        lora_aliases[name] = scales;
-        LOG_INFO("LoRA alias", { {"model", name}, {"scales", scales} });
-    }
-    if (!params_base.lora_default.empty()) {
-        const auto it = lora_aliases.find(params_base.lora_default);
-        if (it == lora_aliases.end()) {
-            LOG_ERROR("--lora-default names no --lora-alias", { {"lora_default", params_base.lora_default} });
-            return false;
-        }
-        for (size_t i = 0; i < lora_adapters.size(); ++i) {
-            lora_adapters[i].scale = it->second[i];
-        }
-        LOG_INFO("default LoRA route", { {"model", params_base.lora_default} });
+    if (!parse_lora_aliases()) {
+        return false;
     }
 
     try {
@@ -623,8 +570,8 @@ void server_slot::prompt_save(server_prompt_cache& prompt_cache) const {
     llama_state_seq_get_data(ctx, cur->data.data(), cur_size, id, 0);
 }
 
-void server_slot::prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, const std::vector<float>& lora, float min_reusable_fraction, bool use_lcp) {
-    bool res = prompt_cache.load(server_cached_prompt, tokens, lora, ctx, id, min_reusable_fraction, use_lcp);
+void server_slot::prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, float min_reusable_fraction, bool use_lcp) {
+    bool res = prompt_cache.load(server_cached_prompt, tokens, ctx, id, min_reusable_fraction, use_lcp);
     if (!res) {
         LLAMA_LOG_INFO("failed to load prompt from cache\n");
     }
@@ -1223,7 +1170,6 @@ server_slot* server_context::get_available_slot(const server_task& task) {
                 update_cache = true;
             }
             if (ret->lora != task.lora) {
-                f_keep = 0;
                 update_cache = true;
             }
         }
@@ -1246,15 +1192,15 @@ server_slot* server_context::get_available_slot(const server_task& task) {
             ret->prompt_save(*prompt_cache);
             LLAMA_LOG_INFO("prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
         }
+        slot_set_lora(*ret, task.lora);
         // has prompts saved earlier to load
         if (prompt_cache && !prompt_cache->states.empty()) {
             const int64_t t_start = ggml_time_us();
             copy_data_to_cached_prompt(tokens, *ret);
 
-            ret->prompt_load(*prompt_cache, task.tokens, task.lora, cache_ram_similarity, params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP);
+            ret->prompt_load(*prompt_cache, task.tokens, cache_ram_similarity, params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP);
             prompt_cache->update();
 
-            ret->lora = ret->server_cached_prompt.lora;
             ret->cache_tokens = ret->server_cached_prompt.tokens.clone(); // recover cache tokens
             ret->n_discarded_prompt = ret->server_cached_prompt.n_discarded_prompt;
             ret->n_kept_prompt = ret->server_cached_prompt.n_kept_prompt;
@@ -2238,14 +2184,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     } while (false);
     slot.prev_elb_states = slot.ctx_sampling->elb_states;
 
-    // the KV cache of the slot is only valid for the LoRA scales it was computed with
-    if (slot.lora != task.lora) {
-        if (!slot.cache_tokens.empty()) {
-            SLT_INF(slot, "LoRA scales changed, dropping %d cached tokens\n", (int) slot.cache_tokens.size());
-            slot_clear_cache(slot);
-        }
-        slot.lora = task.lora;
-    }
+    slot_set_lora(slot, task.lora);
 
     slot.command = SLOT_COMMAND_LOAD_PROMPT;
     // slot.prompt_tokens.clear();
@@ -2266,25 +2205,62 @@ std::vector<float> server_context::default_lora() const {
     return scales;
 }
 
-bool server_context::parse_lora_request(const json& data, std::vector<float>& scales, std::string& error) const {
-    scales = default_lora();
-    const auto it = data.find("lora");
-    if (it == data.end() || it->is_null()) {
-        const auto it_model = data.find("model");
-        if (it_model != data.end() && it_model->is_string()) {
-            const auto alias = lora_aliases.find(it_model->get<std::string>());
-            if (alias != lora_aliases.end()) {
-                scales = alias->second;
+// --lora-alias NAME=ID[:SCALE][,ID[:SCALE]...]
+bool server_context::parse_lora_aliases() {
+    lora_aliases.clear();
+    for (const auto & alias : params_base.lora_aliases) {
+        const std::string & name = alias.first;
+        const std::string & spec = alias.second;
+        std::vector<float> scales(lora_adapters.size(), 0.0f);
+        size_t pos = 0;
+        while (pos < spec.size()) {
+            size_t end = spec.find(',', pos);
+            if (end == std::string::npos) {
+                end = spec.size();
             }
+            const std::string item = spec.substr(pos, end - pos);
+            pos = end + 1;
+            if (item.empty()) {
+                continue;
+            }
+            const size_t colon = item.find(':');
+            int id = -1;
+            float scale = 1.0f;
+            try {
+                size_t n = 0;
+                id = std::stoi(item.substr(0, colon), &n);
+                if (n != (colon == std::string::npos ? item.size() : colon)) {
+                    id = -1;
+                }
+                if (colon != std::string::npos) {
+                    const std::string str = item.substr(colon + 1);
+                    scale = std::stof(str, &n);
+                    if (n != str.size() || !lora_scale_valid(scale)) {
+                        id = -1;
+                    }
+                }
+            } catch (const std::exception &) {
+                id = -1;
+            }
+            if (id < 0 || id >= (int) scales.size()) {
+                LOG_ERROR("invalid --lora-alias: bad adapter id or scale", { {"alias", name}, {"spec", spec}, {"n_adapters", scales.size()} });
+                return false;
+            }
+            scales[id] = scale;
         }
-        return true;
+        lora_aliases[name] = scales;
+        LOG_INFO("LoRA alias", { {"model", name}, {"scales", scales} });
     }
-    if (!it->is_array()) {
+    return true;
+}
+
+bool server_context::parse_lora_scales(const json& data, std::vector<float>& scales, std::string& error) const {
+    if (!data.is_array()) {
         error = "\"lora\" must be an array of {\"id\": int, \"scale\": float}";
         return false;
     }
-    std::fill(scales.begin(), scales.end(), 0.0f);
-    for (const auto & entry : *it) {
+    scales.assign(lora_adapters.size(), 0.0f);
+    for (const auto & entry : data) {
         if (!entry.is_object() || !entry.contains("id") || !entry.at("id").is_number_integer() ||
             !entry.contains("scale") || !entry.at("scale").is_number()) {
             error = "invalid \"lora\" entry, expected {\"id\": int, \"scale\": float}";
@@ -2301,6 +2277,32 @@ bool server_context::parse_lora_request(const json& data, std::vector<float>& sc
             return false;
         }
         scales[id] = (float) scale;
+    }
+    return true;
+}
+
+bool server_context::parse_lora_request(const json& data, std::vector<float>& scales, std::string& error) const {
+    scales = default_lora();
+    const auto it = data.find("lora");
+    if (it != data.end() && !it->is_null()) {
+        if (!parse_lora_scales(*it, scales, error)) {
+            return false;
+        }
+    } else {
+        const auto it_model = data.find("model");
+        if (it_model != data.end() && it_model->is_string()) {
+            const auto alias = lora_aliases.find(it_model->get<std::string>());
+            if (alias != lora_aliases.end()) {
+                scales = alias->second;
+            }
+        }
+    }
+    const std::string sys_prompt = data.contains("system_prompt")
+        ? json_value(data, "system_prompt", std::string())
+        : system_prompt;
+    if (!sys_prompt.empty() && scales != default_lora()) {
+        error = "system_prompt is computed with the default LoRA adapters and cannot be used with other \"lora\" scales";
+        return false;
     }
     return true;
 }
@@ -2344,7 +2346,7 @@ void server_context::select_batch_lora() {
     constexpr int32_t max_wait = 16;
     if (oldest != nullptr && (!any_applied || applied_prompt || lora_n_held >= max_wait)) {
         lora_batch = oldest->lora;
-        lora_n_held = 0;
+        lora_n_held = 1;
     } else {
         lora_batch = lora_applied;
         lora_n_held = std::min(lora_n_held + 1, max_wait);
@@ -2357,6 +2359,17 @@ void server_context::select_batch_lora() {
         }
     }
     apply_lora(lora_batch);
+}
+
+void server_context::slot_set_lora(server_slot& slot, const std::vector<float>& lora) {
+    // the KV cache of the slot is only valid for the LoRA scales it was computed with
+    if (slot.lora != lora) {
+        if (!slot.cache_tokens.empty()) {
+            SLT_INF(slot, "LoRA scales changed, dropping %d cached tokens\n", (int) slot.cache_tokens.size());
+            slot_clear_cache(slot);
+        }
+        slot.lora = lora;
+    }
 }
 
 void server_context::slot_clear_cache(server_slot& slot) {
@@ -3383,13 +3396,6 @@ void server_context::process_single_task(server_task&& task) {
                 send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
                 break;
             }
-            const std::string sys_prompt = task.data.contains("system_prompt")
-                ? json_value(task.data, "system_prompt", std::string())
-                : system_prompt;
-            if (!sys_prompt.empty() && task.lora != default_lora()) {
-                send_error(task, "system_prompt is computed with the default LoRA adapters and cannot be used with other \"lora\" scales", ERROR_TYPE_INVALID_REQUEST);
-                break;
-            }
         }
 
         server_slot* slot;
@@ -3689,7 +3695,7 @@ void server_context::process_single_task(server_task&& task) {
     {
         std::vector<float> scales;
         std::string error;
-        if (!parse_lora_request(task.data, scales, error)) {
+        if (!parse_lora_scales(task.data.at("lora"), scales, error)) {
             send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
             break;
         }

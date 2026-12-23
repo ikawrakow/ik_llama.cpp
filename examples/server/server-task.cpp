@@ -1074,7 +1074,7 @@ size_t server_prompt_cache::n_tokens() const {
 
 }
 
-bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& tokens_new, const std::vector<float>& lora, llama_context* ctx, int32_t id_slot, float min_reusable_fraction, bool use_lcp) {
+bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction, bool use_lcp) {
     thinking_tokens think_tokens;
     for (auto it = states.begin(); it != states.end(); ++it) {
         think_tokens = it->think_tokens;
@@ -1091,12 +1091,8 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         tokens_new_ex = tokens_new.clone();
     }
     const auto lcp_best = prompt_tokens.get_common_prefix(ctx, tokens_new_ex);
-    float f_keep_best = float(lcp_best.second) / prompt_tokens.size();
+    float f_keep_best = prompt_tokens.size() == 0 ? 0.0f : float(lcp_best.second) / prompt_tokens.size();
     float sim_best = prompt_tokens.get_tokens_similarity(ctx, tokens_new_ex, prompt.n_kept_prompt, prompt.n_discarded_prompt);
-    if (prompt.lora != lora) {
-        f_keep_best = 0.0f;
-        sim_best    = 0.0f;
-    }
     LLAMA_LOG_INFO(" - looking for better prompt, base f_keep = %.3f, sim = %.3f, n_keep = %d, n_discarded_prompt = %d\n", f_keep_best, sim_best, prompt.n_kept_prompt, prompt.n_discarded_prompt);
 
     auto it_best = states.end();
@@ -1114,14 +1110,10 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
     }
     // token count of the selected entry (slot prompt initially), used for the "prefer shorter" tie-breaker
     size_t best_tokens_size = prompt_tokens.size();
-    if (prompt.lora != lora) {
-        lcp_best_len  = 0;
-        best_ckpt_pos = 0;
-    }
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (it->lora != lora) {
+        if (it->lora != prompt.lora) {
             continue;
         }
         server_tokens tokens;
@@ -1132,7 +1124,7 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
             tokens = it->tokens.clone();
         }
         const auto lcp_cur = tokens.get_common_prefix(ctx, tokens_new_ex);
-        const float f_keep_cur = float(lcp_cur.first) / tokens.size();
+        const float f_keep_cur = tokens.size() == 0 ? 0.0f : float(lcp_cur.first) / tokens.size();
         const auto lcp_cur_raw = think_tokens.exclude ? it->tokens.get_common_prefix(ctx, tokens_new) : lcp_cur;
 
         size_t cur_ckpt_pos = 0;
@@ -1199,7 +1191,6 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         if (use_lcp && f_keep_best < min_reusable_fraction && !it_best->checkpoints.empty()) {
             prompt.tokens = it_best->tokens.clone();
             prompt.think_tokens = it_best->think_tokens;
-            prompt.lora = it_best->lora;
             prompt.n_kept_prompt = it_best->n_kept_prompt;
             prompt.n_discarded_prompt = it_best->n_discarded_prompt;
             prompt.data.clear();
