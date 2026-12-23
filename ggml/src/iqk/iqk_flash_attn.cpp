@@ -245,12 +245,15 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
     if (indexer && indexer->type == GGML_TYPE_I32 && indexer->ne[0] < K->ne[1] &&
         Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 && (K->ne[2] == 1 || (Q->ne[1] > 1 &&
         K->nb[2] == ggml_row_size(K->type, K->ne[0]) && V->nb[2] == ggml_row_size(V->type, V->ne[0])))) {
+        auto local_dst = *dst;
+        local_dst.src[5] = local_dst.src[6] = local_dst.src[7] = local_dst.src[8] = local_dst.src[9] = nullptr;
         auto row_size_k = ggml_row_size(K->type, K->ne[0])*K->ne[2];
         auto row_size_v = ggml_row_size(V->type, V->ne[0])*K->ne[2];
         auto work_size  = (row_size_k + row_size_v + 64) * indexer->ne[0];
+        work_size += indexer->ne[0]*sizeof(uint16_t);
         size_t result = work_size * nth;
         if (Q->ne[1] == 1) result += 512*sizeof(float);
-        return result;
+        return result + iqk_fa_work_buffer_size(&local_dst, nth);
         //return work_size * nth;
     }
     int rk2 = Q->ne[2]/K->ne[2];
@@ -351,16 +354,12 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
 
     if (type_q != 0 || type_mask != 1 || max_bias > 0) return false;
 
-    auto indexer = dst->src[5];
-    auto rs = dst->src[6];
-    auto pos_q = dst->src[7];
-    auto pos_k = dst->src[8];
-    auto w = dst->src[9];
+    auto indexer = dst ? dst->src[5] : nullptr;
+    auto rs = dst ? dst->src[6] : nullptr;
+    auto pos_q = dst ? dst->src[7] : nullptr;
+    auto pos_k = dst ? dst->src[8] : nullptr;
+    auto w = dst ? dst->src[9] : nullptr;
     if (rs && (Dk != 128 || Dv != 128)) return false;
-
-    //if (indexer && neq1 == 1 && nek1 < neq2/nek2*indexer->ne[0]) {
-    //    indexer = nullptr;
-    //}
 
     if (indexer && indexer->type == GGML_TYPE_I32) {
         // an unsupported K/V type must reach the abort below, as without the indexer, not the generic indexer path
@@ -395,28 +394,16 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             ggml_fp16_t h_zero = ggml_fp32_to_fp16(0.0f);
             int  nkv = indexer->ne[0];
             if (neq1 == 1) {
+                //if (ith == 0) printf("------------------------- single token case with indexer\n");
                 GGML_ASSERT(neq2 <= 256);
-                int npt = (neq2 + nth - 1)/nth;
-                int ith_mid = nth;
-                int neq2_this_thread = npt;
-                int first = ith*npt;
-                if (npt*nth > neq2) {
-                    ith_mid = neq2 - nth*(npt - 1);
-                    if (ith >= ith_mid) {
-                        --neq2_this_thread;
-                        //if (neq2_this_thread < 1) return true;
-                        first = ith_mid*npt + (ith - ith_mid)*neq2_this_thread;
-                    }
-                }
                 auto idx = (const int *)indexer->data;
                 auto M = (const ggml_fp16_t *)mask;
                 auto work_k = (char *)work_buffer_in;
                 auto work_v = work_k + row_size_k*indexer->ne[0];
-                auto work_m = (ggml_fp16_t *)(work_v + row_size_v*indexer->ne[0]) + indexer->ne[0]*ith;
-                int last_found = -1;
+                auto work_m0 = (ggml_fp16_t *)(work_v + row_size_v*indexer->ne[0]);
+                auto work_m = work_m0 + indexer->ne[0]*ith;
                 for (int j = 0; j < nkv; ++j) {
                     if (idx[j] >= 0) {
-                        last_found = j;
                         work_m[j] = M ? M[idx[j]] : h_zero;
                         if (j % nth == ith) {
                             std::memcpy(work_k + row_size_k*j, ((const char *)k + idx[j]*stride_k), row_size_k);
@@ -435,17 +422,15 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                     }
                 }
                 barrier(barrier_data);
-                if (last_found < 0 || neq2_this_thread < 1) return true;
-                ++last_found;
-                int this_nkv = 32*((last_found + 31)/32);
-                auto this_q = (const char *)q + first*nbq2;
-                auto this_qkv = qkv + first*nb1/sizeof(float);
-                if (!iqk_flash_attn_impl(int_type_k_in, int_type_v,
-                         Dk, Dv, neq2_this_thread, this_nkv, nbq2, row_size_k, row_size_v, 0, Dv,
-                         (const float *)this_q, work_k, k == v ? work_k : work_v, work_m, sinks ? (const float *)sinks + first : nullptr, 1,
-                         scale, softcap,
-                         this_qkv, nullptr, nullptr)) return false;
-                return true;
+                return iqk_flash_attn_noalibi(type_q, type_mask, 0.0f,
+                            neq3, neq2, nbq3, nbq2,
+                            nek3, nek2, row_size_k*nek2, row_size_k*nek2,
+                            nev3, nev2, row_size_v*nek2, row_size_v*nek2,
+                            ne2,  ne1,  nb1,
+                            int_type_k_in, int_type_v, Dk, Dv,
+                            neq1, nkv, stride_q, row_size_k, row_size_v, nkv*sizeof(uint16_t),
+                            q, work_k, work_v, work_m, sinks, scale, softcap, qkv,
+                            work_m0 + nkv*nth, barrier, barrier_data, ith, nth, 0, nullptr);
             }
             auto work_k = (char *)work_buffer_in + ith*work_size;
 #ifdef GGML_NUMA_SHARD
@@ -703,6 +688,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             return true;
         }
         int gcd_k   = simple_gcd(nstep_k, nth);
+        //if (ith == 0) printf("I'm here: neq1 = %d, neq2 = %d, nek1 = %d, nek2 = %d, nstep_k = %d, gcd_k = %d\n", neq1, neq2, nek1, nek2, nstep_k, gcd_k);
         if (gcd_k >= 1) {
             int nth_k = nth/gcd_k;
             int ith_k = ith%gcd_k;
