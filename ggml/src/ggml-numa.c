@@ -127,12 +127,8 @@ static void init_node_placement(int node, const cpu_set_t * allowed) {
 }
 
 // allowed[] is indexed by system node id
-void ggml_numa_shard_init_placement(const cpu_set_t * allowed, bool omp_bound) {
+void ggml_numa_shard_init_placement(const cpu_set_t * allowed) {
     if (!ggml_numa_shard_active()) return;
-    if (omp_bound) {
-        printf("OpenMP binding in effect. NUMA shard assumes places are ordered by node.\n");
-        return;
-    }
     const int n = ggml_numa_node_count();
     for (int node = 0; node < n; ++node) {
         init_node_placement(node, &allowed[ggml_numa_node_id(node)]);

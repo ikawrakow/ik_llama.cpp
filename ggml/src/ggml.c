@@ -5331,6 +5331,25 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 #if defined(GGML_USE_OPENMP) && _OPENMP >= 201511
     // A bound OpenMP primary thread may see only its own place.
     g_state.numa.omp_bound = omp_get_proc_bind() != omp_proc_bind_false && omp_get_num_places() > 1;
+#if defined(GGML_NUMA_SHARD)
+    // --numa shard uses the CPUs of every OpenMP place, not only the primary thread's
+    if (numa_flag == GGML_NUMA_STRATEGY_SHARD && g_state.numa.omp_bound) {
+        cpu_set_t places;
+        CPU_ZERO(&places);
+        int ids[GGML_NUMA_MAX_CPUS];
+        for (int p = 0; p < omp_get_num_places(); ++p) {
+            const int n = omp_get_place_num_procs(p);
+            if (n <= 0 || n > GGML_NUMA_MAX_CPUS) continue;
+            omp_get_place_proc_ids(p, ids);
+            for (int i = 0; i < n; ++i) {
+                if (ids[i] >= 0 && ids[i] < CPU_SETSIZE) CPU_SET(ids[i], &places);
+            }
+        }
+        if (CPU_COUNT(&places)) {
+            g_state.numa.cpuset = places;
+        }
+    }
+#endif
 #endif
 
     // enumerate nodes
@@ -5391,7 +5410,7 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     }
 
 #ifdef GGML_NUMA_SHARD
-    {
+    if (numa_flag == GGML_NUMA_STRATEGY_SHARD) {
         // memory nodes of the cpuset; when unreadable, every node with allowed CPUs counts
         const size_t bits = 8 * sizeof(unsigned long);
         unsigned long mems[1024 / (8 * sizeof(unsigned long))];
@@ -5407,7 +5426,7 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     }
 #endif
 
-    ggml_numa_shard_init_placement(g_state.numa.allowed, g_state.numa.omp_bound);
+    ggml_numa_shard_init_placement(g_state.numa.allowed);
 
     if (ggml_is_numa()) {
         FILE *fptr = fopen("/proc/sys/kernel/numa_balancing", "r");
@@ -31649,7 +31668,11 @@ static void pin_cpu(int cpu) {
 }
 
 static void set_numa_thread_affinity(int thread_n, int n_threads) {
-    if (!ggml_is_numa() || g_state.numa.omp_bound || !g_state.numa.n_allowed_nodes) {
+    if (!ggml_is_numa() || !g_state.numa.n_allowed_nodes) {
+        return;
+    }
+    // OpenMP binding keeps its places, except under --numa shard: a worker runs on the node of its rows
+    if (g_state.numa.omp_bound && g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_SHARD) {
         return;
     }
 

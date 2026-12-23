@@ -19,7 +19,8 @@ extern "C" {
 #endif
 
 // NUMA shard (GGML_NUMA_STRATEGY_SHARD, Linux, two nodes): large weights are split by rows between the nodes.
-// Shard nodes are the nodes this process may both run on (CPU affinity) and allocate from (cpuset memory nodes).
+// Shard nodes are the nodes this process may both run on (CPU affinity; under OpenMP binding, the CPUs of all
+// OpenMP places) and allocate from (cpuset memory nodes). Each worker runs on the node whose rows it computes.
 // Node arguments and per-node arrays use shard node indices; ggml_numa_node_id() maps one to its system node id.
 GGML_API int      ggml_numa_node_count(void);                  // SHARD: shard nodes; other strategies: nodes detected (>= 1)
 GGML_API bool     ggml_numa_shard_active(void);                // strategy SHARD on two shard nodes

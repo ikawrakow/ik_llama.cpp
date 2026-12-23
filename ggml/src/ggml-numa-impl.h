@@ -28,7 +28,7 @@ struct ggml_numa_cpu {
 };
 void ggml_numa_order_cpus(struct ggml_numa_cpu * cpus, int count);
 #if defined(__gnu_linux__)
-void ggml_numa_shard_init_placement(const cpu_set_t * allowed, bool omp_bound);
+void ggml_numa_shard_init_placement(const cpu_set_t * allowed);
 // Logical CPU for this worker, or -1 to use its node's allowed mask.
 int ggml_numa_shard_cpu(int node, int ith, int nth);
 #endif
@@ -115,8 +115,8 @@ bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor 
 #define GGML_NUMA_MAX_NODES 8
 
 #if defined(__gnu_linux__)
-static inline void ggml_numa_shard_init_placement(const cpu_set_t * allowed, bool omp_bound) {
-    (void) allowed; (void) omp_bound;
+static inline void ggml_numa_shard_init_placement(const cpu_set_t * allowed) {
+    (void) allowed;
 }
 static inline int ggml_numa_shard_cpu(int node, int ith, int nth) {
     (void) node; (void) ith; (void) nth; return -1;

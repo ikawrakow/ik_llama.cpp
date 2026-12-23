@@ -212,6 +212,16 @@ if (GGML_NUMA_SHARD AND GGML_IQK_MUL_MAT AND GGML_EXPERT_CHUNKING AND CMAKE_SYST
     if (GGML_OPENMP)
         find_package(OpenMP)
         if (OpenMP_CXX_FOUND)
+            target_link_libraries(test-numa-nodes PRIVATE OpenMP::OpenMP_CXX)
+            # the same checks with the primary thread bound to one OpenMP place
+            llama_test(test-numa-nodes NAME test-numa-nodes-omp-bound)
+            set_tests_properties(test-numa-nodes-omp-bound PROPERTIES SKIP_RETURN_CODE 77
+                                 ENVIRONMENT "OMP_PROC_BIND=close;OMP_PLACES=cores")
+        endif()
+    endif()
+    if (GGML_OPENMP)
+        find_package(OpenMP)
+        if (OpenMP_CXX_FOUND)
             llama_build_and_test(test-numa-hostcopy.cpp)
             target_link_libraries(test-numa-hostcopy PRIVATE OpenMP::OpenMP_CXX)
             set_tests_properties(test-numa-hostcopy PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "OMP_DYNAMIC=FALSE")
