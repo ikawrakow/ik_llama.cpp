@@ -12110,6 +12110,19 @@ struct ggml_tensor * ggml_ssm_conv(
     return result;
 }
 
+struct ggml_tensor * ggml_ssm_conv_silu(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * sq,
+        struct ggml_tensor  * saved_steps) {
+    GGML_ASSERT(sq != NULL && s->ne[2] == 1);
+    struct ggml_tensor * result = ggml_ssm_conv(ctx, s, x, c, sq, saved_steps);
+    ggml_set_op_params_i32(result, 0, 1);
+    return result;
+}
+
 struct ggml_tensor * ggml_ssm_conv_ink2(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
@@ -25814,9 +25827,9 @@ static void ggml_compute_forward_flash_attn_back(
 
 // ggml_compute_forward_ssm_conv
 
-static int ggml_compute_forward_ssm_conv_f32(
+static void ggml_compute_forward_ssm_conv_f32(
         const struct ggml_compute_params * params,
-        struct ggml_tensor * dst, int node, const struct ggml_cgraph * cgraph) {
+        struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0]; // conv_state
     const struct ggml_tensor * src1 = dst->src[1]; // x
     const struct ggml_tensor * src2 = dst->src[2]; // conv1d.weight
@@ -25833,6 +25846,7 @@ static int ggml_compute_forward_ssm_conv_f32(
     const int nr   = src0->ne[1]; // d_inner
     const int n_t  = src1->ne[1]; // n_tokens
     const int n_kv = src0->ne[2]; // max number of sequences in the batch
+    const bool silu = ggml_get_op_params_i32(dst, 0) != 0;
 
     if (src4) {
         GGML_ASSERT(n_kv == 1);
@@ -25849,31 +25863,18 @@ static int ggml_compute_forward_ssm_conv_f32(
     GGML_ASSERT(src2->nb[2] == src2->ne[1]*src2->ne[0]*sizeof(float));
 
     if (n_kv == 1 && nc == 4 && !src4) { // TODO: implement per token state saving in iqk_ssm_conv4
-        float * dst_silu = NULL;
-        if (node < cgraph->n_nodes + 2 &&
-            cgraph->nodes[node+1]->op == GGML_OP_VIEW && cgraph->nodes[node+1]->src[0] == dst &&
-            cgraph->nodes[node+2]->op == GGML_OP_UNARY && cgraph->nodes[node+2]->src[0] == cgraph->nodes[node+1] &&
-            (enum ggml_unary_op)cgraph->nodes[node+2]->op_params[0] == GGML_UNARY_OP_SILU) {
-            dst_silu = (float *)cgraph->nodes[node+2]->data;
-            const float * x0_begin = (const float *)src1->data;
-            const float * x0_end   = x0_begin + src1->nb[1]*n_t/sizeof(float) - 1;
-            const float * dst_silu_end = dst_silu + nr*n_t - 1;
-            if (!(dst_silu_end < x0_begin || dst_silu > x0_end)) {
-                dst_silu = NULL;
-            }
-        }
         if (iqk_ssm_conv4(nr, nc, n_t, src0->nb[1], src1->nb[0], src1->nb[1], src2->nb[1],
                     (const float *)src1->data, (const float *)src0->data, (const float *)conv_w,
-                    (float *)dst->data, dst_silu, ith, nth)) {
-            return node + (dst_silu ? 2 : 0);
+                    (float *)dst->data, silu ? (float *)dst->data : NULL, ith, nth)) {
+            return;
         }
     }
 
     // rows per thread
-    const int dr = (nr + nth - 1)/nth;
+    const int dr = GGML_PAD((nr + nth - 1)/nth, 16);
 
     // row range for this thread
-    const int ir0 = dr*ith;
+    const int ir0 = MIN(dr*ith, nr);
     const int ir1 = MIN(ir0 + dr, nr);
     const int ir  = ir1 - ir0;
 
@@ -25956,8 +25957,10 @@ static int ggml_compute_forward_ssm_conv_f32(
             }
             x[i1] = sumf;
         }
+        if (silu) {
+            ggml_vec_silu_f32(ir, x, x);
+        }
     }
-    return node;
 }
 
 // Mamba-2 layout: s = conv_x {d_conv - 1 + n_t, d_inner, n_s}, c = conv1d.weight.
@@ -26110,7 +26113,8 @@ static int ggml_compute_forward_ssm_conv(const struct ggml_compute_params * para
                 if (dst->src[3] == NULL) {
                     return ggml_compute_forward_ssm_conv_m2_f32(params, dst, node, cgraph);
                 }
-                return ggml_compute_forward_ssm_conv_f32(params, dst, node, cgraph);
+                ggml_compute_forward_ssm_conv_f32(params, dst);
+                return node;
             } break;
         default:
             {
