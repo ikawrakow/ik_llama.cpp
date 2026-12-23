@@ -53,9 +53,10 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
             mask = cparams.flash_attn ? ggml_indexer_mask(ctx0, causal, ids) : build_deepseek2_dsa_sparse_mask(ids, causal, top_k);
             cb(mask, "dsa_sparse_mask", il);
         }
+        const bool cpu_single_token = model.n_gpu_layers == 0 && n_tokens == 1;
         return build_std_attention(gf, nullptr, x, nullptr, nullptr, nullptr, mask, nullptr, nullptr,
                 1.0f / sqrtf(float(hparams.n_embd_head_k(il))), 0.0f, 0, il, false, false, false, false, false, nullptr, -1, 0.0f,
-                nullptr, nullptr, nullptr, n_kv >= 5*top_k ? ids : nullptr);
+                nullptr, nullptr, nullptr, !cpu_single_token && n_kv >= 5*top_k ? ids : nullptr);
     };
 
     auto routed_moe = [&](ggml_tensor * input, int il) {
