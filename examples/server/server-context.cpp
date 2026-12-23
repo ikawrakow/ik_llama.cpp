@@ -2461,7 +2461,7 @@ static inline int server_decode(llama_context * ctx, const llama_batch & batch) 
 #endif
 }
 
-void server_context::system_prompt_update() {
+bool server_context::system_prompt_update() {
     LOG_VERBOSE("system prompt update", {
         {"system_prompt", system_prompt},
         });
@@ -2489,7 +2489,7 @@ void server_context::system_prompt_update() {
 
             if (server_decode(ctx, batch) != 0) {
                 LOG_ERROR("llama_decode() failed", {});
-                return;
+                return false;
             }
         }
 
@@ -2497,9 +2497,13 @@ void server_context::system_prompt_update() {
         for (int32_t i = 1; i <= params_base.n_parallel; ++i) {
             llama_kv_cache_seq_cp(ctx, 0, i, -1, -1);
         }
+        for (auto & slot : slots) {
+            slot.lora = lora_applied;
+        }
     }
 
     system_need_update = false;
+    return true;
 }
 
 bool server_context::system_prompt_set(const std::string& sys_prompt) {
@@ -3373,6 +3377,11 @@ void server_context::process_single_task(server_task&& task) {
     {
         const int id_slot = json_value(task.data, "id_slot", -1);
 
+        if (lora_pending_id != -1) {
+            queue_tasks.defer(std::move(task));
+            break;
+        }
+
         {
             std::string error;
             if (!parse_lora_request(task.data, task.lora, error)) {
@@ -3555,6 +3564,10 @@ void server_context::process_single_task(server_task&& task) {
             queue_tasks.defer(std::move(task));
             break;
         }
+        if (system_need_update && !system_prompt_update()) {
+            send_error(task, "failed to compute the system prompt", ERROR_TYPE_SERVER);
+            break;
+        }
 
         const size_t token_count = slot->cache_tokens.size();
         const int64_t t_start = ggml_time_us();
@@ -3598,10 +3611,23 @@ void server_context::process_single_task(server_task&& task) {
             queue_tasks.defer(std::move(task));
             break;
         }
+        if (system_need_update && !system_prompt_update()) {
+            send_error(task, "failed to compute the system prompt", ERROR_TYPE_SERVER);
+            break;
+        }
         const int64_t t_start = ggml_time_us();
 
         std::string filename = task.data.at("filename");
         std::string filepath = task.data.at("filepath");
+
+        server_tokens tokens;
+        std::vector<float> lora;
+        const bool has_tokens = load_server_tokens_from_file(filepath+".tokens.json", tokens, lora) != 0;
+        // the saved KV includes the system prompt, which must match the default scales
+        if (!system_prompt.empty() && lora != default_lora()) {
+            send_error(task, "Unable to restore slot, the file was not saved with the LoRA scales of the current system prompt", ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
 
         slot->cache_tokens.resize(slot->n_ctx);
         size_t token_count = 0;
@@ -3611,7 +3637,10 @@ void server_context::process_single_task(server_task&& task) {
             send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
             break;
         }
-        load_server_tokens_from_file(filepath+".tokens.json", slot->cache_tokens, slot->lora);
+        if (has_tokens) {
+            slot->cache_tokens = std::move(tokens);
+        }
+        slot->lora = lora;
         size_t loaded = load_checkpoints_from_file(filepath + ".checkpoints", slot->server_cached_prompt.checkpoints);
 
         const int64_t t_end = ggml_time_us();
@@ -3669,6 +3698,10 @@ void server_context::process_single_task(server_task&& task) {
             send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
             break;
         }
+        if (lora_pending_id != -1 && lora_pending_id != task.id) {
+            queue_tasks.defer(std::move(task));
+            break;
+        }
         // the system prompt KV depends on the default scales, recompute it when all slots are idle
         const bool update_system = !system_prompt.empty() && scales != default_lora();
         if (update_system) {
@@ -3680,16 +3713,31 @@ void server_context::process_single_task(server_task&& task) {
                 }
             }
             if (busy) {
+                // hold back new requests, otherwise the slots may never be idle at the same time
+                lora_pending_id = task.id;
                 queue_tasks.defer(std::move(task));
                 break;
             }
         }
+        if (lora_pending_id != -1) {
+            lora_pending_id = -1;
+            queue_tasks.notify_slot_changed();
+        }
+        const std::vector<float> scales_old = default_lora();
         for (size_t i = 0; i < lora_adapters.size(); ++i) {
             lora_adapters[i].scale = scales[i];
         }
         if (update_system) {
             system_prompt_set(system_prompt);
-            system_prompt_update();
+            if (!system_prompt_update()) {
+                for (size_t i = 0; i < lora_adapters.size(); ++i) {
+                    lora_adapters[i].scale = scales_old[i];
+                }
+                // if this fails too, system_need_update stays set and the next use of the slots retries it
+                system_prompt_update();
+                send_error(task, "failed to recompute the system prompt, the LoRA scales are unchanged", ERROR_TYPE_SERVER);
+                break;
+            }
         }
         server_task_result result;
         result.id = task.id;
@@ -5918,8 +5966,13 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
 }
 
 void server_context::update_slots() {
-    if (system_need_update) {
-        system_prompt_update();
+    if (system_need_update && !system_prompt_update()) {
+        for (auto & slot : slots) {
+            if (slot.is_processing()) {
+                send_error(slot, "failed to compute the system prompt", ERROR_TYPE_SERVER);
+                slot.release();
+            }
+        }
     }
     // release slots
     release_slots();

@@ -254,6 +254,7 @@ struct server_context {
     std::vector<float> lora_applied;   // LoRA scales currently set on ctx
     std::vector<float> lora_batch;     // LoRA scales of the current batch
     int32_t lora_n_held = 0;           // iterations since lora_applied was last changed
+    int lora_pending_id = -1;          // POST /lora-adapters task that waits for idle slots to recompute the system prompt
     std::map<std::string, std::vector<float>> lora_aliases; // --lora-alias: model name -> LoRA scales
 
     std::vector<std::string> vocab_pieces;
@@ -338,7 +339,7 @@ struct server_context {
     // cache, context checkpoints and the system prompt KV) after a hot-swap reload.
     void clear_caches_after_reload();
 
-    void system_prompt_update();
+    bool system_prompt_update();
 
     bool system_prompt_set(const std::string& sys_prompt);
 

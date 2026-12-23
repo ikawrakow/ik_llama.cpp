@@ -1104,7 +1104,7 @@ A request with `"model": "base:legal"` uses the second adapter. An explicit `lor
 
 ### POST `/lora-adapters`: Set list of LoRA adapters
 
-Sets the default adapters, used by requests without a `lora` field. To disable an adapter, either remove it from the list below, or set scale to 0. With a system prompt (`-spf`), changing the defaults recomputes the system prompt once all running requests have finished; the call returns after that.
+Sets the default adapters, used by requests without a `lora` field. To disable an adapter, either remove it from the list below, or set scale to 0. With a system prompt (`-spf`), changing the defaults recomputes the system prompt once all running requests have finished; new requests wait and the call returns after that. If this fails, the call returns an error and the defaults stay unchanged.
 
 **Request format**
 
