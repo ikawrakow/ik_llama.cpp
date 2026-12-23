@@ -51,24 +51,17 @@ static bool server_speculative_multimodal_supported(const common_params_speculat
 // reloads from disk (slot-checkpoint file format), failures fall back to
 // full reprocessing (status quo). Spill victims are picked by the same
 // variance-eviction rule create_checkpoint uses for cap eviction.
+// Slots and the prompt cache can share a file, it is removed with its last entry.
 #include <cstdio>
 #include <filesystem>
 
 static std::list<server_prompt_checkpoint>::iterator drop_checkpoint_entry(
         std::list<server_prompt_checkpoint> & ckpts,
         std::list<server_prompt_checkpoint>::iterator it) {
-    if (!it->spill_path.empty()) {
-        remove(it->spill_path.c_str());
-    }
     return ckpts.erase(it);
 }
 
 static void clear_checkpoints_and_spill(std::list<server_prompt_checkpoint> & ckpts) {
-    for (auto & c : ckpts) {
-        if (!c.spill_path.empty()) {
-            remove(c.spill_path.c_str());
-        }
-    }
     ckpts.clear();
 }
 
@@ -3276,28 +3269,30 @@ static size_t load_checkpoints_from_file(const std::string & filename, std::list
 
 // spill one checkpoint's blob to disk as a single-checkpoint slot-file;
 // the entry keeps positions and an empty data vector afterwards.
-static std::string ckpt_spill_path(int slot_id, const server_prompt_checkpoint & ckpt, const std::string & dir) {
-    char buf[512];
-    snprintf(buf, sizeof(buf), "%s/ckpt-s%d-p%d-n%lld.bin", dir.c_str(), slot_id, (int) ckpt.pos_max, (long long) ckpt.n_tokens);
-    return std::string(buf);
+static std::shared_ptr<const std::string> make_spill_file(int slot_id, const std::string & dir) {
+    static int64_t n_files = 0;
+    const std::string path = dir + "/ckpt-s" + std::to_string(slot_id) + "-" + std::to_string(n_files++) + ".bin";
+    return std::shared_ptr<const std::string>(new std::string(path), [](const std::string * p) {
+        std::remove(p->c_str());
+        delete p;
+    });
 }
 
 static bool spill_checkpoint(int slot_id, server_prompt_checkpoint & ckpt, const std::string & dir) {
     if (ckpt.data.empty() || dir.empty()) {
         return !ckpt.data.empty();
     }
-    const std::string path = ckpt_spill_path(slot_id, ckpt, dir);
+    const auto path = make_spill_file(slot_id, dir);
     std::list<server_prompt_checkpoint> out;
     out.push_back(std::move(ckpt)); // data moves into the record, positions stay
-    save_checkpoints_to_file(path, out);
+    save_checkpoints_to_file(*path, out);
     // read back with the shared loader (validates magic/version/records);
     // a corrupt blob falls back to full reprocessing right away, not on restore
     std::list<server_prompt_checkpoint> loaded;
-    load_checkpoints_from_file(path, loaded);
+    load_checkpoints_from_file(*path, loaded);
     bool ok = loaded.size() == 1 && !loaded.front().data.empty()
         && loaded.front().pos_min == ckpt.pos_min && loaded.front().pos_max == ckpt.pos_max;
     if (!ok) {
-        remove(path.c_str());
         return false;
     }
     ckpt.spill_path = path;
@@ -3308,17 +3303,17 @@ static bool load_spilled_checkpoint(server_prompt_checkpoint & ckpt) {
     if (!ckpt.data.empty()) {
         return true;
     }
-    if (ckpt.spill_path.empty()) {
+    if (!ckpt.spill_path) {
         return false;
     }
     std::list<server_prompt_checkpoint> loaded;
-    load_checkpoints_from_file(ckpt.spill_path, loaded);
+    load_checkpoints_from_file(*ckpt.spill_path, loaded);
     if (loaded.size() != 1) {
         return false;
     }
     const auto & e = loaded.front();
     if (e.pos_min != ckpt.pos_min || e.pos_max != ckpt.pos_max || e.data.empty()) {
-        remove(ckpt.spill_path.c_str()); // stale or corrupt blob
+        ckpt.spill_path.reset(); // stale or corrupt blob
         return false;
     }
     ckpt.data = std::move(e.data); // n_tokens/positions stay from the in-memory entry

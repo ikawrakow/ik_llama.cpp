@@ -1306,9 +1306,6 @@ void server_prompt_cache::update() {
                 }
                 LLAMA_LOG_INFO(" - cache size limit reached, dropping a checkpoint (size = %.3f MiB)\n",
                     it->size() / (1024.0 * 1024.0));
-                if (!it->spill_path.empty()) {
-                    remove(it->spill_path.c_str());
-                }
                 state.checkpoints.erase(it);
             }
         }

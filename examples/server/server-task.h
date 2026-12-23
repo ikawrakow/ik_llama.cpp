@@ -5,6 +5,7 @@
 #include <string>
 #include <unordered_set>
 #include <list>
+#include <memory>
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
 
@@ -394,8 +395,8 @@ struct server_prompt_checkpoint {
 
     std::vector<uint8_t> data;
 
-    // disk-spill location when data was offloaded (empty = resident / no spill)
-    std::string spill_path;
+    // disk-spill location when data was offloaded (null = resident / no spill), the file is removed with the last reference
+    std::shared_ptr<const std::string> spill_path;
 
     size_t size() const {
         return data.size();
