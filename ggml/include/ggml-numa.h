@@ -18,12 +18,12 @@
 extern "C" {
 #endif
 
-// NUMA shard (GGML_NUMA_STRATEGY_SHARD, Linux, two nodes): large weights are split by rows between the nodes.
+// NUMA shard (GGML_NUMA_STRATEGY_SHARD, Linux, two or more nodes): large weights are split by rows between the nodes.
 // Shard nodes are the nodes this process may both run on (CPU affinity; under OpenMP binding, the CPUs of all
 // OpenMP places) and allocate from (cpuset memory nodes). Each worker runs on the node whose rows it computes.
 // Node arguments and per-node arrays use shard node indices; ggml_numa_node_id() maps one to its system node id.
 GGML_API int      ggml_numa_node_count(void);                  // SHARD: shard nodes; other strategies: nodes detected (>= 1)
-GGML_API bool     ggml_numa_shard_active(void);                // strategy SHARD on two shard nodes
+GGML_API bool     ggml_numa_shard_active(void);                // strategy SHARD on two or more shard nodes
 GGML_API int      ggml_numa_node_id(int node);                 // system node id of a shard node (identity outside SHARD)
 GGML_API int      ggml_numa_node_for_thread(int ith, int nth); // block split of threads across nodes
 
@@ -50,7 +50,10 @@ GGML_API void     ggml_numa_tensor_clear_copies(struct ggml_tensor * tensor);
 // mark a weight with copies as sharded: unit = rows of one ownership unit (the tensor's rows, or one half of a
 // merged gate/up expert tensor); its views inherit it. 0 = not sharded.
 GGML_API void     ggml_numa_tensor_set_shard_unit(struct ggml_tensor * tensor, int64_t unit);
-// node 0 owns rows [0, B) of a sharded weight, node 1 the rest: B = rows/2 rounded down to 16
+// rows [*r0, *r1) of a sharded weight that shard node `node` owns among n_nodes: boundary k is k*rows/n_nodes
+// rounded down to a multiple of 16 (fits 4-, 8- and 16-row interleaved layouts); the last node owns the rest
+GGML_API void     ggml_numa_owner_rows(int64_t rows, int node, int n_nodes, int64_t * r0, int64_t * r1);
+// two nodes: node 0 owns rows [0, B) of a sharded weight, node 1 the rest: B = rows/2 rounded down to 16
 GGML_API int64_t  ggml_numa_owner_boundary(int64_t rows);
 // copy node 0's data to the other nodes' copies after a write outside the graph (state restore, K-shift, clear)
 GGML_API void     ggml_numa_tensor_resync(struct ggml_tensor * tensor);
