@@ -24,12 +24,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
-#ifndef _WIN32
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#endif
 
 //
 // quantization
@@ -1318,6 +1312,9 @@ static void do_quantize_slabbed(int nthread, const ggml_tensor * tensor, ggml_ty
 
 static void estimate_imatrix_internal(const std::string & fname_inp,
         const llama_model_quantize_params * params, std::unordered_map<std::string, std::vector<float>> & new_imatrix);
+static void estimate_imatrix_sketch_addon(
+        llama_model_loader & ml, int nthread,
+        std::unordered_map<std::string, std::vector<float>> & new_imatrix);
 
 static std::string nt_companion_name(const std::string & name, const char * suffix) {
     const std::string w = ".weight";
@@ -1449,10 +1446,6 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
 
     std::unordered_map<std::string, std::vector<float>> new_imatrix;
     auto the_imatrix = params->imatrix;
-    if (params->estimate_imatrix) {
-        estimate_imatrix_internal(fname_inp, params, new_imatrix);
-        the_imatrix = &new_imatrix;
-    }
 
     switch (ftype) {
         case LLAMA_FTYPE_MOSTLY_Q4_0: default_type = GGML_TYPE_Q4_0; break;
@@ -1589,6 +1582,17 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             /* use_thp */ false, /* merge_qkv */ false, /* merge_up_gate_exps */ false,
             /* defer_experts */ false, kv_overrides, nullptr);
     ml.init_mappings(false); // no prefetching
+
+    if (params->estimate_imatrix) {
+        estimate_imatrix_internal(fname_inp, params, new_imatrix);
+        the_imatrix = &new_imatrix;
+    } else if (params->estimate_sketch && params->imatrix) {
+        new_imatrix = *static_cast<const std::unordered_map<std::string, std::vector<float>> *>(params->imatrix);
+        estimate_imatrix_sketch_addon(ml, params->nthread, new_imatrix);
+        the_imatrix = &new_imatrix;
+    } else if (params->estimate_sketch) {
+        LLAMA_LOG_WARN("%s: --estimate-sketch needs --imatrix or --estimate-imatrix, ignored\n", __func__);
+    }
 
     llama_model model;
     try {
@@ -2418,33 +2422,17 @@ uint32_t llama_model_quantize(
 //   - ffn_down:                   1 + (c^2/(a*b)) * (m4/m2 - 1),  a = u^T H u,
 //                                 b = g^T H g, c = u^T H g
 //
-// IK_EST_SKETCH=0 disables the addon (default: enabled; bit 0 = ffn_down ratio,
-// bit 1 = hidden ratio).
+//
+// Enable with --estimate-sketch.
 // ==================================================================================
-static double env_d(const char *k, double d) { const char *v = getenv(k); return v && *v ? double(atof(v)) : d; }
-
 static void estimate_imatrix_sketch_addon(
-        const std::string & fname_inp,
-        const llama_model & model,
         llama_model_loader & ml,
         int nthread,
-        std::vector<std::thread> & workers,
         std::unordered_map<std::string, std::vector<float>> & new_imatrix) {
-#ifdef _WIN32
-    (void)fname_inp; (void)model; (void)ml; (void)nthread; (void)workers; (void)new_imatrix;
-    LLAMA_LOG_WARN("%s: weight-only covariance sketch addon is not supported on Windows\n", __func__);
-#else
-    (void)model; (void)workers;
     const auto t_addon0 = std::chrono::steady_clock::now();
-    // bit 0: ffn_down coupling ratio
-    // bit 1: hidden diagonal / residual ratio
-    int sk_mode = 3;   // default: hidden ratio + FFN down ratio
-    if (const char * e = std::getenv("IK_EST_SKETCH")) { if (*e) sk_mode = std::atoi(e); }
-    if (sk_mode <= 0) return;
-    bool use_down = (sk_mode & 1) != 0;
-    bool use_hid  = (sk_mode & 2) != 0;
-    int k_sk = 64;
-    if (const char * e = std::getenv("IK_EST_K")) { if (*e) k_sk = std::max(16, std::min(256, std::atoi(e))); }
+    bool use_down = true;   // ffn_down coupling ratio
+    bool use_hid  = true;   // hidden diagonal / residual ratio
+    const int k_sk = 64;
     const int nthreads = std::max(1, std::min(nthread, 64));
 
     auto lower = [](std::string s) { for (auto & c : s) c = (char)std::tolower((unsigned char)c); return s; };
@@ -2586,45 +2574,43 @@ static void estimate_imatrix_sketch_addon(
     for (auto & r : recs)
         if (r.prefix == lprefix && r.nd == 2 && r.ne[1] == K && r.ne[0] > K) F = std::max(F, r.ne[0]);
 
-    // ---------- file mapping + dequant helper ----------
-    int    sk_fd  = ::open(fname_inp.c_str(), O_RDONLY);
-    void * sk_map = nullptr;
-    size_t sk_map_size = 0;
-    if (sk_fd >= 0) {
-        struct stat sk_st;
-        if (::fstat(sk_fd, &sk_st) == 0 && sk_st.st_size > 0) {
-            sk_map = ::mmap(nullptr, size_t(sk_st.st_size), PROT_READ, MAP_PRIVATE, sk_fd, 0);
-            if (sk_map == MAP_FAILED) sk_map = nullptr;
-            else sk_map_size = size_t(sk_st.st_size);
-        }
-    }
-    if (!sk_map) {
-        LLAMA_LOG_WARN("%s: cannot map %s, sketch addon skipped\n", __func__, fname_inp.c_str());
-        return;
-    }
+    // ---------- tensor data through the model loader ----------
     std::vector<no_init<float>> f32sk;
+    std::vector<no_init<uint8_t>> raw;
+    std::vector<std::thread> workers;
+    workers.reserve(nthreads);
     auto fetch_f32 = [&](const std::string & tname, std::vector<float> & out) -> bool {
         const llama_model_loader::llama_tensor_weight * w = nullptr;
         for (int i = 0; i < ml.n_tensors; ++i) {
             auto wi = ml.get_weight(i);
             if (wi && tname == ggml_get_name(wi->tensor)) { w = wi; break; }
         }
-        if (!w || w->idx != 0) return false;
+        if (!w || !w->tensor) return false;
         auto * t = w->tensor;
         const size_t n = ggml_nelements(t);
-        const size_t nb = ggml_nbytes(t);
-        if (w->offs + nb > sk_map_size) return false;
         std::vector<float> res(n);
         auto * saved = t->data;
-        t->data = (uint8_t *)sk_map + w->offs;
-        bool ok = true;
-        if (t->type == GGML_TYPE_F32) {
-            std::memcpy(res.data(), t->data, n*sizeof(float));
-        } else if (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16 || ggml_is_quantized(t->type)) {
-            llama_tensor_dequantize_internal(t, f32sk, workers, n, nthread);
-            std::memcpy(res.data(), f32sk.data(), n*sizeof(float));
+        if (!ml.use_mmap) {
+            if (raw.size() < ggml_nbytes(t)) raw.resize(ggml_nbytes(t));
+            t->data = raw.data();
         } else {
+            t->data = nullptr;
+        }
+        bool ok = true;
+        try {
+            ml.load_data_for(t);
+        } catch (const std::exception &) {
             ok = false;
+        }
+        if (ok) {
+            if (t->type == GGML_TYPE_F32) {
+                std::memcpy(res.data(), t->data, n*sizeof(float));
+            } else if (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16 || ggml_is_quantized(t->type)) {
+                llama_tensor_dequantize_internal(t, f32sk, workers, n, nthread);
+                std::memcpy(res.data(), f32sk.data(), n*sizeof(float));
+            } else {
+                ok = false;
+            }
         }
         t->data = saved;
         if (ok) out = std::move(res);
@@ -2868,7 +2854,7 @@ static void estimate_imatrix_sketch_addon(
             for (int64_t j = 0; j < K; ++j) {
                 const double r0 = double(sres[j]);
                 const double rr = r0 > 1e-30 ? double(dcur[j]) / r0 : 1.0;
-                const double rmax = env_d("IK_EST_RMAX", 16.0), rmin = env_d("IK_EST_RMIN", 0.5);
+                const double rmax = 16.0, rmin = 0.5;
                 ratio_hid[li][j] = float(std::max(rmin, std::min(rmax, rr)));
             }
         }
@@ -2943,7 +2929,7 @@ static void estimate_imatrix_sketch_addon(
                             rr = 1.0 + q*r42;
                         }
                         vsk[size_t(j)] = gated ? float(a*phi2*rr) : float(phi2);
-                        ratio_down[li][size_t(j)] = float(std::max(env_d("IK_EST_DMIN",0.5), std::min(env_d("IK_EST_DMAX",8.0), rr)));
+                        ratio_down[li][size_t(j)] = float(std::max(0.5, std::min(8.0, rr)));
                     }
                 });
                 if (d->ne[1] == K && use_hid) {
@@ -3004,12 +2990,9 @@ static void estimate_imatrix_sketch_addon(
         }
     }
 
-    ::munmap(sk_map, sk_map_size);
-    ::close(sk_fd);
     const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_addon0).count();
-    LLAMA_LOG_INFO("%s: applied (mode %d) in %.2f s, K=%d, layers=%d, F=%d, hc=%d, hid=%d, gammas=%d\n",
-        __func__, sk_mode, el, int(K), n_layer, int(F), hc_mult, int(use_hid), n_gam);
-#endif
+    LLAMA_LOG_INFO("%s: applied in %.2f s, K=%d, layers=%d, F=%d, hc=%d, hid=%d, gammas=%d\n",
+        __func__, el, int(K), n_layer, int(F), hc_mult, int(use_hid), n_gam);
 }
 
 // ==================================================================================
@@ -3225,7 +3208,7 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
             entry.sum_r = std::move(sum_r);
         }
 
-        if (ml.use_mmap) {
+        if (ml.use_mmap && !params->estimate_sketch) {
             ml.mappings.at(weight->idx)->unmap_fragment(weight->offs, weight->offs + ggml_nbytes(tensor));
         }
     }
@@ -3337,7 +3320,9 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
         }
     }
 
-    estimate_imatrix_sketch_addon(fname_inp, model, ml, nthread, workers, new_imatrix);
+    if (params->estimate_sketch) {
+        estimate_imatrix_sketch_addon(ml, nthread, new_imatrix);
+    }
 }
 
 uint32_t llama_compute_analytical_imatrix(
