@@ -656,7 +656,7 @@ void set_mul_mat_bf16_r16(std::array<mul_mat_t, IQK_MAX_NY>& funcs) {
 
 } // namespace
 
-#if defined __AVX512F__ && !defined __AVX512BF16__
+#ifdef __AVX512F__
 bool iqk_convert_bf16_r16(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
     if (n%16 || nrc_x%16) return false;
     __m512i * y = (__m512i *)vy;
