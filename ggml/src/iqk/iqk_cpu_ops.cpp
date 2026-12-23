@@ -649,80 +649,59 @@ bool iqk_ssm_conv4(int nr, int nc, int nt,
         const float * x0_in, const float * s0_in, const float * c_in,
         float * dst, float * dst_silu, int ith, int nth) {
 #if defined __AVX2__
-    if (nt <= 32 || nc != 4 || nr%16 != 0) {
+    if (nt <= 32 || nc != 4 || nr%16 != 0 || nb10 != sizeof(float)) {
         return false;
     }
     int nr16 = nr/16;
     int dr16 = (nr16 + nth - 1)/nth;
-    int ir0  = ith*dr16;
+    int ir0  = std::min(nr16, ith*dr16);
     int ir1  = std::min(nr16, ir0 + dr16);
-    __m256 vs[8], vc[8];
-    float aux[64];
-    for (int ir = ir0; ir < ir1; ++ir) {
-        auto x  = dst_silu == nullptr ? dst + 16*ir : dst_silu + 16*ir;
-        auto s  = dst   + 16*ir*nb21/sizeof(float) + nr*nt;
-        auto s0 = s0_in + 16*ir*nb01/sizeof(float); // {d_conv - 1, d_inner, n_kv}
-        auto x0 = x0_in + 16*ir*nb10/sizeof(float);
-        auto c  = c_in  + 16*ir*nb21/sizeof(float);
-        for (int ic = 0; ic < 3; ++ic) {
-            for (int j = 0; j < 8; ++j) {
-                aux[j + 8*ic +  8] = s0[(j+0)*nb01/sizeof(float) + ic];
-                aux[j + 8*ic + 40] = s0[(j+8)*nb01/sizeof(float) + ic];
-            }
-        }
-        // Not necessary, but doing it to shut up compiler warnings
-        for (int j = 0; j < 8; ++j) {
-            aux[j] = aux[j+32] = 0.0f;
-        }
-        for (int k = 0; k < 8; ++k) vs[k] = _mm256_loadu_ps(aux + 8*k);
-        for (int ic = 0; ic < 4; ++ic) {
-            for (int j = 0; j < 8; ++j) {
-                aux[j + 8*ic     ] = c[(j+0)*nb21/sizeof(float) + ic];
-                aux[j + 8*ic + 32] = c[(j+8)*nb21/sizeof(float) + ic];
-            }
-        }
-        for (int k = 0; k < 8; ++k) vc[k] = _mm256_loadu_ps(aux + 8*k);
-        int idx = 0;
-        for (int it = 0; it < nt; ++it) {
-            vs[idx+0] = _mm256_loadu_ps(x0+0);
-            vs[idx+4] = _mm256_loadu_ps(x0+8);
-            idx = (idx + 1) & 3;
-            __m256 sum1 = _mm256_setzero_ps();
-            __m256 sum2 = _mm256_setzero_ps();
-            for (int k = 0; k < 4; ++k) {
-                int ii = (idx + k) & 3;
-                sum1 = _mm256_fmadd_ps(vs[ii+0], vc[k+0], sum1);
-                sum2 = _mm256_fmadd_ps(vs[ii+4], vc[k+4], sum2);
-            }
+    int n    = 16*(ir1 - ir0);
+    if (n <= 0) {
+        return true;
+    }
+    const float * x0 = x0_in + 16*ir0;
+    const float * s0 = s0_in + 16*ir0*nb01/sizeof(float); // {d_conv - 1, d_inner, n_kv}
+    const float * c  = c_in  + 16*ir0*nb21/sizeof(float);
+    float * x = (dst_silu ? dst_silu : dst) + 16*ir0;
+    float * s = dst + 16*ir0*nb21/sizeof(float) + (size_t)nr*nt;
+
+    thread_local std::vector<float> buffer;
+    if (buffer.size() < (size_t)7*n) buffer.resize(7*n);
+    float * w = buffer.data();
+    float * h = w + 4*n;
+    for (int j = 0; j < n; ++j) {
+        for (int k = 0; k < 4; ++k) w[k*n + j] = c [j*nb21/sizeof(float) + k];
+        for (int k = 0; k < 3; ++k) h[k*n + j] = s0[j*nb01/sizeof(float) + k];
+    }
+
+    auto row = [&] (int it) { return it < 0 ? h + (it + 3)*n : x0 + it*(nb11/sizeof(float)); };
+
+    for (int it = 0; it < nt; ++it) {
+        const float * r[4] = { row(it - 3), row(it - 2), row(it - 1), row(it) };
 #if defined __AVX512F__ && defined __AVX512DQ__
-            if (dst_silu) {
-                _mm512_storeu_ps(x, v_silu(_mm512_insertf32x8(_mm512_castps256_ps512(sum1), sum2, 1)));
-            } else {
-                _mm256_storeu_ps(x+0, sum1);
-                _mm256_storeu_ps(x+8, sum2);
+        for (int j = 0; j < n; j += 16) {
+            __m512 sum = _mm512_setzero_ps();
+            for (int k = 0; k < 4; ++k) {
+                sum = _mm512_fmadd_ps(_mm512_loadu_ps(r[k] + j), _mm512_loadu_ps(w + k*n + j), sum);
             }
+            _mm512_storeu_ps(x + j, dst_silu ? v_silu(sum) : sum);
+        }
 #else
-            if (dst_silu) {
-                sum1 = v_silu(sum1);
-                sum2 = v_silu(sum2);
+        for (int j = 0; j < n; j += 8) {
+            __m256 sum = _mm256_setzero_ps();
+            for (int k = 0; k < 4; ++k) {
+                sum = _mm256_fmadd_ps(_mm256_loadu_ps(r[k] + j), _mm256_loadu_ps(w + k*n + j), sum);
             }
-            _mm256_storeu_ps(x+0, sum1);
-            _mm256_storeu_ps(x+8, sum2);
+            _mm256_storeu_ps(x + j, dst_silu ? v_silu(sum) : sum);
+        }
 #endif
-            x0 += nb11/sizeof(float);
-            x  += nr;
-        }
-        for (int k = 0; k < 4; ++k) {
-            int ii = (idx + k) & 3;
-            _mm256_storeu_ps(aux + 8*k +  0, vs[ii+0]);
-            _mm256_storeu_ps(aux + 8*k + 32, vs[ii+4]);
-        }
-        for (int j = 0; j < 8; ++j) {
-            for (int ic = 0; ic < 4; ++ic) {
-                s[(j+0)*nb21/sizeof(float) + ic] = aux[j + 8*ic +  0];
-                s[(j+8)*nb21/sizeof(float) + ic] = aux[j + 8*ic + 32];
-            }
-        }
+        x += nr;
+    }
+
+    for (int k = 0; k < 4; ++k) {
+        const float * last = row(nt - 4 + k);
+        for (int j = 0; j < n; ++j) s[j*nb21/sizeof(float) + k] = last[j];
     }
     return true;
 #elif defined __ARM_NEON
