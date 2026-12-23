@@ -345,18 +345,20 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
     ggml_build_forward_expand(gf, state);
 
     ggml_tensor * window = nullptr;
-    ggml_tensor * conv_output_raw;
+    ggml_tensor * conv_output_silu;
     if (multi) {
         window = ggml_concat(ctx0, conv_states, ggml_transpose(ctx0, qkv_mixed), 0);
-        conv_output_raw = ggml_ssm_conv_m2(ctx0, window, ssm_conv1d);
+        auto conv_output_raw = ggml_ssm_conv_m2(ctx0, window, ssm_conv1d);
+        cb(conv_output_raw, "conv_output_raw", il);
+        auto conv_output = ggml_view_2d(ctx0, conv_output_raw, conv_dim, n_tok, conv_dim * ggml_element_size(conv_output_raw), 0);
+        conv_output_silu = ggml_silu(ctx0, conv_output);
+        cb(conv_output_silu, "conv_output_silu", il);
     } else {
-        conv_output_raw = ggml_ssm_conv(ctx0, conv_states, qkv_mixed, ssm_conv1d, inp_s_seq_qnext, per_step_conv);
+        conv_output_silu = ggml_ssm_conv(ctx0, conv_states, qkv_mixed, ssm_conv1d, inp_s_seq_qnext, per_step_conv);
+        conv_output_silu->op_params[0] = 1;
+        cb(conv_output_silu, "conv_output_silu", il);
     }
-    cb(conv_output_raw, "conv_output_raw", il);
 
-    ggml_tensor * conv_output = ggml_view_2d(ctx0, conv_output_raw, conv_dim, n_tok, conv_dim * ggml_element_size(conv_output_raw), 0);
-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output);
-    cb(conv_output_silu, "conv_output_silu", il);
     ggml_build_forward_expand(gf, conv_output_silu);
 
     // Calculate the total conv dimension
@@ -423,7 +425,7 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
     cb(output, "attn_output", il);
     cb(new_state, "new_state", il);
 
-    auto history = multi ? window : conv_output_raw;
+    auto history = multi ? window : conv_output_silu;
     auto new_conv_states = ggml_view_2d(ctx0, history, ssm_d_conv - 1, conv_dim * n_seqs,
             ssm_d_conv * ggml_element_size(history),
             (1 + (multi ? 0 : conv_dim * n_tok)) * ggml_element_size(history));

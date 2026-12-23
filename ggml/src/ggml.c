@@ -25848,9 +25848,12 @@ static int ggml_compute_forward_ssm_conv_f32(
     // for use with the destination state offset between sequences
     GGML_ASSERT(src2->nb[2] == src2->ne[1]*src2->ne[0]*sizeof(float));
 
+    bool has_silu = dst->op_params[0] == 1 ? true : false;
+
     if (n_kv == 1 && nc == 4 && !src4) { // TODO: implement per token state saving in iqk_ssm_conv4
         float * dst_silu = NULL;
-        if (node < cgraph->n_nodes + 2 &&
+        if (has_silu) dst_silu = (float *)dst->data;
+        if (!dst_silu && node < cgraph->n_nodes + 2 &&
             cgraph->nodes[node+1]->op == GGML_OP_VIEW && cgraph->nodes[node+1]->src[0] == dst &&
             cgraph->nodes[node+2]->op == GGML_OP_UNARY && cgraph->nodes[node+2]->src[0] == cgraph->nodes[node+1] &&
             (enum ggml_unary_op)cgraph->nodes[node+2]->op_params[0] == GGML_UNARY_OP_SILU) {
@@ -25865,7 +25868,7 @@ static int ggml_compute_forward_ssm_conv_f32(
         if (iqk_ssm_conv4(nr, nc, n_t, src0->nb[1], src1->nb[0], src1->nb[1], src2->nb[1],
                     (const float *)src1->data, (const float *)src0->data, (const float *)conv_w,
                     (float *)dst->data, dst_silu, ith, nth)) {
-            return node + (dst_silu ? 2 : 0);
+            return node + ((dst_silu && !has_silu) ? 2 : 0);
         }
     }
 
@@ -25953,6 +25956,9 @@ static int ggml_compute_forward_ssm_conv_f32(
             for (int i0 = 0; i0 < nc; ++i0) {
                 int i = i0 + i1*nc;
                 sumf += s[i] * c[i];
+            }
+            if (has_silu) {
+                sumf = sumf/(1.0f + expf(-sumf));
             }
             x[i1] = sumf;
         }

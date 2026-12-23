@@ -2,7 +2,16 @@
 
 #define CUDA_SSM_CONV_BLOCK_SIZE 256
 
-template <int split_n_t, bool save_steps>
+template <bool do_silu>
+float __device__ __forceinline__ value(float x) {
+    if constexpr (do_silu) {
+        return x/(1.0f + expf(-x));
+    } else {
+        return x;
+    }
+}
+
+template <int split_n_t, bool save_steps, bool do_silu>
 static __global__ void ssm_conv_single_seq_f32(
         const float * src0,
         const float * src1,
@@ -55,7 +64,7 @@ static __global__ void ssm_conv_single_seq_f32(
             }
         }
 
-        dst_x[row + (size_t) t * nr] = sumf;
+        dst_x[row + (size_t) t * nr] = value<do_silu>(sumf);
 
         if constexpr (save_steps) {
             y += (nc - 1)*nr;
@@ -63,7 +72,7 @@ static __global__ void ssm_conv_single_seq_f32(
     }
 }
 
-template <int split_n_t, bool save_steps>
+template <int split_n_t, bool save_steps, bool do_silu>
 static __global__ void ssm_conv_single_seq_f32_nc4(
         const float * src0,
         const float * src1,
@@ -114,7 +123,7 @@ static __global__ void ssm_conv_single_seq_f32_nc4(
         const float x2 = i2 < 3 ? state_row[(size_t) i2 * src0_s0] : src1[row + (size_t) (i2 - 3) * src1_s1];
         const float x3 = i3 < 3 ? state_row[(size_t) i3 * src0_s0] : src1[row + (size_t) (i3 - 3) * src1_s1];
 
-        dst_x[row + (size_t) t * nr] = x0 * c0 + x1 * c1 + x2 * c2 + x3 * c3;
+        dst_x[row + (size_t) t * nr] = value<do_silu>(x0 * c0 + x1 * c1 + x2 * c2 + x3 * c3);
 
         if constexpr (save_steps) {
             y[0] = x1;
@@ -228,6 +237,7 @@ static __global__ void ssm_conv_validate_unique_seq_map(
     }
 }
 
+template <bool do_silu>
 static __global__ void ssm_conv_multi_seq_unique_f32_kernel(
         const float * src0,
         const float * src1,
@@ -266,9 +276,10 @@ static __global__ void ssm_conv_multi_seq_unique_f32_kernel(
     const float x = src1[row + (size_t) t * src1_nb1];
     state_row[nc - 1] = x;
     sumf += x * c_row[nc - 1];
-    dst_x[row + (size_t) t * nr] = sumf;
+    dst_x[row + (size_t) t * nr] = value<do_silu>(sumf);
 }
 
+template <bool do_silu>
 static __global__ void ssm_conv_multi_seq_unique_f32_kernel_nc4(
         const float * src0,
         const float * src1,
@@ -306,9 +317,10 @@ static __global__ void ssm_conv_multi_seq_unique_f32_kernel_nc4(
     state_row[2] = s2;
     state_row[3] = x;
 
-    dst_x[row + (size_t) t * nr] = s0 * c_row[0] + s1 * c_row[1] + s2 * c_row[2] + x * c_row[3];
+    dst_x[row + (size_t) t * nr] = value<do_silu>(s0 * c_row[0] + s1 * c_row[1] + s2 * c_row[2] + x * c_row[3]);
 }
 
+template <bool do_silu>
 static __global__ void ssm_conv_f32_kernel(
         const float * src0,
         const float * src1,
@@ -371,11 +383,11 @@ static __global__ void ssm_conv_f32_kernel(
         for (int i0 = 0; i0 < nc; ++i0) {
             sumf += state_row[i0] * c_row[i0];
         }
-        dst_x[row + (size_t) t * nr] = sumf;
+        dst_x[row + (size_t) t * nr] = value<do_silu>(sumf);
     }
 }
 
-template <bool has_multi_seq>
+template <bool has_multi_seq, bool do_silu>
 static __global__ void ssm_conv_f32_kernel_nc4(
         const float * src0,
         const float * src1,
@@ -446,11 +458,12 @@ static __global__ void ssm_conv_f32_kernel_nc4(
             }
         }
 
-        dst_x[row + (size_t) t * nr] = s0 * c0 + s1 * c1 + s2 * c2 + x * c3;
+        dst_x[row + (size_t) t * nr] = value<do_silu>(s0 * c0 + s1 * c1 + s2 * c2 + x * c3);
     }
 }
 
-void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+template <bool do_silu>
+void launch_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0]; // conv_state: [d_conv - 1, d_inner, n_kv]
     const ggml_tensor * src1 = dst->src[1]; // x: [d_inner, n_tokens]
     const ggml_tensor * src2 = dst->src[2]; // conv1d.weight: [d_conv, d_inner]
@@ -513,7 +526,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
         if (src4) {
             if (nc == 4) {
-                ssm_conv_single_seq_f32_nc4<split_n_t, true><<<token_grid, block_dims, 0, ctx.stream()>>>(
+                ssm_conv_single_seq_f32_nc4<split_n_t, true, do_silu><<<token_grid, block_dims, 0, ctx.stream()>>>(
                         (const float *) src0->data,
                         (const float *) src1->data,
                         (const float *) src2->data,
@@ -521,7 +534,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                         nr, n_t,
                         src0_s0, src0_s1, src1_s1);
             } else {
-                ssm_conv_single_seq_f32<split_n_t, true><<<token_grid, block_dims, 0, ctx.stream()>>>(
+                ssm_conv_single_seq_f32<split_n_t, true, do_silu><<<token_grid, block_dims, 0, ctx.stream()>>>(
                         (const float *) src0->data,
                         (const float *) src1->data,
                         (const float *) src2->data,
@@ -531,7 +544,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             }
         } else {
             if (nc == 4) {
-                ssm_conv_single_seq_f32_nc4<split_n_t, false><<<token_grid, block_dims, 0, ctx.stream()>>>(
+                ssm_conv_single_seq_f32_nc4<split_n_t, false, do_silu><<<token_grid, block_dims, 0, ctx.stream()>>>(
                         (const float *) src0->data,
                         (const float *) src1->data,
                         (const float *) src2->data,
@@ -539,7 +552,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                         nr, n_t,
                         src0_s0, src0_s1, src1_s1);
             } else {
-                ssm_conv_single_seq_f32<split_n_t, false><<<token_grid, block_dims, 0, ctx.stream()>>>(
+                ssm_conv_single_seq_f32<split_n_t, false, do_silu><<<token_grid, block_dims, 0, ctx.stream()>>>(
                         (const float *) src0->data,
                         (const float *) src1->data,
                         (const float *) src2->data,
@@ -597,7 +610,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
         const dim3 token_grid(row_grid.x, n_t, 1);
         if (nc == 4) {
-            ssm_conv_multi_seq_unique_f32_kernel_nc4<<<token_grid, block_dims, 0, ctx.stream()>>>(
+            ssm_conv_multi_seq_unique_f32_kernel_nc4<do_silu><<<token_grid, block_dims, 0, ctx.stream()>>>(
                 (const float *) src0->data,
                 (const float *) src1->data,
                 (const float *) src2->data,
@@ -608,7 +621,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 nr, n_t,
                 src1->nb[1] / sizeof(float));
         } else {
-            ssm_conv_multi_seq_unique_f32_kernel<<<token_grid, block_dims, 0, ctx.stream()>>>(
+            ssm_conv_multi_seq_unique_f32_kernel<do_silu><<<token_grid, block_dims, 0, ctx.stream()>>>(
                 (const float *) src0->data,
                 (const float *) src1->data,
                 (const float *) src2->data,
@@ -623,7 +636,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     if (nc == 4) {
         if (n_kv > 1) {
-            ssm_conv_f32_kernel_nc4<true><<<row_grid, block_dims, 0, ctx.stream()>>>(
+            ssm_conv_f32_kernel_nc4<true, do_silu><<<row_grid, block_dims, 0, ctx.stream()>>>(
                 (const float *) src0->data,
                 (const float *) src1->data,
                 (const float *) src2->data,
@@ -635,7 +648,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 src1->nb[1] / sizeof(float),
                 src3->nb[1] / sizeof(int32_t));
         } else {
-            ssm_conv_f32_kernel_nc4<false><<<row_grid, block_dims, 0, ctx.stream()>>>(
+            ssm_conv_f32_kernel_nc4<false, do_silu><<<row_grid, block_dims, 0, ctx.stream()>>>(
                 (const float *) src0->data,
                 (const float *) src1->data,
                 (const float *) src2->data,
@@ -648,7 +661,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 src3->nb[1] / sizeof(int32_t));
         }
     } else {
-        ssm_conv_f32_kernel<<<row_grid, block_dims, 0, ctx.stream()>>>(
+        ssm_conv_f32_kernel<do_silu><<<row_grid, block_dims, 0, ctx.stream()>>>(
             (const float *) src0->data,
             (const float *) src1->data,
             (const float *) src2->data,
@@ -659,6 +672,14 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             nc, nr, n_t, n_kv,
             src1->nb[1] / sizeof(float),
             src3->nb[1] / sizeof(int32_t));
+    }
+}
+
+void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->op_params[0] == 1) {
+        launch_ssm_conv<true>(ctx, dst);
+    } else {
+        launch_ssm_conv<false>(ctx, dst);
     }
 }
 
