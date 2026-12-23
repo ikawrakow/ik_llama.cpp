@@ -39,6 +39,30 @@ static __global__ void cpy_flt(const char * cx, char * cdst_direct, const int ne
     cpy_1(cx + x_offset, cdst + dst_offset);
 }
 
+template <cpy_kernel_t cpy_1>
+static __global__ void cpy_flt_2d(const char * cx, char * cdst_direct, const int ne,
+                               const int ne00, const int nb00, const int nb01,
+                               const int ne10, const int nb10, const int nb11,
+                               char ** cdst_indirect, int graph_cpynode_index) {
+    const int64_t i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= ne) {
+        return;
+    }
+
+    char * cdst = (cdst_indirect != nullptr) ? cdst_indirect[graph_cpynode_index]: cdst_direct;
+
+    const int64_t i01 = i/ne00;
+    const int64_t i00 = i%ne00;
+    const int64_t x_offset = i00*nb00 + i01*nb01;
+
+    const int64_t i11 = i/ne10;
+    const int64_t i10 = i%ne10;
+    const int64_t dst_offset = i10*nb10 + i11*nb11;
+
+    cpy_1(cx + x_offset, cdst + dst_offset);
+}
+
 template <typename src_t, typename dst_t>
 static __global__ void cpy_flt_contiguous(const char * cx, char * cdst_direct, const int ne,
                                char ** cdst_indirect, int graph_cpynode_index) {
@@ -192,8 +216,13 @@ static void ggml_cpy_flt_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
     const int num_blocks = (ne + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
-    cpy_flt<cpy_1_flt<src_t, dst_t>><<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>
-        (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
+    if (ne02 == 1 && ne12 == 1 && ne == ne00*ne01 && ne == ne10*ne11) {
+        cpy_flt_2d<cpy_1_flt<src_t, dst_t>><<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>
+            (cx, cdst, ne, ne00, nb00, nb01, ne10, nb10, nb11, cdst_indirect, graph_cpynode_index++);
+    } else {
+        cpy_flt<cpy_1_flt<src_t, dst_t>><<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>
+            (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
+    }
 }
 
 template<typename src_t, typename dst_t>

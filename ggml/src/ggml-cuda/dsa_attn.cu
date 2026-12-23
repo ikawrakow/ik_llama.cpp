@@ -33,6 +33,27 @@ static __global__ void k_prepare_one_batch_kv(int nk, int ncol, const int * idx,
     }
 }
 
+static __global__ void k_prepare_one_batch_qkvm_1(int nk, int nq, int ncol, const int * idx,
+        const char * k_in, const char * v_in, const half * m_in, const float * q_in,
+        half * k_out, half * v_out, half * m_out, half * q_out, size_t stride_k, size_t stride_v, size_t stride_q, size_t stride_idx) {
+    int col = blockIdx.x;
+    int ii = idx[col];
+    int i  = ii >= 0 ? ii : 0;
+    if (i < 0) {
+        i = 0;
+    }
+    auto k_row = (const half *)(k_in + stride_k * i);
+    auto v_row = (const half *)(v_in + stride_v * i);
+    k_out += col*nk;
+    v_out += col*nk;
+    for (int j = threadIdx.x; j < nk; j += blockDim.x) k_out[j] = k_row[j];
+    for (int j = threadIdx.x; j < nk; j += blockDim.x) v_out[j] = v_row[j];
+    if (col < nq) {
+        for (int j = threadIdx.x; j < nk; j += blockDim.x) q_out[j + col*nk] = q_in[j + col*stride_q];
+    }
+    if (threadIdx.x == 0) m_out[col] = ii >= 0 ? m_in[ii] : __float2half(-INFINITY);
+}
+
 static __global__ void k_prepare_one_batch_kv_q8_0(int nk, int ncol, const int * idx, const char * k_in,
         half * k_out, size_t stride_k, size_t stride_idx) {
     int row = blockIdx.y;
@@ -289,10 +310,18 @@ bool ggml_cuda_dsa_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     auto kqv_size = V->ne[0]*Q->ne[2]*max_rows;
     ggml_cuda_pool_alloc<half> q16(ctx.pool(), q_size);
     ggml_cuda_pool_alloc<half> kq16(ctx.pool(), kq_size);
-    ggml_cuda_pool_alloc<float> kqv32(ctx.pool(), kqv_size);
+    //ggml_cuda_pool_alloc<float> kqv32(ctx.pool(), kqv_size);
+    ggml_cuda_pool_alloc<float> kqv32(ctx.pool());
+    if (Q->ne[1] > 1) {
+        kqv32.alloc(kqv_size);
+    }
     ggml_cuda_pool_alloc<half> mask16(ctx.pool(), mask_size);
     ggml_cuda_pool_alloc<half> k16(ctx.pool(), k_cache_size);
-    ggml_cuda_pool_alloc<float> inv_sum(ctx.pool(), max_rows*Q->ne[2]);
+    //ggml_cuda_pool_alloc<float> inv_sum(ctx.pool(), max_rows*Q->ne[2]);
+    ggml_cuda_pool_alloc<float> inv_sum(ctx.pool());
+    if (Q->ne[1] > 1) {
+        inv_sum.alloc(max_rows*Q->ne[2]);
+    }
     ggml_cuda_pool_alloc<half> v16(ctx.pool());
     size_t v_offset = 0;
     if (is_k_view) {
@@ -303,7 +332,16 @@ bool ggml_cuda_dsa_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         v16.alloc(v_cache_size);
     }
     auto stride_idx = indexer->nb[1]/sizeof(int);
-    {
+
+    bool kvm_prepared = false;
+    if (Q->ne[1] == 1 && K->type == GGML_TYPE_F16 && !is_k_view && V->type == GGML_TYPE_F16) {
+        k_prepare_one_batch_qkvm_1<<<indexer->ne[0], 256, 0, ctx.stream()>>>(K->ne[0], Q->ne[2], indexer->ne[0], (const int *)indexer->data,
+                (const char *)K->data, (const char *)V->data, (const half *)mask->data, (const float *)Q->data,
+                k16.get(), v16.get(), mask16.get(), q16.get(), K->nb[1], V->nb[1], Q->nb[2]/sizeof(float), stride_idx);
+        kvm_prepared = true;
+    }
+
+    if (!kvm_prepared) {
         dim3 grid(Q->ne[1], indexer->ne[0]/256, 1);
         k_prepare_mask<<<grid, 256, 0, ctx.stream()>>>(indexer->ne[0], (const int * )indexer->data,
                 (const half *)mask->data, mask16.get(), stride_idx, mask->nb[1]/sizeof(half));
@@ -315,7 +353,7 @@ bool ggml_cuda_dsa_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         int first = istep*max_rows;
         int last  = std::min<int>(first + max_rows, Q->ne[1]);
         int nrows = last - first;
-        {
+        if (!kvm_prepared) {
             dim3 grid(indexer->ne[0], nrows, 1);
             if (K->type == GGML_TYPE_F16) {
                 k_prepare_one_batch_kv<<<grid, 256, 0, ctx.stream()>>>(K->ne[0], indexer->ne[0],
@@ -338,7 +376,7 @@ bool ggml_cuda_dsa_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                 }
             }
         }
-        {
+        if (!kvm_prepared) {
             int nblock = (Q->ne[0] + 255)/256;
             dim3 grid(nblock, nrows, Q->ne[2]);
             k_prepare_one_batch_q<<<grid, 256, 0, ctx.stream()>>>(Q->ne[0], Q->ne[2],
@@ -359,23 +397,24 @@ bool ggml_cuda_dsa_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                 Q->ne[2], scale, inv_sum.get(), ctx.stream());
         CUDA_CHECK(cudaGetLastError());
 
+        auto qkv_out = Q->ne[1] == 1 ? (float *)dst->data : kqv32.get();
         if (is_k_view) {
             CUBLAS_CHECK(cublasGemmStridedBatchedEx(ctx.cublas_handle(), CUBLAS_OP_N, CUBLAS_OP_N,
                         V->ne[0], Q->ne[2], indexer->ne[0],
                         &alpha_32, k16.get() + v_offset, CUDA_R_16F, K->ne[0], K->ne[0]*indexer->ne[0],
                         kq16.get(),                      CUDA_R_16F, indexer->ne[0], indexer->ne[0]*Q->ne[2],
-                        &beta_32, kqv32.get(),           CUDA_R_32F, V->ne[0], V->ne[0]*Q->ne[2], nrows,
+                        &beta_32, qkv_out,               CUDA_R_32F, V->ne[0], V->ne[0]*Q->ne[2], nrows,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         } else {
             CUBLAS_CHECK(cublasGemmStridedBatchedEx(ctx.cublas_handle(), CUBLAS_OP_N, CUBLAS_OP_N,
                         V->ne[0], Q->ne[2], indexer->ne[0],
                         &alpha_32, v16.get(),  CUDA_R_16F, V->ne[0], V->ne[0]*indexer->ne[0],
                         kq16.get(),            CUDA_R_16F, indexer->ne[0], indexer->ne[0]*Q->ne[2],
-                        &beta_32, kqv32.get(), CUDA_R_32F, V->ne[0], V->ne[0]*Q->ne[2], nrows,
+                        &beta_32, qkv_out,     CUDA_R_32F, V->ne[0], V->ne[0]*Q->ne[2], nrows,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         }
 
-        {
+        if (Q->ne[1] > 1) {
             int nelem = V->ne[0]*Q->ne[2]*nrows;
             int nblock = (nelem + 255)/256;
             k_copy_dst<<<nblock, 256, 0, ctx.stream()>>>(nelem, dst->ne[0], kqv32.get(), inv_sum.get(),
