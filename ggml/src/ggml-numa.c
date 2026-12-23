@@ -198,10 +198,16 @@ int64_t ggml_numa_tensor_shard_unit(const struct ggml_tensor * t) {
     return 0;
 }
 
-// Row ownership: one boundary per weight, independent of the op and the thread count. B = rows/2 rounded down
-// to a multiple of 16 (fits 4-, 8- and 16-row interleaved layouts); node 0 owns rows [0, B), node 1 the rest.
+// Row ownership: fixed per weight and node count, independent of the op and the thread count.
+void ggml_numa_owner_rows(int64_t rows, int node, int n_nodes, int64_t * r0, int64_t * r1) {
+    *r0 = node <= 0 ? 0 : (node * rows / n_nodes) / 16 * 16;
+    *r1 = node >= n_nodes - 1 ? rows : ((node + 1) * rows / n_nodes) / 16 * 16;
+}
+
 int64_t ggml_numa_owner_boundary(int64_t rows) {
-    return (rows / 2) / 16 * 16;
+    int64_t r0, r1;
+    ggml_numa_owner_rows(rows, 0, 2, &r0, &r1);
+    return r1;
 }
 
 // large 2D weight with per-node copies
@@ -210,12 +216,14 @@ static bool ggml_numa_owner_eligible(const struct ggml_tensor * w) {
            ggml_numa_tensor_data(w, 0) != ggml_numa_tensor_data(w, 1);
 }
 
-// Dense matmul: rows are split at B first, then among the threads of each node, so each node reads only its own
-// rows. Applies to every batch size and batch count (a 2D weight is broadcast over the batches). Returns false
-// when the split does not apply; else the thread's owned row range, its index and the thread count in its node.
+// Dense matmul: rows are split between the nodes first (ggml_numa_owner_rows), then among the threads of each
+// node, so each node reads only its own rows. Applies to every batch size and batch count (a 2D weight is
+// broadcast over the batches). Every node needs a thread: a team smaller than the node count does not split.
+// Returns false when the split does not apply; else the thread's owned row range, its index and the thread
+// count in its node.
 bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth,
                                   int64_t * row0, int64_t * row1, int * ith_n, int * nth_n) {
-    if (nth < 2 || !ggml_numa_shard_active()) return false;
+    if (!ggml_numa_shard_active() || nth < ggml_numa_node_count()) return false;
     if (!ggml_numa_owner_eligible(w) || w->ne[1] % 32 != 0) return false;
     const int node = ggml_numa_node_for_thread(ith, nth);
     int t0 = -1, t1 = 0;
@@ -223,32 +231,33 @@ bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth,
         if (ggml_numa_node_for_thread(t, nth) == node) { if (t0 < 0) t0 = t; t1 = t + 1; }
     }
     if (t0 < 0 || t1 - t0 == nth) return false;   // the whole team is on one node
-    const int64_t B = ggml_numa_owner_boundary(w->ne[1]);
-    *row0  = node == 0 ? 0 : B;
-    *row1  = node == 0 ? B : w->ne[1];
+    ggml_numa_owner_rows(w->ne[1], node, ggml_numa_node_count(), row0, row1);
     *ith_n = ith - t0;
     *nth_n = t1 - t0;
     return true;
 }
 
-// MoE experts: every expert's rows are split at B (per half for merged gate/up: the caller passes the half's
-// row count). Each node's threads take chunks of their node's rows of the active experts from a per-node
-// counter. Returns false when the split does not apply; else the thread's node, its index and the thread
-// count in its node, and the thread count of each node.
+// MoE experts: every expert's rows are split between the nodes (ggml_numa_owner_rows; per half for merged
+// gate/up: the caller passes the half's row count). Each node's threads take chunks of their node's rows of the
+// active experts from a per-node counter. Returns false when the split does not apply; else the thread's node,
+// its index and the thread count in its node, and the thread count of each node.
 bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth,
-                                    int * node, int * ith_n, int * nth_n, int nth_node[2]) {
-    if (nth < 2 || !ggml_numa_shard_active()) return false;
+                                    int * node, int * ith_n, int * nth_n, int nth_node[GGML_NUMA_MAX_NODES]) {
+    const int n = ggml_numa_node_count();
+    if (!ggml_numa_shard_active() || nth < n) return false;
     if (rows < 64 || rows % 32 != 0 || ggml_numa_tensor_data(w, 0) == ggml_numa_tensor_data(w, 1)) return false;
-    nth_node[0] = nth_node[1] = 0;
+    for (int k = 0; k < n; ++k) nth_node[k] = 0;
     int t0 = -1;
     const int my = ggml_numa_node_for_thread(ith, nth);
     for (int t = 0; t < nth; ++t) {
         const int k = ggml_numa_node_for_thread(t, nth);
-        if (k < 0 || k > 1) return false;
+        if (k < 0 || k >= n) return false;
         nth_node[k]++;
         if (k == my && t0 < 0) t0 = t;
     }
-    if (!nth_node[0] || !nth_node[1]) return false;
+    for (int k = 0; k < n; ++k) {
+        if (!nth_node[k]) return false;
+    }
     *node = my; *ith_n = ith - t0; *nth_n = nth_node[my];
     return true;
 }
@@ -533,17 +542,25 @@ bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor 
     if (!copies || !copies->shard_unit) {
         return false;
     }
-    GGML_ASSERT(copies->data[0] && copies->data[1]);
+    // the node copies are the leading non-null entries
+    int n = 0;
+    while (n < GGML_NUMA_MAX_NODES && copies->data[n]) ++n;
+    GGML_ASSERT(n >= 2);
     const size_t unit = (size_t) copies->shard_unit * base->nb[1];
-    const size_t boundary = (size_t) ggml_numa_owner_boundary(copies->shard_unit) * base->nb[1];
     // The final expert stride can extend beyond the end of a gate/up view.
     const size_t bytes = ggml_nbytes(src);
     GGML_ASSERT(offset <= bytes);
     size = MIN(size, bytes - offset);
     while (size) {
         const size_t pos = (view + offset) % unit;
-        const int node = pos < boundary ? 0 : 1;
-        const size_t chunk = MIN(size, (node == 0 ? boundary : unit) - pos);
+        // the owner of the row at pos, and the end of its rows
+        int node = 0;
+        int64_t r0 = 0, r1 = 0;
+        for (; node < n; ++node) {
+            ggml_numa_owner_rows(copies->shard_unit, node, n, &r0, &r1);
+            if (pos < (size_t) r1 * base->nb[1]) break;
+        }
+        const size_t chunk = MIN(size, (size_t) r1 * base->nb[1] - pos);
         const char * data = (const char *) copies->data[node] + view + offset;
         ggml_backend_tensor_set_async(backend, dst, data, offset, chunk);
         offset += chunk;
