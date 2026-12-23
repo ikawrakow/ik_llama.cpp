@@ -1503,11 +1503,17 @@ static inline uint64_t get_next_graph_uid() {
 // Hash of the graph structure, computed by the scheduler once when the graph is
 // split and stored in the resulting ggml_cgraph. Compute back-ends use it as a
 // cache key (e.g. CUDA graphs) instead of hashing the graph on every call.
-// Covers node count, op, dst type, op_params, src presence mask and each
-// present src's type and data address. Graph evaluation does not care whether
-// a node is a view; node->data differences trigger the back-end graph update
-// path. ne/nb are deliberately excluded: they are handled by the back-end graph
+// Covers node count, op, dst type, view_src presence, src presence mask and
+// each present src's type plus the data address of weight tensors only. Graph
+// evaluation does not care whether a node is a view; node->data differences
+// trigger the back-end graph update path. Activation/KV addresses, ne/nb and
+// op params are deliberately excluded: they are handled by the back-end graph
 // update path.
+static inline bool ggml_backend_sched_tensor_is_weight(const struct ggml_tensor * tensor) {
+    return tensor->buffer != NULL &&
+           ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
 static uint64_t ggml_backend_sched_graph_hash(const struct ggml_cgraph * graph) {
     uint64_t h = 0xcbf29ce484222325ULL;
     h = ggml_fnv1a_mix(h, (uint64_t) graph->n_nodes);
@@ -1515,10 +1521,7 @@ static uint64_t ggml_backend_sched_graph_hash(const struct ggml_cgraph * graph) 
         const struct ggml_tensor * node = graph->nodes[i];
         h = ggml_fnv1a_mix(h, (uint64_t) node->op);
         h = ggml_fnv1a_mix(h, (uint64_t) node->type);
-        const uint64_t * params = (const uint64_t *) node->op_params;
-        for (int j = 0; j < GGML_MAX_OP_PARAMS/8; ++j) {
-            h = ggml_fnv1a_mix(h, params[j]);
-        }
+        h = ggml_fnv1a_mix(h, (uint64_t) (node->view_src != NULL));
         for (int j = 0; j < GGML_MAX_SRC; j += 8) {
             uint64_t mask = 0;
             for (int k = 0; k < 8; ++k) {
@@ -1530,7 +1533,9 @@ static uint64_t ggml_backend_sched_graph_hash(const struct ggml_cgraph * graph) 
             const struct ggml_tensor * src = node->src[j];
             if (src) {
                 h = ggml_fnv1a_mix(h, (uint64_t) src->type);
-                h = ggml_fnv1a_mix(h, (uint64_t) (uintptr_t) src->data);
+                if (ggml_backend_sched_tensor_is_weight(src)) {
+                    h = ggml_fnv1a_mix(h, (uint64_t) (uintptr_t) src->data);
+                }
             }
         }
     }
@@ -1544,7 +1549,9 @@ static uint64_t ggml_backend_sched_split_hash(const struct ggml_backend_sched_sp
     for (int i = 0; i < split->n_inputs; ++i) {
         const struct ggml_tensor * input = split->inputs[i];
         h = ggml_fnv1a_mix(h, (uint64_t) input->type);
-        h = ggml_fnv1a_mix(h, (uint64_t) (uintptr_t) input->data);
+        if (ggml_backend_sched_tensor_is_weight(input)) {
+            h = ggml_fnv1a_mix(h, (uint64_t) (uintptr_t) input->data);
+        }
     }
     return h ? h : 1ull;
 }
