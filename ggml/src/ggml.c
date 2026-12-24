@@ -5191,6 +5191,9 @@ struct ggml_numa_nodes {
 #else
     uint32_t cpuset; // no NUMA support outside of Linux at this time. Use a portable datatype
 #endif
+    // nodes with CPUs and memory this process may use; --numa shard node k is system node shard_nodes[k]
+    int shard_nodes[GGML_NUMA_MAX_NODES];
+    uint32_t n_shard_nodes;
 };
 
 //
@@ -5325,6 +5328,9 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 #if defined(GGML_USE_OPENMP) && _OPENMP >= 201511
     // A bound OpenMP primary thread may see only its own place.
     g_state.numa.omp_bound = omp_get_proc_bind() != omp_proc_bind_false && omp_get_num_places() > 1;
+    if (numa_flag == GGML_NUMA_STRATEGY_SHARD && g_state.numa.omp_bound) {
+        ggml_numa_shard_omp_cpuset(&g_state.numa.cpuset);
+    }
 #endif
 
     // enumerate nodes
@@ -5384,7 +5390,10 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
         }
     }
 
-    ggml_numa_shard_init_placement(g_state.numa.allowed, g_state.numa.omp_bound);
+    if (numa_flag == GGML_NUMA_STRATEGY_SHARD) {
+        ggml_numa_shard_init_placement(g_state.numa.allowed, g_state.numa.n_nodes,
+                                       g_state.numa.shard_nodes, &g_state.numa.n_shard_nodes);
+    }
 
     if (ggml_is_numa()) {
         FILE *fptr = fopen("/proc/sys/kernel/numa_balancing", "r");
@@ -5408,16 +5417,25 @@ bool ggml_is_numa(void) {
 
 #ifdef GGML_NUMA_SHARD
 int ggml_numa_node_count(void) {
-    return g_state.numa.n_nodes > 0 ? (int) g_state.numa.n_nodes : 1;
+    const uint32_t n = g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD ? g_state.numa.n_shard_nodes
+                                                                              : g_state.numa.n_nodes;
+    return n > 0 ? (int) n : 1;
 }
 
 bool ggml_numa_shard_active(void) {
-    return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && g_state.numa.n_nodes == 2;
+    return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && g_state.numa.n_shard_nodes == 2;
+}
+
+int ggml_numa_node_id(int node) {
+    if (g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && node >= 0 && node < (int) g_state.numa.n_shard_nodes) {
+        return g_state.numa.shard_nodes[node];
+    }
+    return node;
 }
 
 // Block split shared by thread pinning and data access.
 int ggml_numa_node_for_thread(int ith, int nth) {
-    int n = (int) g_state.numa.n_nodes;
+    int n = ggml_numa_node_count();
     if (n <= 1 || nth <= 0) {
         return 0;
     }
@@ -31617,7 +31635,7 @@ static void pin_cpu(int cpu) {
 }
 
 static void set_numa_thread_affinity(int thread_n, int n_threads) {
-    if (!ggml_is_numa() || g_state.numa.omp_bound || !g_state.numa.n_allowed_nodes) {
+    if (!ggml_is_numa() || (g_state.numa.omp_bound && g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_SHARD) || !g_state.numa.n_allowed_nodes) {
         return;
     }
 
@@ -31631,12 +31649,13 @@ static void set_numa_thread_affinity(int thread_n, int n_threads) {
             node_num = g_state.numa.current_node;
             break;
         case GGML_NUMA_STRATEGY_SHARD: {
-            node_num = ggml_numa_node_for_thread(thread_n, n_threads);
-            const int cpu = ggml_numa_shard_cpu(node_num, thread_n, n_threads);
+            const int node = ggml_numa_node_for_thread(thread_n, n_threads);
+            const int cpu = ggml_numa_shard_cpu(node, thread_n, n_threads);
             if (cpu >= 0) {
                 pin_cpu(cpu);
                 return;
             }
+            node_num = ggml_numa_node_id(node);
             break;
         }
         case GGML_NUMA_STRATEGY_NUMACTL:
