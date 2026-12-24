@@ -40,7 +40,7 @@ static bool ggml_are_same_layout(const struct ggml_tensor * a, const struct ggml
     return true;
 }
 
-static bool ggml_op_can_inplace(enum ggml_op op, bool is_host) {
+static bool ggml_op_can_inplace(enum ggml_op op) {
     switch (op) {
         case GGML_OP_SCALE:
         case GGML_OP_DIAG_MASK_ZERO:
@@ -62,9 +62,8 @@ static bool ggml_op_can_inplace(enum ggml_op op, bool is_host) {
         case GGML_OP_SOFTCAP:
         case GGML_OP_FUSED_MUL_UNARY:
         case GGML_OP_FUSED_RMS_NORM:
-            return true;
         case GGML_OP_FMA:
-            return is_host;
+            return true;
 
         default:
             return false;
@@ -492,7 +491,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
         assert(hn->offset == 0);
 
         // try to reuse a parent's buffer (inplace)
-        if (ggml_op_can_inplace(node->op, ggml_backend_buft_is_host(galloc->bufts[buffer_id]))) {
+        if (ggml_op_can_inplace(node->op)) {
             for (int i = 0; i < GGML_MAX_SRC; i++) {
                 struct ggml_tensor * parent = node->src[i];
                 if (parent == NULL) {
