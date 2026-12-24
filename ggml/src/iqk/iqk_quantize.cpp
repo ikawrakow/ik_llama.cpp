@@ -6852,7 +6852,7 @@ void vec_dot_iq4_ks_r4_q8_k(int n, float * s, size_t bs, const void * vx, size_t
 //
 
 void quantize_row_iq4_ks_r16_ref(const float * x, block_iq4_ks_r16 * y, int64_t k) {
-    quantize_iq4_ks_r16(x, (void *)y, 4, k/4, nullptr, nullptr);
+    quantize_iq4_ks_r16(x, (void *)y, 16, k/16, nullptr, nullptr);
 }
 
 void quantize_row_iq4_ks_r16(const float * x, void * y, int64_t k) {
@@ -6992,7 +6992,7 @@ void vec_dot_iq4_ks_r16_q8_0(int n, float * s, size_t bs, const void * vx, size_
 //
 
 void quantize_row_iq5_ks_r16_ref(const float * x, block_iq5_ks_r16 * y, int64_t k) {
-    quantize_iq5_ks_r16(x, (void *)y, 4, k/4, nullptr, nullptr);
+    quantize_iq5_ks_r16(x, (void *)y, 16, k/16, nullptr, nullptr);
 }
 
 void quantize_row_iq5_ks_r16(const float * x, void * y, int64_t k) {
