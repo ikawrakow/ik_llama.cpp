@@ -186,6 +186,9 @@ const char * get_media_marker() {
 // other common utils
 //
 float get_slot_similarity(size_t lcp, size_t prompt_length, size_t cache_length) {
+    if (prompt_length + cache_length == 0) {
+        return 0.0f;
+    }
     float sim = float(lcp) * 2 / (prompt_length + cache_length);
     return sim;
 }

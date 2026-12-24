@@ -415,6 +415,7 @@ struct gpt_params {
 
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_lora_adapter_apply)
     std::vector<llama_lora_adapter_info> lora_adapters; // lora adapter path with user defined scale
+    std::vector<std::pair<std::string, std::string>> lora_aliases; // server: model name -> "id[:scale],..." (empty = no adapter)
 
     std::vector<llama_control_vector_load_info> control_vectors; // control vector with user defined scale
 

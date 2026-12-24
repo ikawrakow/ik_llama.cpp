@@ -6,6 +6,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -116,6 +117,10 @@ struct server_slot {
     size_t allow_idx = 0;
 
     server_prompt server_cached_prompt;
+
+    // LoRA scales of the current task and of the slot's KV cache
+    std::vector<float> lora;
+    int32_t lora_n_wait = 0; // iterations waited for its LoRA scales to be applied
 
     void prompt_save(server_prompt_cache& prompt_cache) const;
 
@@ -246,6 +251,12 @@ struct server_context {
     std::vector<llama_lora_adapter_container> lora_adapters;
     std::vector<control_vector_container> control_vectors;
 
+    std::vector<float> lora_applied;   // LoRA scales currently set on ctx
+    std::vector<float> lora_batch;     // LoRA scales of the current batch
+    int32_t lora_n_held = 0;           // iterations with the current lora_applied
+    int lora_pending_id = -1;          // POST /lora-adapters task that waits for idle slots to recompute the system prompt
+    std::map<std::string, std::vector<float>> lora_aliases; // --lora-alias: model name -> LoRA scales
+
     std::vector<std::string> vocab_pieces;
     size_t max_piece_len = 0;
 
@@ -308,6 +319,22 @@ struct server_context {
 
     server_slot* get_available_slot(const server_task& task);
 
+    std::vector<float> default_lora() const;
+
+    bool parse_lora_aliases();
+
+    bool parse_lora_scales(const json& data, std::vector<float>& scales, std::string& error) const;
+
+    bool parse_lora_request(const json& data, std::vector<float>& scales, std::string& error) const;
+
+    void apply_lora(const std::vector<float>& scales);
+
+    void select_batch_lora();
+
+    void slot_set_lora(server_slot& slot, const std::vector<float>& lora);
+
+    void slot_clear_cache(server_slot& slot);
+
     int32_t populate_vocab_pieces();
 
     bool launch_slot_with_task(server_slot& slot, server_task& task);
@@ -318,7 +345,7 @@ struct server_context {
     // cache, context checkpoints and the system prompt KV) after a hot-swap reload.
     void clear_caches_after_reload();
 
-    void system_prompt_update();
+    bool system_prompt_update();
 
     bool system_prompt_set(const std::string& sys_prompt);
 

@@ -1949,6 +1949,18 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.lora_init_without_apply = true;
         return true;
     }
+    if (arg == "--lora-alias") {
+        CHECK_ARG
+        const std::string value = argv[i];
+        const size_t eq = value.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            fprintf(stderr, "error: --lora-alias expects NAME=ID[:SCALE][,ID[:SCALE]...], got '%s'\n", value.c_str());
+            invalid_param = true;
+            return true;
+        }
+        params.lora_aliases.emplace_back(value.substr(0, eq), value.substr(eq + 1));
+        return true;
+    }
     if (arg == "--control-vector") {
         CHECK_ARG
         params.control_vectors.push_back({ 1.0f, argv[i], });
@@ -3867,6 +3879,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "server",      "-sps,  --slot-prompt-similarity SIMILARITY",
                                                                         "how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity });
     options.push_back({ "server",      "       --lora-init-without-apply",     "load LoRA adapters without applying them (apply later via POST /lora-adapters) (default: %s)", params.lora_init_without_apply ? "enabled" : "disabled"});
+    options.push_back({ "server",      "       --lora-alias NAME=ID[:SCALE][,...]", "requests with \"model\": NAME use these LoRA adapters (ids in --lora order, scale 1 by default;\n"
+                                                                        "empty list = no adapter); can be repeated; an explicit \"lora\" field in the request wins" });
     options.push_back({ "server",      "       --send-done",                 "send 'done' signal to the client when generation is complete" });
     options.push_back({ "server",      "       --sql-save-file FNAME",       "save chat history to a SQLite database" });
     options.push_back({ "server",      "       --sqlite-zstd-ext-file FNAME",     "path to SQLite ZSTD extension for compression" });

@@ -5,6 +5,7 @@
 #include <string>
 #include <unordered_set>
 #include <list>
+#include <memory>
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
 
@@ -94,6 +95,8 @@ struct server_task {
     // used by SERVER_TASK_TYPE_INFERENCE
     struct slot_params params;
     server_tokens tokens;
+
+    std::vector<float> lora;
 
     server_task_type type;
     json data;
@@ -392,8 +395,8 @@ struct server_prompt_checkpoint {
 
     std::vector<uint8_t> data;
 
-    // disk-spill location when data was offloaded (empty = resident / no spill)
-    std::string spill_path;
+    // disk-spill location when data was offloaded (null = resident / no spill), the file is removed with the last reference
+    std::shared_ptr<const std::string> spill_path;
 
     size_t size() const {
         return data.size();
@@ -425,6 +428,9 @@ struct server_prompt {
 
     std::list<server_prompt_checkpoint> checkpoints;
 
+    // LoRA scales the state was computed with
+    std::vector<float> lora;
+
     size_t size() const;
 
     int n_tokens() const {
@@ -438,7 +444,8 @@ struct server_prompt {
             n_discarded_prompt,
             think_tokens,
             data,
-            checkpoints
+            checkpoints,
+            lora
         };
     }
 

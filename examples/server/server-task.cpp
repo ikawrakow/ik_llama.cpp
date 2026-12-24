@@ -1091,7 +1091,7 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         tokens_new_ex = tokens_new.clone();
     }
     const auto lcp_best = prompt_tokens.get_common_prefix(ctx, tokens_new_ex);
-    float f_keep_best = float(lcp_best.second) / prompt_tokens.size();
+    float f_keep_best = prompt_tokens.size() == 0 ? 0.0f : float(lcp_best.second) / prompt_tokens.size();
     float sim_best = prompt_tokens.get_tokens_similarity(ctx, tokens_new_ex, prompt.n_kept_prompt, prompt.n_discarded_prompt);
     LLAMA_LOG_INFO(" - looking for better prompt, base f_keep = %.3f, sim = %.3f, n_keep = %d, n_discarded_prompt = %d\n", f_keep_best, sim_best, prompt.n_kept_prompt, prompt.n_discarded_prompt);
 
@@ -1113,6 +1113,9 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
+        if (it->lora != prompt.lora) {
+            continue;
+        }
         server_tokens tokens;
         if (think_tokens.exclude) {
             tokens = it->tokens.get_tokens_exclude_think(ctx, think_tokens);
@@ -1121,7 +1124,7 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
             tokens = it->tokens.clone();
         }
         const auto lcp_cur = tokens.get_common_prefix(ctx, tokens_new_ex);
-        const float f_keep_cur = float(lcp_cur.first) / tokens.size();
+        const float f_keep_cur = tokens.size() == 0 ? 0.0f : float(lcp_cur.first) / tokens.size();
         const auto lcp_cur_raw = think_tokens.exclude ? it->tokens.get_common_prefix(ctx, tokens_new) : lcp_cur;
 
         size_t cur_ckpt_pos = 0;
@@ -1213,6 +1216,10 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
 
 server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t state_size) {
     for (auto it = states.begin(); it != states.end();) {
+        if (it->lora != prompt.lora) {
+            ++it;
+            continue;
+        }
         auto tokens_ctx_shift = prompt.tokens.clone();  // copy cache tokens
         tokens_ctx_shift.discard_n_tokens(prompt.n_kept_prompt, prompt.n_discarded_prompt);
         auto prefix = it->tokens.get_common_prefix(ctx, tokens_ctx_shift);
@@ -1260,6 +1267,7 @@ server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t st
         /*.think_tokens                   =*/ prompt.think_tokens,
         /*.data            =*/ std::move(state_data),
         /*.checkpoints     =*/ prompt.checkpoints,
+        /*.lora            =*/ prompt.lora,
     };
 
     return &cur;
@@ -1289,9 +1297,6 @@ void server_prompt_cache::update() {
                 }
                 LLAMA_LOG_INFO(" - cache size limit reached, dropping a checkpoint (size = %.3f MiB)\n",
                     it->size() / (1024.0 * 1024.0));
-                if (!it->spill_path.empty()) {
-                    remove(it->spill_path.c_str());
-                }
                 state.checkpoints.erase(it);
             }
         }

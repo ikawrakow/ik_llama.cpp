@@ -247,6 +247,9 @@ server:
                                   how much the prompt of a request must match the prompt of a slot in order to use that slot (default: 0.50, 0.0 = disabled)
          --lora-init-without-apply
                                   load LoRA adapters without applying them (apply later via POST /lora-adapters) (default: disabled)
+         --lora-alias NAME=ID[:SCALE][,...]
+                                  requests with "model": NAME use these LoRA adapters (ids in --lora order, scale 1 by default,
+                                  empty list = no adapter); can be repeated; an explicit "lora" field in the request wins
 
 logging:
 
@@ -543,6 +546,8 @@ node index.js
     `id_slot`: Assign the completion task to an specific slot. If is -1 the task will be assigned to a Idle slot.  Default: `-1`
 
     `cache_prompt`: Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests. Because (depending on the backend) the logits are **not** guaranteed to be bit-for-bit identical for different batch sizes (prompt processing vs. token generation) enabling this option can cause nondeterministic results. Default: `true`
+
+    `lora`: LoRA adapters for this request, as a list of `{"id": <id>, "scale": <scale>}` (see GET `/lora-adapters` for the ids). Adapters not in the list get scale 0. Scales outside [-1000, 1000] are rejected. If the request uses other adapters than the ones the slot's KV cache was computed with, the cache is not reused. Default: the server defaults (`--lora`, `--lora-scaled` or POST `/lora-adapters`). With a system prompt only the default scales are accepted
 
     `system_prompt`: Change the system prompt (initial prompt of all slots), this is useful for chat applications. [See more](#change-system-prompt-on-runtime)
 
@@ -1085,9 +1090,20 @@ If an adapter is disabled, the scale will be set to 0.
 ]
 ```
 
+### Selecting LoRA adapters by model name
+
+With `--lora-alias`, OpenAI-compatible clients can select adapters through the `model` field instead of `lora`:
+
+```
+llama-server -m base.gguf --lora tools.gguf --lora-scaled legal.gguf 0 --alias base \
+  --lora-alias base:tools=0 --lora-alias base:legal=1 --lora-alias base:none=
+```
+
+A request with `"model": "base:legal"` uses the second adapter. An explicit `lora` field takes precedence; unknown names use the defaults (`--lora`, `--lora-scaled` or POST `/lora-adapters`). `/v1/models` lists the alias names. The embedding and decision endpoints always use the defaults.
+
 ### POST `/lora-adapters`: Set list of LoRA adapters
 
-To disable an adapter, either remove it from the list below, or set scale to 0.
+Sets the default adapters, used by requests without a `lora` field. To disable an adapter, either remove it from the list below, or set scale to 0. With a system prompt (`-spf`), changing the defaults recomputes the system prompt once all running requests have finished; new requests wait and the call returns after that. If this fails, the call returns an error and the defaults stay unchanged.
 
 **Request format**
 
