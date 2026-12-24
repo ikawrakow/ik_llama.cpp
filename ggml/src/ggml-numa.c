@@ -14,6 +14,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifdef GGML_USE_OPENMP
+#include <omp.h>
+#endif
+
 #if GGML_USE_IQK_MULMAT
 #include "iqk/iqk_mul_mat.h"
 #endif
@@ -126,8 +130,43 @@ static void init_node_placement(int node, const cpu_set_t * allowed) {
     }
 }
 
-// allowed[] is indexed by system node id
-void ggml_numa_shard_init_placement(const cpu_set_t * allowed) {
+void ggml_numa_shard_omp_cpuset(cpu_set_t * cpuset) {
+#if defined(GGML_USE_OPENMP) && _OPENMP >= 201511
+    cpu_set_t places;
+    CPU_ZERO(&places);
+    int ids[GGML_NUMA_MAX_CPUS];
+    for (int p = 0; p < omp_get_num_places(); ++p) {
+        const int n = omp_get_place_num_procs(p);
+        if (n <= 0 || n > GGML_NUMA_MAX_CPUS) continue;
+        omp_get_place_proc_ids(p, ids);
+        for (int i = 0; i < n; ++i) {
+            if (ids[i] >= 0 && ids[i] < CPU_SETSIZE) CPU_SET(ids[i], &places);
+        }
+    }
+    if (CPU_COUNT(&places)) {
+        *cpuset = places;
+    }
+#else
+    UNUSED(cpuset);
+#endif
+}
+
+#define GGML_MPOL_F_MEMS_ALLOWED (1 << 2) // get_mempolicy: return the cpuset's memory nodes
+
+void ggml_numa_shard_init_placement(const cpu_set_t * allowed, uint32_t n_nodes, int * shard_nodes, uint32_t * n_shard_nodes) {
+    // when the cpuset's memory nodes are unreadable, every node with allowed CPUs counts
+    const size_t bits = 8 * sizeof(unsigned long);
+    unsigned long mems[1024 / (8 * sizeof(unsigned long))];
+    memset(mems, 0, sizeof(mems));
+    const bool have_mems = syscall(SYS_get_mempolicy, NULL, mems, (unsigned long) (sizeof(mems) * 8), NULL,
+                                   GGML_MPOL_F_MEMS_ALLOWED) == 0;
+    *n_shard_nodes = 0;
+    for (uint32_t node = 0; node < n_nodes; ++node) {
+        if (CPU_COUNT(&allowed[node]) && (!have_mems || (mems[node / bits] >> (node % bits)) & 1)) {
+            shard_nodes[(*n_shard_nodes)++] = (int) node;
+        }
+    }
+
     if (!ggml_numa_shard_active()) return;
     const int n = ggml_numa_node_count();
     for (int node = 0; node < n; ++node) {

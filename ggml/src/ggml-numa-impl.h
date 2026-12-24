@@ -28,7 +28,11 @@ struct ggml_numa_cpu {
 };
 void ggml_numa_order_cpus(struct ggml_numa_cpu * cpus, int count);
 #if defined(__gnu_linux__)
-void ggml_numa_shard_init_placement(const cpu_set_t * allowed);
+// The CPUs of every OpenMP place replace *cpuset; no change when the places hold no CPU.
+void ggml_numa_shard_omp_cpuset(cpu_set_t * cpuset);
+// allowed[] is indexed by system node id. Selects the shard nodes, the nodes with allowed CPUs and memory
+// in the cpuset, and orders each shard node's CPUs.
+void ggml_numa_shard_init_placement(const cpu_set_t * allowed, uint32_t n_nodes, int * shard_nodes, uint32_t * n_shard_nodes);
 // Logical CPU for this worker, or -1 to use its node's allowed mask.
 int ggml_numa_shard_cpu(int node, int ith, int nth);
 #endif
@@ -115,8 +119,12 @@ bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor 
 #define GGML_NUMA_MAX_NODES 8
 
 #if defined(__gnu_linux__)
-static inline void ggml_numa_shard_init_placement(const cpu_set_t * allowed) {
-    (void) allowed;
+static inline void ggml_numa_shard_omp_cpuset(cpu_set_t * cpuset) {
+    (void) cpuset;
+}
+static inline void ggml_numa_shard_init_placement(const cpu_set_t * allowed, uint32_t n_nodes, int * shard_nodes,
+        uint32_t * n_shard_nodes) {
+    (void) allowed; (void) n_nodes; (void) shard_nodes; (void) n_shard_nodes;
 }
 static inline int ggml_numa_shard_cpu(int node, int ith, int nth) {
     (void) node; (void) ith; (void) nth; return -1;
