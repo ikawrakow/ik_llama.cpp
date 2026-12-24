@@ -1875,9 +1875,7 @@ ggml_cgraph * llm_build_context::build_deepseek4() {
     }
 
     if (lctx.cparams.mtp && (hparams.nextn_predict_layers > 0 || llm_arch_is_dsv4(model.arch))) {
-        ggml_tensor * inp_out_ids = build_inp_out_ids();
-        ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens);
-        ggml_tensor * h_nextn = ggml_get_rows(ctx0, flat, inp_out_ids);
+        ggml_tensor * h_nextn = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens);
         cb(h_nextn, "result_mtp_embd", -1);
         ggml_set_output(h_nextn);
         ggml_build_forward_expand(gf, h_nextn);
