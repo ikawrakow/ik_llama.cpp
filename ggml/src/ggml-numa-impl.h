@@ -64,7 +64,7 @@ int64_t ggml_numa_tensor_shard_unit(const struct ggml_tensor * tensor);
 // Raw topology count (zero before initialization); unlike the extension API count, no fallback to one.
 int ggml_numa_detected_node_count(void);
 bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth, int64_t * row0, int64_t * row1, int * ith_n, int * nth_n);
-bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth, int * node, int * ith_n, int * nth_n, int nth_node[2]);
+bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth, int * node, int * ith_n, int * nth_n, int nth_node[GGML_NUMA_MAX_NODES]);
 void ggml_numa_shard_require(const struct ggml_tensor * w, int64_t rows, bool owned, const char * op);
 void ggml_numa_shard_check_graph(const struct ggml_cgraph * cgraph);
 // Reject an unavailable IQK path only when a weight operand is sharded (including views).
@@ -83,11 +83,12 @@ int ggml_numa_mul_mat(struct ggml_tensor * dst, enum ggml_type type, const void 
         size_t nb1, size_t nb2, size_t nb3, int ith, int nth, const struct iqk_exact_cols * cols);
 int ggml_numa_dense_up_gate(struct ggml_tensor * dst, enum ggml_type type, const void * data, int ith, int nth);
 // Rows [*row0, *row0 + *nrows) of each expert that this thread's node computes for MUL_MAT_ID /
-// MOE_FUSED_UP_GATE: node 0 the rows below the ownership boundary, node 1 the rest; all rows when not owned.
+// MOE_FUSED_UP_GATE: the node's rows (ggml_numa_owner_rows); all rows when not owned.
 static inline void ggml_numa_expert_rows(bool owned, int node, int64_t rows, int64_t * row0, int64_t * nrows) {
-    const int64_t B = owned ? ggml_numa_owner_boundary(rows) : rows;
-    *row0  = owned && node == 1 ? B : 0;
-    *nrows = !owned ? rows : node == 0 ? B : rows - B;
+    if (!owned) { *row0 = 0; *nrows = rows; return; }
+    int64_t r1;
+    ggml_numa_owner_rows(rows, node, ggml_numa_node_count(), row0, &r1);
+    *nrows = r1 - *row0;
 }
 
 // Acquire once for the actual graph team. Only the owner may wait or release,
@@ -151,7 +152,7 @@ static inline int64_t ggml_numa_owner_boundary(int64_t rows) { return rows; }
 static inline bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth, int64_t * row0, int64_t * row1, int * ith_n, int * nth_n) {
     (void) w; (void) ith; (void) nth; (void) row0; (void) row1; (void) ith_n; (void) nth_n; return false;
 }
-static inline bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth, int * node, int * ith_n, int * nth_n, int nth_node[2]) {
+static inline bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth, int * node, int * ith_n, int * nth_n, int nth_node[GGML_NUMA_MAX_NODES]) {
     (void) w; (void) rows; (void) ith; (void) nth; (void) node; (void) ith_n; (void) nth_n; (void) nth_node; return false;
 }
 static inline void ggml_numa_shard_require(const struct ggml_tensor * w, int64_t rows, bool owned, const char * op) { (void) w; (void) rows; (void) owned; (void) op; }

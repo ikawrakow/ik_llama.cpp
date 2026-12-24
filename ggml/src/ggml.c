@@ -5423,7 +5423,7 @@ int ggml_numa_node_count(void) {
 }
 
 bool ggml_numa_shard_active(void) {
-    return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && g_state.numa.n_shard_nodes == 2;
+    return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && g_state.numa.n_shard_nodes >= 2;
 }
 
 int ggml_numa_node_id(int node) {
@@ -20040,7 +20040,7 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     // node-owned expert rows (see ggml_numa_owner_experts): this node's rows and its own chunk counter
-    int own_node = 0, own_ith = ith, own_nth = nth, own_nthn[2] = { 0, 0 };
+    int own_node = 0, own_ith = ith, own_nth = nth, own_nthn[GGML_NUMA_MAX_NODES] = { 0 };
     const bool own_x = ggml_numa_owner_experts(src0, ne01, ith, nth, &own_node, &own_ith, &own_nth, own_nthn);
 #if GGML_USE_IQK_MULMAT && defined(GGML_EXPERT_CHUNKING)
     const bool own_path = own_x && ne13 == 1 && dst->type == GGML_TYPE_F32;
@@ -20052,8 +20052,9 @@ static void ggml_compute_forward_mul_mat_id(
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
         if (own_x) {
-            atomic_store(ggml_numa_chunk_counter(params->shared, 0), own_nthn[0]);
-            atomic_store(ggml_numa_chunk_counter(params->shared, 1), own_nthn[1]);
+            for (int k = 0; k < ggml_numa_node_count(); ++k) {
+                atomic_store(ggml_numa_chunk_counter(params->shared, k), own_nthn[k]);
+            }
         }
     }
 
@@ -20102,7 +20103,7 @@ static void ggml_compute_forward_mul_mat_id(
                         (float *)dst->data + e_r0, nb1, nb2,
                         matrix_rows + cur_a*ne12, idle ? 1 : local_chunk, idle ? 1 : chunks_per_expert)) {
                 ggml_numa_no_fallback(dst, "IQK rejected expert chunking");
-                // the other node's workers may already have returned: node-owned work cannot resume generically
+                // the other nodes' workers may already have returned: node-owned work cannot resume generically
                 if (own_x) GGML_ABORT("fatal error");
                 goto IQK_MulMat_Not_Available0;
             }
@@ -20404,8 +20405,8 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 #if defined GGML_EXPERT_CHUNKING
 
     const int64_t nr0_base = src0_2 ? ne01 : ne01/2;
-    // node-owned expert rows: boundary on the rows of one half (gate and up), see ggml_numa_owner_experts
-    int own_node = 0, own_ith = ith, own_nth = nth, own_nthn[2] = { 0, 0 };
+    // node-owned expert rows: split on the rows of one half (gate and up), see ggml_numa_owner_experts
+    int own_node = 0, own_ith = ith, own_nth = nth, own_nthn[GGML_NUMA_MAX_NODES] = { 0 };
     const bool own_x = ggml_numa_owner_experts(src0_1, nr0_base, ith, nth, &own_node, &own_ith, &own_nth, own_nthn);
     ggml_numa_shard_require(src0_1, nr0_base, own_x, "moe_fused_up_gate");
     ggml_numa_shard_require(src0_2, nr0_base, own_x, "moe_fused_up_gate");
@@ -20413,8 +20414,9 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
         if (own_x) {
-            atomic_store(ggml_numa_chunk_counter(params->shared, 0), own_nthn[0]);
-            atomic_store(ggml_numa_chunk_counter(params->shared, 1), own_nthn[1]);
+            for (int k = 0; k < ggml_numa_node_count(); ++k) {
+                atomic_store(ggml_numa_chunk_counter(params->shared, k), own_nthn[k]);
+            }
         }
     }
 
@@ -32432,8 +32434,8 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
         const int ith = omp_get_thread_num();
         const int nth = omp_get_num_threads();
         // OpenMP may give fewer workers than asked (one in a serialized nested region): split by node only
-        // when the actual team covers both nodes, else the team copies every range itself
-        const bool split   = shard && nth > 1;
+        // when every node has a worker of the actual team, else the team copies every range itself
+        const bool split   = shard && nth >= ggml_numa_node_count();
         const int  n_nodes = split ? ggml_numa_node_count() : 1;
 #if defined(__gnu_linux__)
         if (g_hc_n_aff > 0) {
