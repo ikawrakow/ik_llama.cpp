@@ -65,6 +65,7 @@ struct slot_params {
 
     bool timings_per_token = false;
     bool return_tokens = false;
+    int32_t n_last_content = 0; // prompt bytes from the content of the last chat message to the end
     bool post_sampling_probs = false;
     json input_prefix;
     json input_suffix;

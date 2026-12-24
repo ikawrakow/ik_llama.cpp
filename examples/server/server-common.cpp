@@ -931,6 +931,24 @@ json oaicompat_chat_params_parse(
     llama_params["grammar_triggers"] = grammar_triggers;
     llama_params["preserved_tokens"] = chat_params.preserved_tokens;
     llama_params["generation_prompt"] = chat_params.generation_prompt;
+    {
+        size_t pos = std::string::npos;
+        if (!inputs.messages.empty()) {
+            const auto & msg = inputs.messages.back();
+            const std::string * text = &msg.content;
+            for (const auto & part : msg.content_parts) {
+                if (!text->empty()) {
+                    break;
+                }
+                text = &part.text;
+            }
+            const size_t n_tail = text->size() + (inputs.add_generation_prompt ? chat_params.generation_prompt.size() : 0);
+            if (!text->empty() && n_tail <= chat_params.prompt.size()) {
+                pos = chat_params.prompt.rfind(*text, chat_params.prompt.size() - n_tail);
+            }
+        }
+        llama_params["n_last_content"] = pos == std::string::npos ? 0 : chat_params.prompt.size() - pos;
+    }
 
     for (const auto& stop : chat_params.additional_stops) {
         llama_params["stop"].push_back(stop);

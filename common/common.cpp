@@ -716,17 +716,14 @@ common_webui common_webui_from_name(const std::string& format) {
 }
 
 common_checkpoint_eviction common_checkpoint_eviction_from_name(const std::string & format) {
-    if (format == "auto") {
-        return COMMON_CHECKPOINT_EVICTION_AUTO;
-    } else if (format == "fifo") {
+    if (format == "fifo") {
         return COMMON_CHECKPOINT_EVICTION_FIFO;
     } else if (format == "variance") {
         return COMMON_CHECKPOINT_EVICTION_VARIANCE;
-    } else if (format == "lcp") {
+    } else if (format == "lcp" || format == "auto") {
         return COMMON_CHECKPOINT_EVICTION_LCP;
-    } else {
-        return COMMON_CHECKPOINT_EVICTION_AUTO;
     }
+    throw std::invalid_argument("error: unknown checkpoint eviction: " + format + " (use fifo, variance, lcp or auto)");
 }
 
 thinking_tokens thinking_tokens_from_string(const std::string& format) {
@@ -3466,9 +3463,9 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "--ctx-ckpt-live-n N, --ctx-checkpoints-live-n N",           "max checkpoints with resident data when spill is on (default: %d)",params.ctx_checkpoint_ram_live});
     options.push_back({ "*",           "-ctx-ckpt-i N, --ctx-checkpoints-interval N",  "minimum number of tokens between each context checkpoint.  (default: %d, <=0 disable)",params.ctx_checkpoints_interval});
     options.push_back({ "*",           "-ctx-ckpt-t N, --ctx-checkpoints-tolerance N", "the number of tokens before the full prompt to create the checkpoint.  (default: %d, <=0 disable)",params.ctx_checkpoints_tolerance});
-    options.push_back({ "*",           "-ctx-ckpt-e NAME, --ctx-checkpoints-eviction NAME", "Eviction strategy for checkpoint. Accepts fifo, variance, lcp and auto. Auto defaults to variance. Variance preserves coverage and maintains uniform interval. lcp pins the longest common prefix root(s) and protects prompt_end checkpoints.  (default: variance)" });
+    options.push_back({ "*",           "-ctx-ckpt-e NAME, --ctx-checkpoints-eviction NAME", "Eviction strategy for checkpoint. Accepts fifo, variance, lcp and auto. Auto selects lcp. Variance preserves coverage and maintains uniform interval. lcp pins the longest common prefix root(s) and protects prompt_end checkpoints. With fewer than 2 checkpoints lcp runs as variance.  (default: lcp)" });
     options.push_back({ "*",           "-cram, --cache-ram N",          "set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)",params.cache_ram_mib });
-    options.push_back({ "*",           "-crs,  --cache-ram-similarity N",           "minimum fraction of a cached entry that must match the new prompt for that entry to be reusable (default: %.2f).",params.cache_ram_similarity });
+    options.push_back({ "*",           "-crs,  --cache-ram-similarity N",           "minimum fraction of a cached entry that must match the new prompt for that entry to be reusable; lcp eviction also reuses an entry with a checkpoint inside the shared part (default: %.2f).",params.cache_ram_similarity });
     options.push_back({ "*",           "-cram-n-min N, --cache-ram-n-min N",           "minimum number of the cached tokens that triggers prompt cache (default: %d).", params.cache_ram_n_min });
     options.push_back({ "*",           "-n,    --predict N",            "number of tokens to predict (default: %d, -1 = infinity, -2 = until context filled)", params.n_predict });
     options.push_back({ "*",           "-b,    --batch-size N",         "logical maximum batch size (default: %d)", params.n_batch });
