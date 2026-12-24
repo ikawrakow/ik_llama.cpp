@@ -4736,6 +4736,9 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
     return do_checkpoint;
 }
 
+// a message with another role leaves the prompt in the role header, before the content
+static const int32_t n_role_header = 8;
+
 static int32_t last_message_start(const server_slot & slot) {
     int32_t n_bytes = slot.params.n_last_content;
     for (int32_t i = slot.n_prompt_tokens - 1; n_bytes > 0 && i >= 64; --i) {
@@ -4744,6 +4747,9 @@ static int32_t last_message_start(const server_slot & slot) {
         }
         n_bytes -= (int32_t)common_token_to_piece(slot.ctx, slot.prompt_tokens[i], true).size();
         if (n_bytes <= 0) {
+            for (int32_t k = 0; k < n_role_header && i > 64 && slot.prompt_tokens[i - 2] != LLAMA_TOKEN_NULL; ++k) {
+                --i;
+            }
             return i;
         }
     }
@@ -4955,6 +4961,11 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         }
                     }
                     apply_checkpoint(slot);
+                    const auto & ckpts = slot.server_cached_prompt.checkpoints;
+                    if (!ckpts.empty() && ckpts.back().is_lcp_root && ckpts.back().n_tokens == slot.n_past &&
+                        slot.n_past_lcp - slot.n_past_prompt <= n_role_header) {
+                        slot.n_past_lcp = -1;
+                    }
                     if (params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP && params_base.do_checkpoint &&
                         slot.params.cache_prompt && slot.n_past_prompt == 0) {
                         slot.n_past_msg = last_message_start(slot);
