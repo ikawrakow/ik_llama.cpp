@@ -112,11 +112,7 @@ void dequantize_row_iq1_bn (const block_iq1_bn  * GGML_RESTRICT x, float * GGML_
 #endif
 
 #if GGML_USE_IQK_MULMAT
-#ifdef __AVX2__
 #define GGML_Q8_1_VEC_DOT_TYPE GGML_TYPE_Q8_2_X4
-#else
-#define GGML_Q8_1_VEC_DOT_TYPE GGML_TYPE_Q8_1_X4
-#endif
 #else
 #define GGML_Q8_1_VEC_DOT_TYPE GGML_TYPE_Q8_1
 #endif

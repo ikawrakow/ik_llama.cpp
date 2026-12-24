@@ -4825,11 +4825,11 @@ void iqk_convert_q5_k_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int 
 }
 
 template <typename Dequantizer, int nrc_y>
-static void mul_mat_qX_k_q8_1_x4(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+static void mul_mat_qX_k_q8_2_x4(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     assert(n % QK_K == 0);
     const int nb = n / QK_K;
 
-    Q8<nrc_y, block_q8_1_x4> q8(info);
+    Q8<nrc_y, block_q8_2_x4> q8(info);
 
     Dequantizer deq(vx, bx, nrc_y);
 
@@ -4844,14 +4844,8 @@ static void mul_mat_qX_k_q8_1_x4(int n, const void * vx, size_t bx, const DataIn
 
             auto scales = deq.new_block(i);
 
-            for (int iy = 0; iy < nrc_y; ++iy) {
-                auto m1 = vcvt_f32_f16(vld1_f16((const float16_t *)q8.y[iy][2*i+0].d+4));
-                auto m2 = vcvt_f32_f16(vld1_f16((const float16_t *)q8.y[iy][2*i+1].d+4));
-                acc[iy] = vfmaq_f32(acc[iy], scales.val[2], m1);
-                acc[iy] = vfmaq_f32(acc[iy], scales.val[3], m2);
-            }
-
             deq.prepare(i, 0);
+            _Pragma("GCC unroll 8")
             for (int iy = 0; iy < nrc_y; ++iy) {
                 auto y = vld1q_s8_x2(q8.y[iy][2*i+0].qs);
                 auto dot1 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), deq.bits.b1.val[0], y.val[0]), deq.bits.b1.val[1], y.val[1]);
@@ -4864,11 +4858,12 @@ static void mul_mat_qX_k_q8_1_x4(int n, const void * vx, size_t bx, const DataIn
                 auto dot4 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), deq.bits.b2.val[2], y.val[0]), deq.bits.b2.val[3], y.val[1]);
                 auto dot34 = vpaddq_s32(dot3, dot4); // 2, 2, 3, 3
                 auto dot = vpaddq_s32(dot12, dot34); // 0, 1, 2, 3
-                auto d8 = vcvt_f32_f16(vld1_f16((const float16_t *)q8.y[iy][2*i+0].d));
-                acc[iy] = vfmaq_f32(acc[iy], vmulq_f32(scales.val[0], d8), vcvtq_f32_s32(dot));
+                auto ds = load_scales_and_sums(q8.y[iy][2*i+0].d);
+                acc[iy] = vfmaq_f32(acc[iy], ds.val[0], vfmaq_f32(vmulq_f32(scales.val[2], ds.val[1]), scales.val[0], vcvtq_f32_s32(dot)));
             }
 
             deq.prepare(i, 1);
+            _Pragma("GCC unroll 8")
             for (int iy = 0; iy < nrc_y; ++iy) {
                 auto y = vld1q_s8_x2(q8.y[iy][2*i+1].qs);
                 auto dot1 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), deq.bits.b1.val[0], y.val[0]), deq.bits.b1.val[1], y.val[1]);
@@ -4881,8 +4876,8 @@ static void mul_mat_qX_k_q8_1_x4(int n, const void * vx, size_t bx, const DataIn
                 auto dot4 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), deq.bits.b2.val[2], y.val[0]), deq.bits.b2.val[3], y.val[1]);
                 auto dot34 = vpaddq_s32(dot3, dot4); // 2, 2, 3, 3
                 auto dot = vpaddq_s32(dot12, dot34); // 0, 1, 2, 3
-                auto d8 = vcvt_f32_f16(vld1_f16((const float16_t *)q8.y[iy][2*i+1].d));
-                acc[iy] = vfmaq_f32(acc[iy], vmulq_f32(scales.val[1], d8), vcvtq_f32_s32(dot));
+                auto ds = load_scales_and_sums(q8.y[iy][2*i+1].d);
+                acc[iy] = vfmaq_f32(acc[iy], ds.val[0], vfmaq_f32(vmulq_f32(scales.val[3], ds.val[1]), scales.val[1], vcvtq_f32_s32(dot)));
             }
         }
 
@@ -4999,7 +4994,7 @@ bool iqk_set_kernels_kquants(int ne00, int typeA, int typeB, std::array<mul_mat_
                          //: etypeA == GGML_TYPE_Q8_K_R8 ? GGML_TYPE_Q8_KR8
                          : etypeA == GGML_TYPE_Q8_KV || etypeA == GGML_TYPE_Q8_KV_R8 ? GGML_TYPE_Q8_KV
                          : etypeA == GGML_TYPE_Q6_K ? GGML_TYPE_Q8_0_X4
-                         : etypeA == GGML_TYPE_Q4_K  || etypeA == GGML_TYPE_Q5_K ? GGML_TYPE_Q8_1_X4
+                         : etypeA == GGML_TYPE_Q4_K  || etypeA == GGML_TYPE_Q5_K ? GGML_TYPE_Q8_2_X4
                          : GGML_TYPE_Q8_K;
 
     if ((ne00%QK_K != 0 && etypeA != GGML_TYPE_Q8_KV) || ggml_type(typeB) != expected_type_B) {
@@ -5016,10 +5011,10 @@ bool iqk_set_kernels_kquants(int ne00, int typeA, int typeB, std::array<mul_mat_
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_K_q8_K_T, DequantizerQ3K, kernels)
             break;
         case GGML_TYPE_Q4_K:
-            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_k_q8_1_x4, DequantizerQ4K, kernels)
+            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_k_q8_2_x4, DequantizerQ4K, kernels)
             break;
         case GGML_TYPE_Q5_K:
-            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_k_q8_1_x4, DequantizerQ5K, kernels)
+            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_k_q8_2_x4, DequantizerQ5K, kernels)
             break;
         case GGML_TYPE_Q6_K:
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q6_k_q8_0_x4, kernels)

@@ -4235,22 +4235,22 @@ template <int nrc> struct Q80 {
     const block_q8_0 * y[nrc_y];
 };
 
-template <int nrc> struct Q81 {
+template <int nrc> struct Q82 {
 
     constexpr static int nrc_y = nrc;
 
-    Q81(const DataInfo& info) {
-        for (int iy = 0; iy < nrc_y; ++iy) y[iy] = (const block_q8_1 *)info.src1_row(iy);
+    Q82(const DataInfo& info) {
+        for (int iy = 0; iy < nrc_y; ++iy) y[iy] = (const block_q8_2 *)info.src1_row(iy);
     }
 
     inline const int8_t * quant_data(int iy, int i) const {
-        const block_q8_1_x4 * y4 = (const block_q8_1_x4 *)y[iy] + i;
+        const block_q8_2_x4 * y4 = (const block_q8_2_x4 *)y[iy] + i;
         return y4->qs;
     }
 
-    inline float16x8_t load_scales(int iy, int i) const {
-        const block_q8_1_x4 * y4 = (const block_q8_1_x4 *)y[iy] + i;
-        return vld1q_f16((const float16_t *)y4->d);
+    inline float32x4x2_t load_scales(int iy, int i) const {
+        const block_q8_2_x4 * y4 = (const block_q8_2_x4 *)y[iy] + i;
+        return load_scales_and_sums(y4->d);
     }
 
     template <typename Dequantizer>
@@ -4258,9 +4258,10 @@ template <int nrc> struct Q81 {
         auto qx_scales = deq.new_block(i);
         for (int iy = 0; iy < nrc; ++iy) {
             auto q8_scales = load_scales(iy, i);
-            auto m = vmulq_f32(vcvt_f32_f16(vget_high_f16(qx_scales)), vcvt_f32_f16(vget_high_f16(q8_scales)));
+            auto q8_m = vmulq_f32(q8_scales.val[0], q8_scales.val[1]);
+            auto m = vmulq_f32(vcvt_f32_f16(vget_high_f16(qx_scales)), q8_m);
             acc[iy] = vaddq_f32(acc[iy], m);
-            sc16[iy] = vmulq_f32(vcvt_f32_f16(vget_low_f16(qx_scales)), vcvt_f32_f16(vget_low_f16(q8_scales)));
+            sc16[iy] = vmulq_f32(vcvt_f32_f16(vget_low_f16(qx_scales)), q8_scales.val[0]);
         }
     }
 
@@ -4270,14 +4271,13 @@ template <int nrc> struct Q81 {
         auto qx_scales_2 = deq2.new_block(i);
         for (int iy = 0; iy < nrc; ++iy) {
             auto q8_scales = load_scales(iy, i);
-            auto q8_scales_l = vget_low_f16(q8_scales);
-            auto q8_scales_h = vget_high_f16(q8_scales);
-            auto m1 = vmulq_f32(vcvt_f32_f16(vget_high_f16(qx_scales_1)), vcvt_f32_f16(q8_scales_h));
-            auto m2 = vmulq_f32(vcvt_f32_f16(vget_high_f16(qx_scales_2)), vcvt_f32_f16(q8_scales_h));
+            auto q8_m = vmulq_f32(q8_scales.val[0], q8_scales.val[1]);
+            auto m1 = vmulq_f32(vcvt_f32_f16(vget_high_f16(qx_scales_1)), q8_m);
+            auto m2 = vmulq_f32(vcvt_f32_f16(vget_high_f16(qx_scales_2)), q8_m);
             acc[iy       ] = vaddq_f32(acc[iy      ], m1);
             acc[iy+nrc_y ] = vaddq_f32(acc[iy+nrc_y], m2);
-            sc16[iy      ] = vmulq_f32(vcvt_f32_f16(vget_low_f16(qx_scales_1)), vcvt_f32_f16(q8_scales_l));
-            sc16[iy+nrc_y] = vmulq_f32(vcvt_f32_f16(vget_low_f16(qx_scales_2)), vcvt_f32_f16(q8_scales_l));
+            sc16[iy      ] = vmulq_f32(vcvt_f32_f16(vget_low_f16(qx_scales_1)), q8_scales.val[0]);
+            sc16[iy+nrc_y] = vmulq_f32(vcvt_f32_f16(vget_low_f16(qx_scales_2)), q8_scales.val[0]);
         }
     }
 
@@ -4288,12 +4288,13 @@ template <int nrc> struct Q81 {
         for (int iy = 0; iy < nrc; ++iy) {
             auto q8b = vld1q_s8_x2(y[iy][i].qs);
             auto p = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), deq.bits.b[0], q8b.val[0]), deq.bits.b[1], q8b.val[1]);
-            acc[iy] = vmlaq_f32(acc[iy], vdupq_n_f32(d*GGML_FP16_TO_FP32(y[iy][i].d)), vcvtq_f32_s32(p));
-            acc[iy] = vaddq_f32(acc[iy], vdupq_n_f32(m*GGML_FP16_TO_FP32(y[iy][i].s)));
+            float dy = GGML_BF16_TO_FP32(ggml_bf16_t{y[iy][i].d});
+            acc[iy] = vmlaq_f32(acc[iy], vdupq_n_f32(d*dy), vcvtq_f32_s32(p));
+            acc[iy] = vaddq_f32(acc[iy], vdupq_n_f32(m*dy*(int16_t)y[iy][i].s));
         }
     }
 
-    const block_q8_1 * y[nrc_y];
+    const block_q8_2 * y[nrc_y];
 };
 
 template <typename block_q>
@@ -4688,8 +4689,8 @@ inline void mul_mat_qX_Y_q8_Y_1(int n, Dequantizer& deq1, Dequantizer& deq2, Q8&
 }
 
 template <typename Dequantizer, int nrc_y>
-static void mul_mat_qX_1_q8_1(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
-    Q81<nrc_y> q8(info);
+static void mul_mat_qX_1_q8_2(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    Q82<nrc_y> q8(info);
     if constexpr (nrc_y == 1) {
         Dequantizer deq1(vx, bx), deq2(vx, bx);
         mul_mat_qX_Y_q8_Y_1(n, deq1, deq2, q8, info, nrc_x);
@@ -4719,13 +4720,6 @@ static void mul_mat_qX_0_q8_0(int n, const void * vx, size_t bx, const DataInfo&
             mul_mat_qX_Y_q8_Y(n, deq, q8, info, nrc_x);
         }
     }
-}
-
-template <typename Dequantizer>
-static void mul_mat_qX_1_q8_1_1(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
-    Dequantizer deq1(vx, bx), deq2(vx, bx);
-    Q81<1> q8(info);
-    mul_mat_qX_Y_q8_Y_1(n, deq1, deq2, q8, info, nrc_x);
 }
 
 template <typename Dequantizer>
@@ -5292,9 +5286,9 @@ typedef struct {
 } block_q8_1_r8;
 
 template <int nrc_y>
-void mul_mat_q8_1_r8_q8_1(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+void mul_mat_q8_1_r8_q8_2(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     GGML_ASSERT(nrc_x%8 == 0);
-    Q8<nrc_y, block_q8_1_x4> q8(info);
+    Q8<nrc_y, block_q8_2_x4> q8(info);
     int nb = n / QK8_0;
     float32x4_t acc[2*nrc_y] = {};
     int8x16_t qx[16];
@@ -5303,8 +5297,9 @@ void mul_mat_q8_1_r8_q8_1(int n, const void * vx, size_t bx, const DataInfo& inf
         const block_q8_1_r8 * iq8 = (const block_q8_1_r8 *)((const char *)vx + ix*bx);
         for (int ib4 = 0; ib4 < nb/4; ++ib4) {
             for (int iy = 0; iy < nrc_y; ++iy) {
-                vst1q_f32(d8+8*iy+0, vcvt_f32_f16(vld1_f16((const float16_t *)q8.y[iy][ib4].d+0)));
-                vst1q_f32(d8+8*iy+4, vcvt_f32_f16(vld1_f16((const float16_t *)q8.y[iy][ib4].d+4)));
+                auto ds = load_scales_and_sums(q8.y[iy][ib4].d);
+                vst1q_f32(d8+8*iy+0, ds.val[0]);
+                vst1q_f32(d8+8*iy+4, ds.val[1]);
             }
             for (int k = 0; k < 4; ++k) {
                 auto scales16 = vld1q_f16((const float16_t *)iq8[4*ib4+k].d);
@@ -5315,14 +5310,13 @@ void mul_mat_q8_1_r8_q8_1(int n, const void * vx, size_t bx, const DataInfo& inf
                 auto m2 = vcvt_f32_f16(vget_high_f16(m16));
                 for (int j = 0; j < 16; ++j) qx[j] = vld1q_s8(iq8[4*ib4+k].qs + 16*j);
                 int32x4_t sumi1, sumi2;
+                _Pragma("GCC unroll 8")
                 for (int iy = 0; iy < nrc_y; ++iy) {
                     qx_0_q8_0_dot(qx, q8.y[iy][ib4].qs+32*k, sumi1, sumi2);
                     auto dy = vdupq_n_f32(d8[8*iy+k]);
-                    acc[2*iy+0] = vfmaq_f32(acc[2*iy+0], vmulq_f32(scales1, dy), vcvtq_f32_s32(sumi1));
-                    acc[2*iy+1] = vfmaq_f32(acc[2*iy+1], vmulq_f32(scales2, dy), vcvtq_f32_s32(sumi2));
-                    auto my = vdupq_n_f32(d8[8*iy+k+4]);
-                    acc[2*iy+0] = vfmaq_f32(acc[2*iy+0], m1, my);
-                    acc[2*iy+1] = vfmaq_f32(acc[2*iy+1], m2, my);
+                    auto sy = vdupq_n_f32(d8[8*iy+k+4]);
+                    acc[2*iy+0] = vfmaq_f32(acc[2*iy+0], dy, vfmaq_f32(vmulq_f32(m1, sy), scales1, vcvtq_f32_s32(sumi1)));
+                    acc[2*iy+1] = vfmaq_f32(acc[2*iy+1], dy, vfmaq_f32(vmulq_f32(m2, sy), scales2, vcvtq_f32_s32(sumi2)));
                 }
             }
         }
@@ -5335,13 +5329,15 @@ void mul_mat_q8_1_r8_q8_1(int n, const void * vx, size_t bx, const DataInfo& inf
             auto m2 = vcvt_f32_f16(vget_high_f16(m16));
             for (int j = 0; j < 16; ++j) qx[j] = vld1q_s8(iq8[ib].qs + 16*j);
             int32x4_t sumi1, sumi2;
+            _Pragma("GCC unroll 8")
             for (int iy = 0; iy < nrc_y; ++iy) {
-                auto qy = (const block_q8_1 *)q8.y[iy];
+                auto qy = (const block_q8_2 *)q8.y[iy];
                 qx_0_q8_0_dot(qx, qy[ib].qs, sumi1, sumi2);
-                auto dy = vdupq_n_f32(GGML_FP16_TO_FP32(qy[ib].d));
+                float d = GGML_BF16_TO_FP32(ggml_bf16_t{qy[ib].d});
+                auto dy = vdupq_n_f32(d);
                 acc[2*iy+0] = vfmaq_f32(acc[2*iy+0], vmulq_f32(scales1, dy), vcvtq_f32_s32(sumi1));
                 acc[2*iy+1] = vfmaq_f32(acc[2*iy+1], vmulq_f32(scales2, dy), vcvtq_f32_s32(sumi2));
-                auto my = vdupq_n_f32(GGML_FP16_TO_FP32(qy[ib].s));
+                auto my = vdupq_n_f32(d*(int16_t)qy[ib].s);
                 acc[2*iy+0] = vfmaq_f32(acc[2*iy+0], m1, my);
                 acc[2*iy+1] = vfmaq_f32(acc[2*iy+1], m2, my);
             }
@@ -5799,7 +5795,7 @@ bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mu
     if (ne00%QK8_0 != 0) return false;
 
     auto etypeA = ggml_type(typeA);
-    auto expected_typeB = etypeA == GGML_TYPE_Q4_1 || etypeA == GGML_TYPE_Q5_1 || etypeA == GGML_TYPE_Q8_1 ? GGML_TYPE_Q8_1_X4 : GGML_TYPE_Q8_0_X4;
+    auto expected_typeB = etypeA == GGML_TYPE_Q4_1 || etypeA == GGML_TYPE_Q5_1 || etypeA == GGML_TYPE_Q8_1 ? GGML_TYPE_Q8_2_X4 : GGML_TYPE_Q8_0_X4;
     if (ggml_type(typeB) != expected_typeB) return false;
 
     func16 = nullptr;
@@ -5812,13 +5808,13 @@ bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mu
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_0_q8_0, DequantizerQ40, kernels);
             break;
         case GGML_TYPE_Q4_1:
-            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_1_q8_1, DequantizerQ41, kernels);
+            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_1_q8_2, DequantizerQ41, kernels);
             break;
         case GGML_TYPE_Q5_0:
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_0_q8_0, DequantizerQ50, kernels);
             break;
         case GGML_TYPE_Q5_1:
-            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_1_q8_1, DequantizerQ51, kernels);
+            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_1_q8_2, DequantizerQ51, kernels);
             break;
         case GGML_TYPE_Q6_0:
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_0_q8_0, DequantizerQ60, kernels);
@@ -5854,7 +5850,7 @@ bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mu
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q8_0_r8_q8_0, kernels);
             break;
         case GGML_TYPE_Q8_1:
-            IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q8_1_r8_q8_1, kernels);
+            IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q8_1_r8_q8_2, kernels);
             break;
         case GGML_TYPE_IQ4_NL_R4:
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qx_r4_q8_0, IQ4_NL_R4_Dequantizer, kernels);
@@ -5975,7 +5971,7 @@ inline std::pair<mul_mat_t, int> mul_mat_kernel(int int_typeA, int nq) {
 #if GGML_IQK_FA_ALL_QUANTS
     else if (typeA == GGML_TYPE_Q4_1) {
 #ifdef __aarch64__
-        MAKE_FUNCS(mul_mat_qX_1_q8_1<DequantizerQ41, nq);
+        MAKE_FUNCS(mul_mat_qX_1_q8_2<DequantizerQ41, nq);
 #else
         MAKE_FUNCS(mul_mat_qX_1_q8_2_T<Q4_1_Unpacker, nq);
 #endif
