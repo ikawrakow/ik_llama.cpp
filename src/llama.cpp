@@ -8798,7 +8798,7 @@ static int llama_decode_internal(
                 ++grouped;
             }
             n_tokens = grouped;
-        } else if (llm_arch_is_hybrid(model.arch) &&
+        } else if (llm_arch_is_hybrid(model.arch) && !llm_arch_is_dsv4(model.arch) &&
                 n_tokens > 1 &&
                 batch_all.n_seq_id != nullptr &&
                 batch_all.seq_id != nullptr) {
@@ -10717,6 +10717,12 @@ struct llama_context * llama_init_from_model(
     if (llm_arch_is_dsv4(model->arch) &&
             params.type_k != GGML_TYPE_F16 && params.type_k != GGML_TYPE_BF16 && params.type_k != GGML_TYPE_Q8_0) {
         LLAMA_LOG_ERROR("%s: DeepSeek4 K-cache supports only F16, BF16, and Q8_0 (requested %s)\n",
+                        __func__, ggml_type_name(params.type_k));
+        return nullptr;
+    }
+
+    if (llm_arch_is_dsv4(model->arch) && params.n_seq_max > 1 && !ggml_is_quantized(params.type_k)) {
+        LLAMA_LOG_ERROR("%s: DeepSeek4 multi-sequence decode requires a quantized K-cache (e.g. -ctk q8_0); requested %s\n",
                         __func__, ggml_type_name(params.type_k));
         return nullptr;
     }
