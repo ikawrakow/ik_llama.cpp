@@ -5939,6 +5939,13 @@ static bool llm_load_tensors(
                 ++ntensor;
             }
             if (ntensor > 0) {
+#if defined(__linux__) && defined(GGML_NUMA_SHARD) && defined(GGML_USE_CUDA)
+                if (ggml_numa_shard_active() && buft == ggml_backend_cuda_host_buffer_type()) {
+                    const bool pin = !dry_run && n_gpu_layers > 0 &&
+                            !getenv("GGML_CUDA_NO_PINNED") && !getenv("GGML_CUDA_NO_PINNED_WEIGHTS");
+                    buft = pin ? ggml_backend_cuda_host_buffer_type_deferred() : ggml_backend_cpu_buffer_type();
+                }
+#endif
                 ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
                 if (buf == nullptr) {
                     LLAMA_LOG_ERROR("Failed to allocate buffer type %s\n", ggml_backend_buft_name(buft));
@@ -6069,8 +6076,7 @@ static bool llm_load_tensors(
     }
 
 #ifdef GGML_NUMA_SHARD
-    // Plan plain CPU buffers together; other host backends retain their own placement.
-    // Reading faults pages in, so shard must establish the policy before loading.
+    // Bind weight pages before CUDA registration or loading can fault them in.
     if (!dry_run && ggml_numa_shard_active()) {
         if (!llama_numa_prepare_weight_load(model)) {
             throw std::runtime_error("NUMA shard: weight placement before loading failed");

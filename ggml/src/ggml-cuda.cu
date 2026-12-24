@@ -1953,24 +1953,10 @@ GGML_CALL static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buf
     munmap(buffer->context, buffer->size);
 }
 
-static void * ggml_cuda_host_malloc(size_t size) {
-    if (getenv("GGML_CUDA_NO_PINNED") != nullptr) {
-        return nullptr;
-    }
-
-    constexpr double k_warn_limit = 8.0;
-    double size_GiB = size/(1024.*1024.*1024.);
-    auto tim1 = ggml_time_us();
-    if (size_GiB > k_warn_limit) {
-        GGML_CUDA_LOG_INFO("\n\nAllocating %.2f GiB of pinned host memory, this may take a while.\n", size_GiB);
-        GGML_CUDA_LOG_INFO("Using pinned host memory improves PP performance by a significant margin.\n");
-        GGML_CUDA_LOG_INFO("But if it takes too long for your model and amount of patience, kill the process and run using\n\n");
-        GGML_CUDA_LOG_INFO("GGML_CUDA_NO_PINNED=1 your_command_goes_here\n");
-    }
-
+static void * ggml_cuda_host_map(size_t size, const char * func) {
     void * ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ptr == MAP_FAILED) {
-        GGML_CUDA_LOG_WARN("%s: mmap of %.2f MiB failed\n", __func__, size/1024.0/1024.0);
+        GGML_CUDA_LOG_WARN("%s: mmap of %.2f MiB failed\n", func, size/1024.0/1024.0);
         return nullptr;
     }
 
@@ -1985,6 +1971,10 @@ static void * ggml_cuda_host_malloc(size_t size) {
         madvise(ptr, size, MADV_HUGEPAGE);
     }
 
+    return ptr;
+}
+
+static int ggml_cuda_host_prefault(void * ptr, size_t size) {
     // Prefault the whole region. The kernel zeroes every page it hands out, which runs at a few
     // tens of GB/s per thread, so a single thread needs ~11 s for ~390 GiB. Large regions are split
     // into 2 MiB-aligned slices prefaulted in parallel (GGML_CUDA_HOST_PREFAULT_THREADS, default:
@@ -2024,6 +2014,28 @@ static void * ggml_cuda_host_malloc(size_t size) {
             w.join();
         }
     }
+    return n_prefault;
+}
+
+static void * ggml_cuda_host_malloc(size_t size) {
+    if (getenv("GGML_CUDA_NO_PINNED") != nullptr) {
+        return nullptr;
+    }
+
+    constexpr double k_warn_limit = 8.0;
+    double size_GiB = size/(1024.*1024.*1024.);
+    auto tim1 = ggml_time_us();
+    if (size_GiB > k_warn_limit) {
+        GGML_CUDA_LOG_INFO("\n\nAllocating %.2f GiB of pinned host memory, this may take a while.\n", size_GiB);
+        GGML_CUDA_LOG_INFO("Using pinned host memory improves PP performance by a significant margin.\n");
+        GGML_CUDA_LOG_INFO("But if it takes too long for your model and amount of patience, kill the process and run using\n\n");
+        GGML_CUDA_LOG_INFO("GGML_CUDA_NO_PINNED=1 your_command_goes_here\n");
+    }
+
+    void * ptr = ggml_cuda_host_map(size, __func__);
+    if (!ptr) return nullptr;
+
+    const int n_prefault = ggml_cuda_host_prefault(ptr, size);
     const auto tim_prefault = ggml_time_us();
 
     cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterPortable);
@@ -2042,6 +2054,50 @@ static void * ggml_cuda_host_malloc(size_t size) {
     }
     return ptr;
 }
+
+#ifdef GGML_NUMA_SHARD
+GGML_CALL static void ggml_backend_cuda_free_deferred_buffer(ggml_backend_buffer_t buffer) {
+    munmap(buffer->context, buffer->size);
+}
+
+GGML_CALL static ggml_backend_buffer_t ggml_backend_cuda_alloc_deferred_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    void * ptr = ggml_cuda_host_map(size, __func__);
+    if (!ptr) {
+        // A CPU fallback cannot own a chunked buffer, which has no single base address.
+        if (ggml_backend_buft_get_max_size(buft) != SIZE_MAX) return nullptr;
+        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    }
+
+    ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
+    buffer->buft = buft;
+    buffer->iface.free_buffer = ggml_backend_cuda_free_deferred_buffer;
+    return buffer;
+}
+
+GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type_deferred() {
+    static ggml_backend_buffer_type deferred = [] {
+        auto type = *ggml_backend_cuda_host_buffer_type();
+        type.iface.alloc_buffer = ggml_backend_cuda_alloc_deferred_buffer;
+        return type;
+    }();
+    return &deferred;
+}
+
+GGML_CALL void ggml_backend_cuda_register_deferred_buffer(ggml_backend_buffer_t buffer) {
+    GGML_ASSERT(buffer->buft == ggml_backend_cuda_host_buffer_type_deferred() && !ggml_backend_buffer_is_multi_buffer(buffer));
+    ggml_cuda_host_prefault(buffer->context, buffer->size);
+    cudaError_t err = cudaHostRegister(buffer->context, buffer->size, cudaHostRegisterPortable);
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+        GGML_CUDA_LOG_WARN("%s: keeping host weights pageable: %s\n", __func__, cudaGetErrorString(err));
+        buffer->buft = ggml_backend_cpu_buffer_type();
+        return;
+    }
+    buffer->buft = ggml_backend_cuda_host_buffer_type();
+    buffer->iface.get_name = ggml_backend_cuda_host_buffer_name;
+    buffer->iface.free_buffer = ggml_backend_cuda_host_buffer_free_buffer;
+}
+#endif
 
 #else // !__linux__
 // WDDM limits the size of a single pinned allocation and the total pinned memory of a process.

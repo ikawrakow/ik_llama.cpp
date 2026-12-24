@@ -14,6 +14,9 @@
 #include "ggml.h"
 #include "ggml-numa.h"
 #include "ggml-backend-impl.h"
+#ifdef GGML_USE_CUDA
+#include "ggml-cuda.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -521,7 +524,11 @@ bool llama_numa_weight_plan::build(const llama_model & model, bool before_load) 
             LLAMA_LOG_ERROR("%s: NUMA shard: multi-buffer host weights are unsupported\n", __func__);
             return false;
         }
-        if (before_load && ggml_backend_buffer_get_type(buf) != ggml_backend_cpu_buffer_type()) {
+        bool bindable = buf->buft == ggml_backend_cpu_buffer_type();
+#ifdef GGML_USE_CUDA
+        bindable |= buf->buft == ggml_backend_cuda_host_buffer_type_deferred();
+#endif
+        if (before_load && !bindable) {
             LLAMA_LOG_WARN("%s: NUMA shard: keeping backend placement for %s\n", __func__, ggml_backend_buffer_name(buf));
             continue;
         }
@@ -686,7 +693,16 @@ bool llama_numa_weight_plan::place(const llama_model & model) const {
 static bool llama_numa_shard_model_weights(const llama_model & model, bool before_load = false) {
     llama_numa_weight_plan plan;
     if (!plan.build(model, before_load) || !plan.check_memory(before_load)) return false;
-    return before_load ? plan.bind_sources() : plan.place(model);
+    if (!before_load) return plan.place(model);
+    if (!plan.bind_sources()) return false;
+#ifdef GGML_USE_CUDA
+    for (auto buf : model.bufs) {
+        if (buf && buf->buft == ggml_backend_cuda_host_buffer_type_deferred()) {
+            ggml_backend_cuda_register_deferred_buffer(buf);
+        }
+    }
+#endif
+    return true;
 }
 #else
 static bool llama_numa_shard_model_weights(const llama_model & model, bool before_load = false) {
