@@ -5324,7 +5324,8 @@ void server_context::speculative_decoding_accept() {
         slot.spec_target_only = false;
 
         bool rewind_failed = false;
-        for (size_t i = 0; i < ids.size(); ++i) {
+        size_t i = 0;
+        for (; i < ids.size(); ++i) {
             completion_token_output result;
 
             slot.n_decoded += 1;
@@ -5373,6 +5374,13 @@ void server_context::speculative_decoding_accept() {
         }
         if (rewind_failed) {
             continue;
+        }
+        if (slot.task == nullptr) {
+            // the state already holds every accepted token
+            for (++i; i < ids.size(); ++i) {
+                slot.cache_tokens.push_back(ids[i - 1]);
+                slot.n_past++;
+            }
         }
         SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int)ids.size() - 1, (int)slot.drafted.size(), slot.n_past);
         LOG_VERBOSE("speculative decoding result", {
