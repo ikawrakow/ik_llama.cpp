@@ -9767,6 +9767,7 @@ int iqk_repacked_type(const struct ggml_tensor * tensor) {
     if (!ggml_is_contiguous(tensor)) return (int)tensor->type;
     if (is_forbidden_tensor(tensor->name)) return (int)tensor->type;
     auto rptr = get_repack_info(tensor->type);
+    if (rptr && rptr->new_type == GGML_TYPE_BF16_R16 && tensor->ne[0] % 16) return (int)tensor->type;
     return rptr && tensor->ne[1] % rptr->num_rows == 0 ? (int)rptr->new_type : (int)tensor->type;
 }
 
@@ -9780,6 +9781,7 @@ void iqk_repack_tensor(struct ggml_tensor * tensor) {
     auto rptr = get_repack_info(tensor->type);
     if (!rptr) return;
     if (tensor->ne[1] % rptr->num_rows) return;
+    if (rptr->new_type == GGML_TYPE_BF16_R16 && tensor->ne[0] % 16) return;
 
     auto& r = *rptr;
 

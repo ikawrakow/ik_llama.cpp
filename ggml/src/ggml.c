@@ -1741,7 +1741,11 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         //.from_float               = (ggml_from_float_t) ggml_fp32_to_bf16_row,
         //.from_float_ref           = (ggml_from_float_t) ggml_fp32_to_bf16_row_ref,
         //.vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_bf16,
+#if defined __AVX512F__ && !defined __AVX512BF16__
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot_type             = GGML_TYPE_BF16,
+#endif
         .nrows                    = 1,
         .row_meta_size            = 0,
     },
