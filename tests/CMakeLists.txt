@@ -128,6 +128,10 @@ llama_test(test-ngram-cache)
 llama_build(test-mamba2.cpp)
 llama_test(test-mamba2)
 
+llama_build(test-hybrid-batch.cpp)
+target_include_directories(test-hybrid-batch PRIVATE ${PROJECT_SOURCE_DIR}/src)
+llama_test(test-hybrid-batch)
+
 # build test-tokenizer-0 target once and add many tests
 add_executable(test-tokenizer-0 test-tokenizer-0.cpp)
 target_link_libraries(test-tokenizer-0 PRIVATE common)
@@ -258,6 +262,8 @@ target_include_directories(test-quant-scale PRIVATE ${PROJECT_SOURCE_DIR}/ggml/s
 
 llama_target_and_test(test-model-load-cancel.cpp  LABEL "model")
 llama_target_and_test(test-autorelease.cpp        LABEL "model")
+llama_target_and_test(test-nemochonk-kv.cpp       LABEL "model")
+set_tests_properties(test-nemochonk-kv PROPERTIES SKIP_RETURN_CODE 77)
 
 
 # dummy executable - not installed
