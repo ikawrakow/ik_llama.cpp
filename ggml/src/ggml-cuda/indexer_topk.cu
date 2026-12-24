@@ -567,7 +567,15 @@ static void cub_topk_select(ggml_backend_cuda_context & ctx, int ncols, int k, c
     ggml_cuda_pool_alloc<uint8_t> temp_storage_alloc(ctx.pool(), storage_bytes);
     auto temp_storage = temp_storage_alloc.get();
 
-    CUDA_CHECK(DeviceTopK::MaxPairs(temp_storage, storage_bytes, src, cuda::discard_iterator(), indexes_in, dst, ncols, k, env));
+    ggml_cuda_pool_alloc<int> selected(ctx.pool(), k);
+    CUDA_CHECK(DeviceTopK::MaxPairs(temp_storage, storage_bytes, src, cuda::discard_iterator(), indexes_in, selected.get(), ncols, k, env));
+
+    int end_bit = 1;
+    while ((1 << end_bit) < ncols) ++end_bit;
+    size_t sort_bytes = 0;
+    CUDA_CHECK(DeviceRadixSort::SortKeys(nullptr, sort_bytes, selected.get(), dst, k, 0, end_bit, ctx.stream()));
+    ggml_cuda_pool_alloc<uint8_t> sort_storage(ctx.pool(), sort_bytes);
+    CUDA_CHECK(DeviceRadixSort::SortKeys(sort_storage.get(), sort_bytes, selected.get(), dst, k, 0, end_bit, ctx.stream()));
 }
 #endif  // CCCL >= 3.4.3
 #endif  // GGML_CUDA_USE_CUB
