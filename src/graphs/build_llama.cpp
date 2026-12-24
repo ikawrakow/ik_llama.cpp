@@ -43,7 +43,8 @@ ggml_cgraph * llm_build_context::build_llama() {
         bool use_rope = model.arch == LLM_ARCH_LLAMA4 ? (il + 1) % hparams.n_no_rope_layer_step != 0 : true;
         auto this_KQ_mask = hparams.n_swa > 0 && hparams.n_swa_pattern > 0 && il % hparams.n_swa_pattern < (hparams.n_swa_pattern - 1) ?
             KQ_mask_swa : KQ_mask;
-        int this_n_swa = this_KQ_mask == KQ_mask_swa ? hparams.n_swa : 0;
+        // With chunked attention (Llama 4) n_swa = 1 only marks the mask, it is not a window size.
+        int this_n_swa = this_KQ_mask == KQ_mask_swa && hparams.n_attn_chunk == 0 ? hparams.n_swa : 0;
 
         // rope freq factors for llama3; may return nullptr for llama2 and other models
         auto rope_factors = build_rope_factors(il);
