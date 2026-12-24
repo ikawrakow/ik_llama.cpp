@@ -596,7 +596,7 @@ static void mul_mat_bf16_r16_f32(int n, const void * vx, size_t bx, const DataIn
     GGML_ASSERT(nrc_x%16 == 0);
     int ix = 0;
     for (; ix + 32 <= nrc_x; ix += 32) mul_mat_bf16_r16_f32_T<nrc_y, 2>(n, (const char *)vx, bx, ix, info);
-    for (; ix + 16 <= nrc_x; ix += 16) mul_mat_bf16_r16_f32_T<nrc_y, 1>(n, (const char *)vx, bx, ix, info);
+    if (ix < nrc_x) mul_mat_bf16_r16_f32_T<nrc_y, 1>(n, (const char *)vx, bx, ix, info);
 }
 
 void set_mul_mat_bf16_r16_f32(std::array<mul_mat_t, IQK_MAX_NY>& funcs) {
