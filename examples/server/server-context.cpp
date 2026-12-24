@@ -4211,6 +4211,7 @@ void server_context::context_shift() {
 }
 
 void server_context::add_sampled_tokens() {
+    const bool uniform_seq_batch = llama_model_is_deepseek4(model);
     for (auto& slot : slots) {
         slot.released = false;
         if (slot.state == SLOT_STATE_IDLE) {
@@ -4218,6 +4219,18 @@ void server_context::add_sampled_tokens() {
         }
         if (slot.lora != lora_batch) {
             continue;
+        }
+        if (uniform_seq_batch) {
+            bool prompt_pending = false;
+            for (auto& other : slots) {
+                if (other.state == SLOT_STATE_IDLE && other.command == SLOT_COMMAND_LOAD_PROMPT) {
+                    prompt_pending = true;
+                    break;
+                }
+            }
+            if (prompt_pending) {
+                return;
+            }
         }
         slot.spec_target_only = false;
 
@@ -4758,9 +4771,14 @@ static int32_t last_message_start(const server_slot & slot) {
 
 void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t n_batch,  int32_t & batch_type) {
     if (params_base.cont_batching || batch.n_tokens == 0) {
+        const bool uniform_seq_batch = llama_model_is_deepseek4(model);
         for (auto& slot : slots) {
             slot.prompt_batch_i0 = -1;
             slot.prompt_batch_i1 = -1;
+
+            if (uniform_seq_batch && batch.n_tokens > 0) {
+                continue;
+            }
 
             // this slot still has a prompt to be processed
             if (slot.state == SLOT_STATE_IDLE && slot.command == SLOT_COMMAND_LOAD_PROMPT && slot.lora == lora_batch) {
