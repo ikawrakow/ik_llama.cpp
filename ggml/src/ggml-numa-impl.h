@@ -37,7 +37,7 @@ void ggml_numa_shard_init_placement(const cpu_set_t * allowed, uint32_t n_nodes,
 int ggml_numa_shard_cpu(int node, int ith, int nth);
 #endif
 
-// Per-node tensor storage; sharded copies contain only the rows their node owns.
+// Directly placed weights share the original storage across nodes.
 struct ggml_numa_copies {
     void *  data[GGML_NUMA_MAX_NODES];
     int64_t shard_unit; // rows of one ownership unit of a sharded weight; 0 = full copy on every node

@@ -59,6 +59,13 @@ int main() {
     check(dup, up, 0, ggml_nbytes(up), ggml_nbytes(up));   // strided view
     check(dup, up, 6*unit, 2*unit, unit);                  // last up expert, clipped
 
+    // Direct placement keeps every row in the original buffer.
+    memcpy(host.data(), expected.data(), bytes);
+    copies.data[0] = copies.data[1] = w->data;
+    check(dst, w, 0, bytes, bytes);
+    check(dup, up, 0, ggml_nbytes(up), ggml_nbytes(up));
+    check(dup, up, 6*unit, 2*unit, unit);
+
     // Ordinary tensors and full replicas stay on the backend's standard path.
     assert(!ggml_numa_upload_sharded(backend, dst, dup, 0, 16));
     ggml_numa_tensor_set_shard_unit(w, 0);

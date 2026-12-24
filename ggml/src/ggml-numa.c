@@ -204,10 +204,14 @@ int64_t ggml_numa_owner_boundary(int64_t rows) {
     return (rows / 2) / 16 * 16;
 }
 
-// large 2D weight with per-node copies
+// Directly placed weights share one pointer. Full replicas have distinct pointers.
+static bool ggml_numa_has_owners(const struct ggml_tensor * w) {
+    return ggml_numa_tensor_shard_unit(w) > 0 || ggml_numa_tensor_data(w, 0) != ggml_numa_tensor_data(w, 1);
+}
+
 static bool ggml_numa_owner_eligible(const struct ggml_tensor * w) {
     return ggml_n_dims(w) == 2 && w->ne[1] >= 768 && ggml_nbytes(w) >= (1u << 20) &&
-           ggml_numa_tensor_data(w, 0) != ggml_numa_tensor_data(w, 1);
+           ggml_numa_has_owners(w);
 }
 
 // Dense matmul: rows are split at B first, then among the threads of each node, so each node reads only its own
@@ -238,7 +242,7 @@ bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth,
 bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth,
                                     int * node, int * ith_n, int * nth_n, int nth_node[2]) {
     if (nth < 2 || !ggml_numa_shard_active()) return false;
-    if (rows < 64 || rows % 32 != 0 || ggml_numa_tensor_data(w, 0) == ggml_numa_tensor_data(w, 1)) return false;
+    if (rows < 64 || rows % 32 != 0 || !ggml_numa_has_owners(w)) return false;
     nth_node[0] = nth_node[1] = 0;
     int t0 = -1;
     const int my = ggml_numa_node_for_thread(ith, nth);
@@ -253,8 +257,7 @@ bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith
     return true;
 }
 
-// A sharded weight (or a view of one) must be read through an owned path whose ownership unit is the tensor's
-// own: anything else would read the holes of a node's copy. Stop with a message instead of a fault in a kernel.
+// The kernel and the loader must agree on the ownership unit, including through views.
 void ggml_numa_shard_require(const struct ggml_tensor * w, int64_t rows, bool owned, const char * op) {
     if (!w) return;
     const int64_t unit = ggml_numa_tensor_shard_unit(w);
@@ -264,10 +267,7 @@ void ggml_numa_shard_require(const struct ggml_tensor * w, int64_t rows, bool ow
                op, w->name, (long long) rows, (long long) unit, (int) owned);
 }
 
-// Called only after the IQK path is unavailable. Only sharded weights are unsafe in the generic kernels (their
-// released rows are PROT_NONE in the original); every other tensor's original is complete.
-// This checks storage safety only: a node-owned expert path must still abort on IQK failure, even for
-// complete weights, because other workers may already have returned and cannot join a team-wide fallback.
+// Workers may have already returned from an owned path and cannot join a team-wide fallback.
 void ggml_numa_no_fallback(const struct ggml_tensor * dst, const char * reason) {
     if (!ggml_numa_shard_active()) {
         return;
@@ -519,8 +519,7 @@ bool ggml_numa_any_sharded(struct ggml_tensor * const * tensors, int n) {
     return false;
 }
 
-// Sharded originals have inaccessible pages. Upload directly from the persistent node
-// copies, using the contiguous parent's ownership units even for strided gate/up views.
+// Upload by owner, using the parent's ownership units even for strided gate/up views.
 bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor * dst,
         const struct ggml_tensor * src, size_t offset, size_t size) {
     const struct ggml_tensor * base = src;
@@ -717,7 +716,7 @@ int ggml_numa_dense_up_gate(struct ggml_tensor * dst, enum ggml_type vec_dot_typ
     int64_t own_r0 = 0, own_r1 = ne01;
     int own_ith = ith, own_nth = nth;
     const bool own = ggml_numa_owner_range(src0_1, ith, nth, &own_r0, &own_r1, &own_ith, &own_nth) &&
-                     ggml_numa_tensor_data(src0_2, 0) != ggml_numa_tensor_data(src0_2, 1);
+                     ggml_numa_has_owners(src0_2);
     if (!own) { own_r0 = 0; own_r1 = ne01; own_ith = ith; own_nth = nth; }
     ggml_numa_shard_require(src0_1, ne01, own, "fused_up_gate");
     ggml_numa_shard_require(src0_2, ne01, own, "fused_up_gate");

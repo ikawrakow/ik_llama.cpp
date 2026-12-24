@@ -6301,12 +6301,12 @@ static bool llm_load_tensors(
 static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
     try {
 #ifdef GGML_NUMA_SHARD
-        // --numa shard copies the weights from owned (non-mmap) buffers after repacking
+        // Direct NUMA placement needs anonymous weight pages.
         if (params.use_mmap && ggml_numa_shard_active()) {
             LLAMA_LOG_INFO("%s: NUMA shard: using --no-mmap\n", __func__);
             params.use_mmap = false;
         }
-        // the node copies that replace the sharded weights are not locked
+        // The node 1 replica of unsharded weights is not locked.
         if (params.use_mlock && ggml_numa_shard_active()) {
             LLAMA_LOG_ERROR("%s: NUMA shard: --mlock is not supported\n", __func__);
             return -1;
@@ -10521,7 +10521,7 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
     }
     if (!needs_repack) return;
 #ifdef GGML_NUMA_SHARD
-    if (ggml_numa_shard_active() && !model.numa_copy_bufs.empty()) {
+    if (ggml_numa_shard_active() && model.numa_weights_placed) {
         GGML_ABORT("--numa shard: up/gate expert repacking requested after the weights were sharded; "
                    "create a single context per model");
     }
