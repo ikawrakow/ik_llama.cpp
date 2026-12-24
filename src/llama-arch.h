@@ -701,6 +701,9 @@ const char * llama_model_arch_name(llm_arch arch);
 bool llm_arch_is_recurrent(const llm_arch & arch);
 bool llm_arch_is_hybrid(const llm_arch & arch);
 
+// Scalar-gated delta-net. Channel-gated KDA uses a different CPU kernel.
+bool llm_arch_uses_gated_delta_net(const llm_arch & arch);
+
 // true for archs whose recurrent state is packed into the V-cache tail / s_l slot
 bool llm_arch_uses_qnext_state_layout(const llm_arch & arch);
 bool llm_arch_is_dflash_family(const llm_arch & arch);
