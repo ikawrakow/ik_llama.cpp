@@ -10721,12 +10721,6 @@ struct llama_context * llama_init_from_model(
         return nullptr;
     }
 
-    if (llm_arch_is_dsv4(model->arch) && params.n_seq_max > 1 && !ggml_is_quantized(params.type_k)) {
-        LLAMA_LOG_ERROR("%s: DeepSeek4 multi-sequence decode requires a quantized K-cache (e.g. -ctk q8_0); requested %s\n",
-                        __func__, ggml_type_name(params.type_k));
-        return nullptr;
-    }
-
     if (llm_arch_is_dsv4(model->arch) && params.v_cache_hadamard) {
         LLAMA_LOG_WARN("%s: DeepSeek4 has no independent V-cache; ignoring -vhad\n", __func__);
         params.v_cache_hadamard = false;
