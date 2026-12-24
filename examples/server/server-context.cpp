@@ -249,6 +249,12 @@ static bool lora_scale_valid(double scale) {
 bool server_context::load_model(const gpt_params& params_) {
     params_base = params_;
 
+    // without embeddings, only the last prompt token or the draft of a slot needs logits
+    if (params_base.worst_graph_tokens == 0 && !params_base.embedding && !params_base.logits_all) {
+        const int32_t n_draft = params_base.speculative.has_stage_chain() ? params_base.speculative.get_max_stage_n_max() : 0;
+        params_base.worst_graph_tokens = std::min(params_base.n_ubatch == 0 ? params_base.n_batch : params_base.n_ubatch, params_base.n_parallel*(1 + n_draft));
+    }
+
     llama_init_result llama_init = llama_init_from_gpt_params(params_base);
 
     model = llama_init.model;
