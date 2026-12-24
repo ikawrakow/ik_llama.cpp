@@ -1513,6 +1513,13 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    GGML_API struct ggml_tensor * ggml_fma_scaled(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
+
     // c += a*b. a and b must be broadcastable to c
     GGML_API struct ggml_tensor * ggml_fma_inplace(
             struct ggml_context * ctx,
