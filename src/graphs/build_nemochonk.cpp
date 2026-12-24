@@ -48,7 +48,7 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
             llm_build_kv_store(lctx, ctx0, hparams, cparams, kv_self, gf, key, value, n_tokens, head, cb, il);
             return nullptr;
         }
-        int thresh = n_tokens == 1 ? 4*top_k : 2*top_k;
+        int thresh = 4*top_k;
         bool can_use_causal = ids && cparams.flash_attn && n_kv >= thresh;
         auto mask = causal;
         if (ids && !can_use_causal) {
