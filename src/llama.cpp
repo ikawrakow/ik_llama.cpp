@@ -17,6 +17,7 @@
 #include "llama-grammar.h"
 #include "llama-sampling.h"
 #include "llama-arch.h"
+#include "llama-hybrid-batch.h"
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
 #include "llama-model.h"
@@ -8779,6 +8780,7 @@ static int llama_decode_internal(
     }
 
     bool warned_hybrid_mixed_repeat = false;
+    bool split_nemochonk = false;
     bool replayed = false;
     for (uint32_t cur_token = 0; cur_token < n_tokens_all; ) {
 #if IK_PRINT_TIMING
@@ -8798,67 +8800,17 @@ static int llama_decode_internal(
                 ++grouped;
             }
             n_tokens = grouped;
-        } else if (llm_arch_is_hybrid(model.arch) &&
-                n_tokens > 1 &&
-                batch_all.n_seq_id != nullptr &&
-                batch_all.seq_id != nullptr) {
-            // The delta-net builder takes its fast path only when every token in
-            // the chunk shares one sequence; a chunk mixing sequences is handled
-            // token by token and asserts unless each token carries a unique seq id.
-            // After regrouping, sequence runs are contiguous, so a window that
-            // straddles two sequences is the normal case. Clamp the chunk to the
-            // current run so the fast path still applies, instead of collapsing
-            // the whole ubatch to one token per graph.
-            bool can_check = true;
-            for (uint32_t i = 0; i < n_tokens; ++i) {
-                const uint32_t idx = cur_token + i;
-                if (batch_all.n_seq_id[idx] <= 0 || batch_all.seq_id[idx] == nullptr) {
-                    can_check = false;
-                    break;
-                }
-            }
-
-            if (can_check) {
-                const llama_seq_id run_seq_id = batch_all.seq_id[cur_token][0];
-                uint32_t run_len = 1;
-                bool all_same   = true;
-                bool all_unique = true;
-                std::unordered_set<llama_seq_id> seen_ids;
-                seen_ids.reserve(n_tokens);
-                seen_ids.insert(run_seq_id);
-
-                while (run_len < n_tokens && batch_all.seq_id[cur_token + run_len][0] == run_seq_id) {
-                    ++run_len;
-                }
-
-                // The builder accepts a chunk when every token shares one sequence,
-                // or when every token carries a distinct one. Token generation with
-                // several slots is the second shape: one token per sequence, ids all
-                // unique, so it must be left alone. Only a chunk with repeated ids
-                // that is not a single run needs cutting.
-                for (uint32_t i = 1; i < n_tokens; ++i) {
-                    const llama_seq_id s = batch_all.seq_id[cur_token + i][0];
-                    if (s != run_seq_id) {
-                        all_same = false;
-                    }
-                    if (!seen_ids.insert(s).second) {
-                        all_unique = false;
-                    }
-                }
-
-                if (!all_same && !all_unique && run_len < n_tokens) {
-                    n_tokens = model.arch == LLM_ARCH_QWEN4EXP ? run_len : 1;
-                    if (n_tokens == 1) {
-                        // alternating singleton sequences, nothing to group
-                        if (!warned_hybrid_mixed_repeat) {
-                            LLAMA_LOG_WARN("%s: hybrid model batch interleaves sequence ids; falling back to single-token chunking\n", __func__);
-                            warned_hybrid_mixed_repeat = true;
-                        }
-                    }
+        } else if (llm_arch_is_hybrid(model.arch)) {
+            const uint32_t chunk = llama_hybrid_chunk_size(batch_all, cur_token, n_tokens, model.arch);
+            if (chunk < n_tokens) {
+                split_nemochonk = model.arch == LLM_ARCH_NEMOCHONK;
+                n_tokens = chunk;
+                if (n_tokens == 1 && !warned_hybrid_mixed_repeat) {
+                    LLAMA_LOG_WARN("%s: hybrid model batch interleaves sequence ids; falling back to single-token chunking\n", __func__);
+                    warned_hybrid_mixed_repeat = true;
                 }
             }
         }
-
 
         // Repack the rope buffer for the ubatch depending on whether the model uses mrope.
         // * standard rope:  (flat array)                         [t; n]
@@ -9047,6 +8999,13 @@ static int llama_decode_internal(
 
             if (!llama_kv_cache_find_slot(kv_self, u_batch)) {
                 kv_self.head = kv_head_before;
+                // After splitting a mixed NemoChonk batch, even the final run may span
+                // several free gaps. Retry at the same offset with a decode-local limit.
+                if (split_nemochonk && !kv_self.recurrent && n_tokens > 1 &&
+                        (uint64_t) kv_self.used + (n_tokens_all - cur_token) <= kv_self.size - kv_self.n_reserved) {
+                    n_ubatch = n_tokens / 2;
+                    continue;
+                }
                 return cur_token == 0 ? 1 : -1;
             }
             kv_head_after_find = kv_self.head;
