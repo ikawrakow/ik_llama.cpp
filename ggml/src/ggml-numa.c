@@ -528,6 +528,55 @@ bool ggml_numa_any_sharded(struct ggml_tensor * const * tensors, int n) {
     return false;
 }
 
+// The expert kernels copy a full nb[2] per expert, including the last one.
+// Strided gate/up views and separate node copies need the clipped upload below.
+bool ggml_numa_can_copy_experts(const struct ggml_tensor * node, struct ggml_tensor * const * inputs,
+        struct ggml_tensor * const * copies, int n, ggml_backend_buffer_type_t host_type) {
+    if (!node || (node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_MOE_FUSED_UP_GATE)) return false;
+    const struct ggml_tensor * up = node->src[0];
+    const struct ggml_tensor * gate = node->op == GGML_OP_MOE_FUSED_UP_GATE ? node->src[1] : NULL;
+    if (!up || up == gate || (gate && gate->ne[2] != up->ne[2])) return false;
+
+    // CUDA decode clears 512 bytes after a selected expert, even the last one.
+    const size_t padding = node->ne[2] == 1 ? 512 : 0;
+    const int nodes = MAX(2, ggml_numa_node_count());
+    bool have_up = false, have_gate = !gate;
+    for (int j = 0; j < n; ++j) {
+        const struct ggml_tensor * src = inputs[j], * dst = copies[j];
+        if (!src || !dst) return false;
+        if (dst != up && dst != gate) {
+            if (ggml_numa_tensor_shard_unit(src)) return false;
+            continue;
+        }
+        if ((dst == up && have_up) || (dst == gate && have_gate)) return false;
+        if (!src->buffer || !dst->buffer || ggml_backend_buffer_get_type(src->buffer) != host_type ||
+                ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return false;
+        const struct ggml_numa_copies * owners = (const struct ggml_numa_copies *) src->data_numa;
+        if (!owners || !owners->shard_unit || !src->data || !dst->data || src->view_src || dst->view_src ||
+                src->view_offs || dst->view_offs || src->ne[2] <= 1 || src->ne[3] != 1 || !ggml_is_contiguous(src) ||
+                src->type != dst->type || !ggml_are_same_shape(src, dst) || !ggml_are_same_stride(src, dst)) return false;
+
+        const size_t bytes = ggml_nbytes(src);
+        if (!src->nb[2] || src->nb[2] > bytes/(size_t) src->ne[2] || bytes > SIZE_MAX - padding) return false;
+        if (padding && (dst->nb[2] < padding ||
+                ggml_backend_buffer_get_alloc_size(dst->buffer, dst) < bytes + padding)) return false;
+        const struct ggml_tensor * pair[] = { src, dst };
+        for (int i = 0; i < 2; ++i) {
+            const struct ggml_tensor * t = pair[i];
+            if (ggml_backend_buffer_is_multi_buffer(t->buffer)) return false;
+            const size_t offset = (uintptr_t) t->data - (uintptr_t) ggml_backend_buffer_get_base(t->buffer);
+            const size_t size = ggml_backend_buffer_get_size(t->buffer);
+            if (offset > size || bytes + (t == dst ? padding : 0) > size - offset) return false;
+        }
+        for (int k = 0; k < GGML_NUMA_MAX_NODES; ++k) {
+            if ((k < nodes || owners->data[k]) && owners->data[k] != src->data) return false;
+        }
+        have_up |= dst == up;
+        have_gate |= dst == gate;
+    }
+    return have_up && have_gate;
+}
+
 // Upload by owner, using the parent's ownership units even for strided gate/up views.
 bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor * dst,
         const struct ggml_tensor * src, size_t offset, size_t size) {

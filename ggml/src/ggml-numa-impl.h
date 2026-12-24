@@ -101,6 +101,10 @@ void ggml_numa_set_thread_node(int node);
 struct ggml_backend;
 // True when any tensor (or the parent of a view) is a sharded weight.
 bool ggml_numa_any_sharded(struct ggml_tensor * const * tensors, int n);
+struct ggml_backend_buffer_type;
+// Check the whole split before a backend reads expert weights directly.
+bool ggml_numa_can_copy_experts(const struct ggml_tensor * node, struct ggml_tensor * const * inputs,
+        struct ggml_tensor * const * copies, int n, struct ggml_backend_buffer_type * host_type);
 // Upload a weight range from its owners. Return false for ordinary sources.
 bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor * dst,
         const struct ggml_tensor * src, size_t offset, size_t size);

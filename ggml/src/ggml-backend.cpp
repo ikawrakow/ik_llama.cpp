@@ -2125,14 +2125,21 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
     constexpr bool k_set_sync = false;
     int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
-#ifdef GGML_NUMA_SHARD
-    if (!ggml_numa_any_sharded(split->inputs, split->n_inputs))
-#endif
     if (split_backend->iface.cpy_all_inputs) {
         ggml_tensor * copies[GGML_SCHED_MAX_SPLIT_INPUTS];
         for (int j = 0; j < split->n_inputs; ++j) copies[j] = tensor_copy(split->inputs[j], split_backend_id, sched->cur_copy);
-        if (split_backend->iface.cpy_all_inputs(sched, split_backend, split->n_inputs, split->inputs, copies,
-                    split->graph.nodes[0], sched->callback_copy != nullptr)) {
+        const ggml_tensor * node = split->graph.n_nodes ? split->graph.nodes[0] : nullptr;
+        bool can_copy = true;
+#ifdef GGML_NUMA_SHARD
+        can_copy = !ggml_numa_any_sharded(split->inputs, split->n_inputs);
+#ifdef GGML_USE_CUDA
+        if (!can_copy && ggml_backend_is_cuda(split_backend) && !sched->callback_copy && !sched->callback_expert_range_copy) {
+            can_copy = ggml_numa_can_copy_experts(node, split->inputs, copies, split->n_inputs, ggml_backend_cuda_host_buffer_type());
+        }
+#endif
+#endif
+        if (can_copy && split_backend->iface.cpy_all_inputs(sched, split_backend, split->n_inputs, split->inputs, copies,
+                    node, sched->callback_copy != nullptr)) {
             return true;
         }
     }

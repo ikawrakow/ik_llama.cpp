@@ -41,7 +41,14 @@ static void check_upload(int n) {
     const size_t bytes = ggml_nbytes(w);
 
     // The original is deliberately stale. Only the owner has valid bytes.
-    std::vector<unsigned char> host(bytes), expected(bytes);
+    ggml_backend_t backend = ggml_backend_cpu_init();
+    assert(backend);
+    w->buffer = ggml_backend_alloc_buffer(backend, 2*bytes);
+    assert(w->buffer);
+    ggml_backend_buffer_set_usage(w->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    w->data = ggml_backend_buffer_get_base(w->buffer);
+    memset(w->data, 0, bytes);
+    std::vector<unsigned char> expected(bytes);
     std::vector<std::vector<unsigned char>> node(n, std::vector<unsigned char>(bytes));
     for (size_t i = 0; i < bytes; ++i) {
         expected[i] = 1 + i%251;
@@ -52,7 +59,6 @@ static void check_upload(int n) {
             if (row >= r0 && row < r1) node[k][i] = expected[i];
         }
     }
-    w->data = host.data();
     ggml_tensor * up = ggml_view_3d(ctx, w, 16, rows, 4, w->nb[1], w->nb[2], unit);
     ggml_numa_copies copies = {{nullptr}, 0};
     for (int k = 0; k < n; ++k) {
@@ -64,11 +70,10 @@ static void check_upload(int n) {
     ggml_tensor * inputs[2] = {up, w};
     assert(ggml_numa_any_sharded(inputs, 2) && !ggml_numa_any_sharded(inputs, 0));
 
-    ggml_backend_t backend = ggml_backend_cpu_init();
-    assert(backend);
     ggml_context * dctx = ggml_init({4*ggml_tensor_overhead(), nullptr, true});
-    ggml_tensor * dst = ggml_new_tensor_1d(dctx, GGML_TYPE_I8, (int64_t) host.size());
+    ggml_tensor * dst = ggml_new_tensor_1d(dctx, GGML_TYPE_I8, (int64_t) bytes);
     ggml_tensor * dup = ggml_new_tensor_1d(dctx, GGML_TYPE_I8, (int64_t) ggml_nbytes(up));
+    ggml_tensor * targets[] = { ggml_dup_tensor(dctx, w), ggml_dup_tensor(dctx, w) };
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(dctx, backend);
     assert(buf);
 
@@ -94,14 +99,49 @@ static void check_upload(int n) {
     check(dup, up, 0, ggml_nbytes(up), ggml_nbytes(up));   // strided view
     check(dup, up, 6*unit, 2*unit, unit);                  // last up expert, clipped
 
+    // Stand in for registered host weights with a CPU buffer.
+    ggml_tensor op = {};
+    op.op = GGML_OP_MUL_MAT_ID;
+    op.ne[2] = 2;
+    op.src[0] = targets[0];
+    ggml_tensor * weights[] = { w, up };
+    auto can_copy = [&](int count) {
+        return ggml_numa_can_copy_experts(&op, weights, targets, count, ggml_backend_cpu_buffer_type());
+    };
+    assert(!can_copy(1)); // separate owners
+
     // Direct placement keeps every row in the original buffer.
-    memcpy(host.data(), expected.data(), bytes);
+    memcpy(w->data, expected.data(), bytes);
     for (int k = 0; k < n; ++k) {
         copies.data[k] = w->data;
     }
     check(dst, w, 0, bytes, bytes);
     check(dup, up, 0, ggml_nbytes(up), ggml_nbytes(up));
     check(dup, up, 6*unit, 2*unit, unit);
+
+    assert(can_copy(1));
+    op.ne[2] = 1;
+    assert(!can_copy(1)); // no padding after the final expert
+    op.ne[2] = 2;
+    assert(!can_copy(2)); // unrelated shard
+    op.op = GGML_OP_MOE_FUSED_UP_GATE;
+    assert(can_copy(1));  // merged gate/up
+    op.src[1] = targets[1];
+    assert(!can_copy(1)); // missing gate
+    assert(!can_copy(2)); // strided gate
+    ggml_tensor gate = *w;
+    gate.data = (char *) w->data + bytes;
+    ggml_numa_copies gate_copies = {};
+    gate_copies.shard_unit = rows;
+    for (int k = 0; k < n; ++k) gate_copies.data[k] = gate.data;
+    gate.data_numa = &gate_copies;
+    weights[1] = &gate;
+    assert(can_copy(2));
+    targets[1]->nb[2] += 4;
+    assert(!can_copy(2));
+    targets[1]->nb[2] = gate.nb[2];
+    gate_copies.data[n-1] = node[n-1].data();
+    assert(!can_copy(2));
 
     // Ordinary tensors and full replicas stay on the backend's standard path.
     assert(!ggml_numa_upload_sharded(backend, dst, dup, 0, 16));
@@ -110,6 +150,7 @@ static void check_upload(int n) {
     assert(!ggml_numa_upload_sharded(backend, dst, up, 0, 16));
     w->data_numa = nullptr;
 
+    ggml_backend_buffer_free(w->buffer);
     ggml_backend_buffer_free(buf);
     ggml_free(dctx);
     ggml_backend_free(backend);
