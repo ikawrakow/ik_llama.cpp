@@ -401,6 +401,11 @@ static __device__ __forceinline__ uint32_t topk_float_to_key(float x) {
     return b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
 }
 
+struct topk_unique_key {
+    const float * x;
+    __device__ uint64_t operator()(int i) const { return (uint64_t(topk_float_to_key(x[i])) << 32) | uint32_t(~i); }
+};
+
 template <int block_size>
 static __device__ __forceinline__ int topk_block_exclusive_sum(int v, int * scratch, int & total) {
     const int lane = threadIdx.x % WARP_SIZE;
@@ -560,15 +565,16 @@ static void cub_topk_select(ggml_backend_cuda_context & ctx, int ncols, int k, c
     auto env   = cuda::std::execution::env{s_env, req};
 
     auto indexes_in = cuda::make_counting_iterator(0);
+    auto keys_in    = cuda::make_transform_iterator(indexes_in, topk_unique_key{src});
 
     size_t storage_bytes = 0;
-    CUDA_CHECK(DeviceTopK::MaxPairs(nullptr, storage_bytes, src, cuda::discard_iterator(), indexes_in, dst, ncols, k, env));
+    CUDA_CHECK(DeviceTopK::MaxPairs(nullptr, storage_bytes, keys_in, cuda::discard_iterator(), indexes_in, dst, ncols, k, env));
 
     ggml_cuda_pool_alloc<uint8_t> temp_storage_alloc(ctx.pool(), storage_bytes);
     auto temp_storage = temp_storage_alloc.get();
 
     ggml_cuda_pool_alloc<int> selected(ctx.pool(), k);
-    CUDA_CHECK(DeviceTopK::MaxPairs(temp_storage, storage_bytes, src, cuda::discard_iterator(), indexes_in, selected.get(), ncols, k, env));
+    CUDA_CHECK(DeviceTopK::MaxPairs(temp_storage, storage_bytes, keys_in, cuda::discard_iterator(), indexes_in, selected.get(), ncols, k, env));
 
     int end_bit = 1;
     while ((1 << end_bit) < ncols) ++end_bit;
@@ -682,7 +688,7 @@ static __global__ void k_indexer_partial_blocks(const float * score, const int *
         uint64_t best = pass == 0 ? ~uint64_t(0) : 0;
         for (int i = tid; i < (pass == 0 ? nneed : n_blocks); i += block_size) {
             const int b = pass == 0 ? selected[i] : i;
-            const uint64_t key = (uint64_t(topk_float_to_key(score[b])) << 32) | uint32_t(~b);
+            const uint64_t key = topk_unique_key{score}(b);
             if (pass == 0 ? key < best : key < cutoff && key > best) best = key;
         }
         keys[tid] = best;
