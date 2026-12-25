@@ -1500,6 +1500,62 @@ static inline uint64_t get_next_graph_uid() {
     return counter.fetch_add(1, std::memory_order_relaxed);
 }
 
+// Hash of the graph structure, computed by the scheduler once when the graph is
+// split and stored in the resulting ggml_cgraph. Compute back-ends use it as a
+// cache key (e.g. CUDA graphs) instead of hashing the graph on every call.
+// Covers node count, op, dst type, view_src presence, src presence mask and
+// each present src's type plus the data address of weight tensors only. Graph
+// evaluation does not care whether a node is a view; node->data differences
+// trigger the back-end graph update path. Activation/KV addresses, ne/nb and
+// op params are deliberately excluded: they are handled by the back-end graph
+// update path.
+static inline bool ggml_backend_sched_tensor_is_weight(const struct ggml_tensor * tensor) {
+    return tensor->buffer != NULL &&
+           ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
+static uint64_t ggml_backend_sched_graph_hash(const struct ggml_cgraph * graph) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = ggml_fnv1a_mix(h, (uint64_t) graph->n_nodes);
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const struct ggml_tensor * node = graph->nodes[i];
+        h = ggml_fnv1a_mix(h, (uint64_t) node->op);
+        h = ggml_fnv1a_mix(h, (uint64_t) node->type);
+        h = ggml_fnv1a_mix(h, (uint64_t) (node->view_src != NULL));
+        for (int j = 0; j < GGML_MAX_SRC; j += 8) {
+            uint64_t mask = 0;
+            for (int k = 0; k < 8; ++k) {
+                if (node->src[j+k]) mask |= (1ull << k);
+            }
+            h = ggml_fnv1a_mix(h, mask);
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const struct ggml_tensor * src = node->src[j];
+            if (src) {
+                h = ggml_fnv1a_mix(h, (uint64_t) src->type);
+                if (ggml_backend_sched_tensor_is_weight(src)) {
+                    h = ggml_fnv1a_mix(h, (uint64_t) (uintptr_t) src->data);
+                }
+            }
+        }
+    }
+    return h ? h : 1ull;
+}
+
+static uint64_t ggml_backend_sched_split_hash(const struct ggml_backend_sched_split * split) {
+    uint64_t h = ggml_backend_sched_graph_hash(&split->graph);
+    h = ggml_fnv1a_mix(h, (uint64_t) split->backend_id);
+    h = ggml_fnv1a_mix(h, (uint64_t) split->n_inputs);
+    for (int i = 0; i < split->n_inputs; ++i) {
+        const struct ggml_tensor * input = split->inputs[i];
+        h = ggml_fnv1a_mix(h, (uint64_t) input->type);
+        if (ggml_backend_sched_tensor_is_weight(input)) {
+            h = ggml_fnv1a_mix(h, (uint64_t) (uintptr_t) input->data);
+        }
+    }
+    return h ? h : 1ull;
+}
+
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
@@ -2077,7 +2133,11 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
         graph_copy->leafs[graph_copy->n_leafs++] = leaf;
     }
 
-    for (int i = 0; i < sched->n_splits; ++i) sched->splits[i].graph.uid = get_next_graph_uid();
+    for (int i = 0; i < sched->n_splits; ++i) {
+        sched->splits[i].graph.uid = get_next_graph_uid();
+        sched->splits[i].graph.graph_hash = ggml_backend_sched_split_hash(&sched->splits[i]);
+    }
+    graph->graph_hash = ggml_backend_sched_graph_hash(graph);
 }
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
@@ -2409,6 +2469,7 @@ static ggml_status ggml_backend_sched_eval(ggml_backend_sched_t sched, ggml_back
             }
 
             struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
+            gv.graph_hash = ggml_backend_sched_graph_hash(&gv);
 
 //#if IK_PRINT_TIMING
 //            int64_t tim2 = ggml_time_us();

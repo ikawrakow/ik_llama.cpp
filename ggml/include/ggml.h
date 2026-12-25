@@ -927,6 +927,7 @@ extern "C" {
     // computation graph
     struct ggml_cgraph {
         uint64_t uid;
+        uint64_t graph_hash; // scheduler-computed graph structure hash (0 = not computed)
         int size;
         int n_nodes;
         int n_leafs;

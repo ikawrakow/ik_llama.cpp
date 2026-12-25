@@ -5860,6 +5860,14 @@ GGML_CALL static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 #ifdef USE_CUDA_GRAPH
 
 static inline const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+    // The backend scheduler computes the graph structure hash once while
+    // splitting the graph (ggml_backend_sched_split_graph) and stores it in
+    // cgraph->graph_hash. Use it as the cache key instead of re-hashing the
+    // whole graph on every compute call. Graphs that did not come through the
+    // scheduler keep the old node-pointer key.
+    if (cgraph->graph_hash != 0) {
+        return (const void *) (uintptr_t) cgraph->graph_hash;
+    }
     return cgraph->nodes[0];
 }
 
