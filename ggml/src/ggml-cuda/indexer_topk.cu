@@ -863,7 +863,7 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         GGML_ASSERT(k->ne[1] > n_top_k);
         GGML_ASSERT(k->ne[1] == n_kv);
     }
-    GGML_ASSERT(q->ne[2] == m->ne[1]);
+    GGML_ASSERT(q->ne[2] <= m->ne[1]);
     GGML_ASSERT(q->ne[1] == w->ne[0]);
     GGML_ASSERT(q->ne[2] == w->ne[1]);
     GGML_ASSERT(q->type == GGML_TYPE_F32);
