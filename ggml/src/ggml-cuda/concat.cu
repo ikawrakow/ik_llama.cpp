@@ -195,6 +195,51 @@ static __global__ void concat_f32_non_cont(
 }
 
 
+// Generic non-contiguous concat for element types (blck_size == 1), any dim.
+static __global__ void concat_non_cont_bytes(
+        const char * src0,
+        const char * src1,
+              char * dst,
+           int64_t   ne00,
+           int64_t   ne01,
+           int64_t   ne02,
+           int64_t   ne03,
+          uint64_t   nb00,
+          uint64_t   nb01,
+          uint64_t   nb02,
+          uint64_t   nb03,
+          uint64_t   nb10,
+          uint64_t   nb11,
+          uint64_t   nb12,
+          uint64_t   nb13,
+           int64_t   ne0,
+          uint64_t   nb0,
+          uint64_t   nb1,
+          uint64_t   nb2,
+          uint64_t   nb3,
+          int32_t    dim,
+          int64_t    elem_size) {
+    const int64_t i3 = blockIdx.z;
+    const int64_t i2 = blockIdx.y;
+    const int64_t i1 = blockIdx.x;
+
+    int64_t o[4] = {0, 0, 0, 0};
+    o[dim] = dim == 0 ? ne00 : (dim == 1 ? ne01 : (dim == 2 ? ne02 : ne03));
+
+    for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
+        const char * x;
+        if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+            x = src0 + (i3       )*nb03 + (i2       )*nb02 + (i1       )*nb01 + (i0       )*nb00;
+        } else {
+            x = src1 + (i3 - o[3])*nb13 + (i2 - o[2])*nb12 + (i1 - o[1])*nb11 + (i0 - o[0])*nb10;
+        }
+        char * y = dst + i3*nb3 + i2*nb2 + i1*nb1 + i0*nb0;
+        for (int64_t b = 0; b < elem_size; ++b) {
+            y[b] = x[b];
+        }
+    }
+}
+
 // dim-0 concat whose second source is transposed (one element per row, a whole row per column).
 // The generic kernel walks the threads along dim 0, so with such a source every 4-byte read pulls a
 // full 32-byte sector - 8x the traffic. The mamba-2 conv input (xBC is {channels, tokens}, the conv
@@ -306,6 +351,22 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return;
     }
 
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        dim == 2 && dst->ne[3] > 1) {
+        /* Multi-stream dim-2 concat: each stream is a contiguous slab; copy the
+         * two source slabs per stream byte-wise. Works for any element type. */
+        const size_t s0 = ggml_nbytes(src0) / (size_t) src0->ne[3];
+        const size_t s1 = ggml_nbytes(src1) / (size_t) src1->ne[3];
+        for (int64_t i3 = 0; i3 < dst->ne[3]; ++i3) {
+            char *       d  = (char *)       dst->data  + i3 * dst->nb[3];
+            const char * p0 = (const char *) src0->data + i3 * src0->nb[3];
+            const char * p1 = (const char *) src1->data + i3 * src1->nb[3];
+            CUDA_CHECK(cudaMemcpyAsync(d,      p0, s0, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d + s0, p1, s1, cudaMemcpyDeviceToDevice, stream));
+        }
+        return;
+    }
+
     if (dim == 0 && dst->type == GGML_TYPE_F32 && dst->ne[2] == 1 && dst->ne[3] == 1 && ggml_is_contiguous(dst) &&
         ggml_is_transposed(src1) && src1->ne[0] == 1 && src0->nb[0] == sizeof(float)) {
         constexpr int k_block_size = 256;
@@ -385,6 +446,21 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                     //dst->ne[0]*dst->nb[0]/sizeof(float),  dst->ne[1],  dst->ne[2],  dst->ne[3],
                     sizeof(float),  dst->nb[1],  dst->nb[2],  dst->nb[3], dim);
         }
+        return;
+    }
+
+    if (dst->type != GGML_TYPE_F32 && ggml_blck_size(dst->type) == 1) {
+        const size_t es = ggml_type_size(dst->type);
+        dim3 grid_dim(dst->ne[1], dst->ne[2], dst->ne[3]);
+        concat_non_cont_bytes<<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                (const char *)src0->data,
+                (const char *)src1->data,
+                (      char *)dst->data,
+                src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+                dst->ne[0],
+                dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], dim, (int64_t) es);
         return;
     }
 
