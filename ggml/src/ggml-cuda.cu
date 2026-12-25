@@ -3964,7 +3964,7 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
     auto src0 = dst->src[0];
     auto src1 = dst->src[1];
     auto ids  = dst->src[2];
-    if (!ggml_is_quantized(src0->type) || ids->ne[1] > 1) return -1;
+    if (!ctx.fusion || !ggml_cuda_mmvq_type_supported(src0->type) || ids->ne[1] > 1) return -1;
     if (src0->type == GGML_TYPE_NVFP4_KS) return -1;
     auto softcap = graph->nodes[i+1];
     if (softcap->op != GGML_OP_SOFTCAP || softcap->src[0] != dst) return -1;
@@ -3973,6 +3973,12 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
         relu->src[0] != softcap || relu->src[1] != softcap) return -1;
     auto down = graph->nodes[i+3];
     if (down->op != GGML_OP_MUL_MAT_ID || down->src[1] != relu || down->src[2] != ids) return -1;
+    if (!ggml_cuda_mmvq_type_supported(down->src[0]->type)) return -1;
+    // relu is not computed: a LoRA on the down experts reads it
+    for (int j = i + 4; j < graph->n_nodes; ++j) {
+        if (graph->nodes[j]->src[1] == relu) return -1;
+        if (graph->nodes[j]->op == GGML_OP_MUL_MAT_ID) break;
+    }
     //printf("%s: could fuse mul_mat_id(%s) -> softcap(%s) -> relu(%s) -> down(%s)\n", __func__, src0->name, softcap->name, relu->name, down->src[0]->name);
 
     const int device_id = ctx.device;
