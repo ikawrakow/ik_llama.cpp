@@ -4857,7 +4857,7 @@ static int ggml_cuda_hc_prompt(ggml_backend_cuda_context & ctx, const ggml_cgrap
     auto fma = n[0];
     const int nt = fma->ne[2], hc = fma->ne[1];
     // hc_fma_rms_q8_1 has the launch shape of the grouped rms_norm for 2048 columns: 1024 threads, 2 columns each.
-    if (fma->ne[0] != 2048 || fma->ne[3] != 1 || i + 8 >= graph->n_nodes) return -1;
+    if (fma->src[3] || fma->ne[0] != 2048 || fma->ne[3] != 1 || i + 8 >= graph->n_nodes) return -1;
     auto flat = n[1], norm = n[2], down = n[3];
     if (flat->op != GGML_OP_RESHAPE || flat->src[0] != fma || flat->ne[0] != hc*fma->ne[0] || flat->ne[1] != nt ||
             norm->op != GGML_OP_FUSED_RMS_NORM || norm->src[0] != flat || norm->op_params[1] != hc ||

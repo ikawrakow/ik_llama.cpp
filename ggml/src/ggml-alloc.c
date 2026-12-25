@@ -62,6 +62,7 @@ static bool ggml_op_can_inplace(enum ggml_op op) {
         case GGML_OP_SOFTCAP:
         case GGML_OP_FUSED_MUL_UNARY:
         case GGML_OP_FUSED_RMS_NORM:
+        case GGML_OP_FMA:
             return true;
 
         default:

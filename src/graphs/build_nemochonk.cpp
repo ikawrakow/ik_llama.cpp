@@ -160,9 +160,8 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
             mix = ggml_cast(ctx0, mix, GGML_TYPE_F32);
         }
         auto keep = ggml_view_2d(ctx0, mix, 1, streams, mix->nb[0] + mix->nb[1], 0);
-        auto retained = ggml_mul(ctx0, residual, keep);
         auto u = ggml_reshape_3d(ctx0, update, n_embd, 1, residual->ne[2]);
-        residual = ggml_fma(ctx0, retained, u, ggml_reshape_2d(ctx0, gain, 1, streams));
+        residual = ggml_fma_scaled(ctx0, residual, keep, u, ggml_reshape_2d(ctx0, gain, 1, streams));
     };
 
     for (int il = 0; il < blocks; ++il) {
