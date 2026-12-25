@@ -517,6 +517,7 @@ bool llama_numa_weight_plan::build(const llama_model & model, bool before_load) 
         if (!unit) replica_bytes += GGML_PAD(ggml_nbytes(t), 64);
     };
 
+    const size_t page = ggml_numa_page_size();
     for (auto buf : model.bufs) {
         if (!buf || !ggml_backend_buffer_is_host(buf)) continue;
         if (model.output_mtp_ptr && buf == model.output_mtp_ptr->buffer) continue;
@@ -542,6 +543,7 @@ bool llama_numa_weight_plan::build(const llama_model & model, bool before_load) 
             return false;
         }
         total_host += size;
+        const size_t first[] = { bind[0].size(), bind[1].size() };
         for (struct ggml_context * ctx : model.ctxs) {
             for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
                 if (!t->data || t->view_src || t->buffer != buf) continue;
@@ -570,6 +572,19 @@ bool llama_numa_weight_plan::build(const llama_model & model, bool before_load) 
                 add_tensor(t, unit);
             }
         }
+        if (!before_load) continue;
+
+        // Round each shared boundary to the nearest page so the larger share stays local.
+        // Only bind whole pages inside this buffer.
+        const size_t lo = GGML_PAD(base, page);
+        const size_t hi = (base + size) / page * page;
+        for (int n = 0; n < 2; ++n) {
+            for (size_t i = first[n]; i < bind[n].size(); ++i) {
+                auto & r = bind[n][i];
+                r.first  = std::max(lo, (r.first  + page/2) / page * page);
+                r.second = std::min(hi, (r.second + page/2) / page * page);
+            }
+        }
     }
 
     if (!before_load) {
@@ -581,20 +596,11 @@ bool llama_numa_weight_plan::build(const llama_model & model, bool before_load) 
         return true;
     }
 
-    // Bind only whole pages inside the weights. Merge before rounding so
-    // adjacent tensors with the same owner can share a page.
-    const size_t page = ggml_numa_page_size();
     for (int n = 0; n < 2; ++n) {
         llama_byte_ranges_merge(bind[n]);
-        size_t k = 0;
         for (const auto & r : bind[n]) {
-            const size_t a = GGML_PAD(r.first, page);
-            const size_t b = r.second / page * page;
-            if (a >= b) continue;
-            bind[n][k++] = {a, b};
-            bound[n] += b - a;
+            bound[n] += r.second - r.first;
         }
-        bind[n].resize(k);
     }
     return true;
 }
@@ -610,7 +616,7 @@ bool llama_numa_weight_plan::check_memory(bool before_load) const {
                 __func__, required/1073741824.0, avail/1073741824.0);
         return false;
     }
-    // Shared pages may fault on either node. After loading only the replica is new.
+    // Unbound pages may fault on either node. After loading only the replica is new.
     for (int n = 0; n < 2; ++n) {
         const size_t need = (before_load ? total_host - bound[1-n] : 0) + (n == 1 ? replica : 0);
         if (!need) continue;
