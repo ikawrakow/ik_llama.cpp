@@ -43,6 +43,19 @@ struct ggml_numa_copies {
     int64_t shard_unit; // rows of one ownership unit of a sharded weight; 0 = full copy on every node
 };
 
+// Both nodes use the same view offset. Compare the effective bases before adding it.
+static inline bool ggml_numa_has_owners(const struct ggml_tensor * w) {
+    for (const struct ggml_tensor * a = w; a; a = a->view_src) {
+        const struct ggml_numa_copies * copies = (const struct ggml_numa_copies *) a->data_numa;
+        if (copies) {
+            return copies->shard_unit > 0 ||
+                   (copies->data[0] ? copies->data[0] : a->data) !=
+                   (copies->data[1] ? copies->data[1] : a->data);
+        }
+    }
+    return false;
+}
+
 // Resolve node-local data through views, falling back to the original tensor data.
 static inline void * ggml_numa_tensor_data(const struct ggml_tensor * t, int node) {
     for (const struct ggml_tensor * a = t; a; a = a->view_src) {

@@ -61,11 +61,22 @@ static void check_upload(int n) {
     }
     ggml_tensor * up = ggml_view_3d(ctx, w, 16, rows, 4, w->nb[1], w->nb[2], unit);
     ggml_numa_copies copies = {{nullptr}, 0};
+    assert(!ggml_numa_has_owners(up));
+    w->data_numa = &copies;
+    // Check shared bases, replicas and missing entries through a nonzero view offset.
+    for (void * a : { (void *) nullptr, w->data, (void *) node[0].data() }) {
+        for (void * b : { (void *) nullptr, w->data, (void *) node[1].data() }) {
+            copies.data[0] = a;
+            copies.data[1] = b;
+            assert(ggml_numa_has_owners(up) == (ggml_numa_tensor_data(up, 0) != ggml_numa_tensor_data(up, 1)));
+        }
+    }
+    copies.data[0] = copies.data[1] = w->data;
+    ggml_numa_tensor_set_shard_unit(w, rows);
+    assert(ggml_numa_has_owners(w) && ggml_numa_has_owners(up));
     for (int k = 0; k < n; ++k) {
         copies.data[k] = node[k].data();
     }
-    w->data_numa = &copies;
-    ggml_numa_tensor_set_shard_unit(w, rows);
     assert(ggml_numa_tensor_shard_unit(up) == rows);
     ggml_tensor * inputs[2] = {up, w};
     assert(ggml_numa_any_sharded(inputs, 2) && !ggml_numa_any_sharded(inputs, 0));

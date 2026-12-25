@@ -210,11 +210,6 @@ int64_t ggml_numa_owner_boundary(int64_t rows) {
     return r1;
 }
 
-// Directly placed weights share one pointer. Full replicas have distinct pointers.
-static bool ggml_numa_has_owners(const struct ggml_tensor * w) {
-    return ggml_numa_tensor_shard_unit(w) > 0 || ggml_numa_tensor_data(w, 0) != ggml_numa_tensor_data(w, 1);
-}
-
 static bool ggml_numa_owner_eligible(const struct ggml_tensor * w) {
     return ggml_n_dims(w) == 2 && w->ne[1] >= 768 && ggml_nbytes(w) >= (1u << 20) &&
            ggml_numa_has_owners(w);
