@@ -273,6 +273,10 @@ target_include_directories(test-moe-cache-shares PRIVATE
     ${PROJECT_SOURCE_DIR}/ggml/include)
 add_test(NAME test-moe-cache-shares COMMAND $<TARGET_FILE:test-moe-cache-shares>)
 
+add_executable(test-argmax test-argmax.cpp)
+target_link_libraries(test-argmax PRIVATE ggml)
+llama_test(test-argmax)
+
 if (GGML_CUDA)
     # DeepSeek-V4 router fusion (-cuda dsv4-router=1) vs CPU and vs the unfused CUDA path
     add_executable(test-cuda-router-fusion test-cuda-router-fusion.cpp)
