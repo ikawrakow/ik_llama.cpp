@@ -122,9 +122,9 @@ static void concat_f32_sycl(const float *x, const float *y, float *dst,
 static void concat_bytes_sycl(
     queue_ptr stream, const char *src0, const char *src1, char *dst,
     int64_t ne00, int64_t ne01, int64_t ne02, int64_t ne03, uint64_t nb00,
-    uint64_t nb01, uint64_t nb02, uint64_t nb03, int64_t ne10, int64_t ne11,
-    int64_t ne12, int64_t ne13, uint64_t nb10, uint64_t nb11, uint64_t nb12,
-    uint64_t nb13, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+    uint64_t nb01, uint64_t nb02, uint64_t nb03,
+    uint64_t nb10, uint64_t nb11, uint64_t nb12, uint64_t nb13,
+    int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
     uint64_t nb0, uint64_t nb1, uint64_t nb2, uint64_t nb3, int32_t dim,
     int64_t elem_size) {
   sycl::range<3> gridDim(ne3, ne2, ne1);
@@ -205,7 +205,6 @@ void ggml_sycl_op_concat(ggml_backend_sycl_context & ctx, const ggml_tensor *src
         (char *)dst->data,
         src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
         src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
-        src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
         src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
         dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
         dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3], dim, es);
