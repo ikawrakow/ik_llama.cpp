@@ -2839,7 +2839,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
         if (n_kv <= n_top_k) return false;
     }
     if (k->ne[0] != q->ne[0]) return false;
-    if (q->ne[2] != m->ne[1]) return false;
+    if (q->ne[2] > m->ne[1]) return false;
     if (q->ne[1] != w->ne[0]) return false;
     if (q->ne[2] != w->ne[1]) return false;
     if (q->type != GGML_TYPE_F32) return false;
