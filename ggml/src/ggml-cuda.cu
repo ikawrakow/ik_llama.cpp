@@ -4907,6 +4907,17 @@ static int ggml_cuda_hc_prompt(ggml_backend_cuda_context & ctx, const ggml_cgrap
     return last;
 }
 
+static bool ggml_cuda_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
+    auto a_data = (const char *)a->data;
+    auto b_data = (const char *)b->data;
+    return a_data < b_data + ggml_nbytes(b) && b_data < a_data + ggml_nbytes(a);
+}
+
+// in-place is OK, any other overlap is not
+static bool ggml_cuda_overlaps_shifted(const ggml_tensor * a, const ggml_tensor * b) {
+    return ggml_cuda_overlaps(a, b) && (a->data != b->data || ggml_nbytes(a) != ggml_nbytes(b));
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst, const ggml_cgraph * cgraph, int & i) {
 #if IK_PRINT_TIMING
     int64_t tim1 = ggml_time_us();
@@ -5299,7 +5310,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 (cgraph->nodes[i+1]->op == GGML_OP_VIEW || cgraph->nodes[i+1]->op == GGML_OP_RESHAPE) &&
                 cgraph->nodes[i+2]->op == GGML_OP_FUSED_RMS_NORM &&
                 cgraph->nodes[i+2]->op_params[1] < 2 &&
-                dst->ne[2] == 1 && cgraph->nodes[i+2]->ne[2] == 1) {
+                dst->ne[2] == 1 && cgraph->nodes[i+2]->ne[2] == 1 &&
+                !ggml_cuda_overlaps(cgraph->nodes[i+2], dst->src[0])) {
                 ggml_cuda_op_fused_rms_rms_norm(ctx, dst, cgraph->nodes[i+2]);
                 i += 2;
             }
@@ -5307,7 +5319,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 int inow = i;
                 // First try rms -> add -> rms
                 // This doesn't always work because the second rms result may get allocated on top of the
-                // first rms source
+                // first rms source or the other add input
                 if (fusion && i + 2 < cgraph->n_nodes &&
                     cgraph->nodes[i+1]->op == GGML_OP_ADD &&
                     cgraph->nodes[i+2]->op == GGML_OP_FUSED_RMS_NORM &&
@@ -5318,18 +5330,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     ggml_are_same_shape(dst, cgraph->nodes[i+1]->src[1]) &&
                     cgraph->nodes[i+0]->op_params[1] < 2 &&
                     cgraph->nodes[i+2]->op_params[1] < 2) {
-                    auto src0 = (const char *)dst->src[0]->data;
-                    auto src0_end = src0 + ggml_nbytes(dst->src[0]);
-                    auto add1 = (const char *)cgraph->nodes[i+1]->data;
-                    auto rms2 = (const char *)cgraph->nodes[i+2]->data;
-                    auto nbytes = ggml_nbytes(dst);
-                    bool overlap1 = add1 > src0 && add1 < src0_end;
-                    bool overlap2 = add1 + nbytes > src0 && add1 + nbytes < src0_end;
-                    bool overlap3 = add1 <= src0 && add1 + nbytes >= src0_end && !(add1 == src0 && add1 + nbytes == src0_end);
-                    bool overlap4 = rms2 > src0 && rms2 < src0_end;
-                    bool overlap5 = rms2 + nbytes > src0 && rms2 + nbytes < src0_end;
-                    bool overlap6 = rms2 <= src0 && rms2 + nbytes >= src0_end && !(rms2 == src0 && rms2 + nbytes == src0_end);
-                    if (!overlap1 && !overlap2 && !overlap3 && !overlap4 && !overlap5 && !overlap6) {
+                    auto add  = cgraph->nodes[i+1];
+                    auto rms2 = cgraph->nodes[i+2];
+                    if (!ggml_cuda_overlaps_shifted(add, dst->src[0]) && !ggml_cuda_overlaps_shifted(rms2, dst->src[0]) &&
+                        !ggml_cuda_overlaps_shifted(rms2, add->src[1])) {
                         ggml_cuda_op_fused_rms_add_rms(ctx, cgraph->nodes[i+2]);
                         i += 2;
                     }
