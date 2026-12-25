@@ -714,6 +714,29 @@ static void ggml_vec_dot_f32(int n, float * restrict s, size_t bs, const float *
 static void ggml_vec_dot_f16(int n, float * restrict s, size_t bs, ggml_fp16_t * restrict x, size_t bx, ggml_fp16_t * restrict y, size_t by, int nrc);
 static void ggml_vec_dot_bf16(int n, float * restrict s, size_t bs, const ggml_bf16_t * restrict x, size_t bx, const ggml_bf16_t * restrict y, size_t by, int nrc);
 
+#if !GGML_USE_IQK_MULMAT
+#define GGML_DEQUANT_DOT(name, TYPE) \
+static void vec_dot_deq_##name(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) { \
+    GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by); GGML_ASSERT(nrc == 1); \
+    float * tmp = (float *) malloc(n*sizeof(float)); \
+    GGML_ASSERT(tmp); \
+    ggml_internal_get_type_traits(TYPE).to_float(vx, tmp, n); \
+    const float * y = (const float *) vy; \
+    float sum = 0; \
+    for (int i = 0; i < n; ++i) sum += tmp[i]*y[i]; \
+    *s = sum; \
+    free(tmp); \
+}
+GGML_DEQUANT_DOT(q6_0, GGML_TYPE_Q6_0)
+GGML_DEQUANT_DOT(iq3_k, GGML_TYPE_IQ3_K)
+GGML_DEQUANT_DOT(iq5_ks, GGML_TYPE_IQ5_KS)
+GGML_DEQUANT_DOT(iq6_k, GGML_TYPE_IQ6_K)
+static void vec_dot_deq_iq4_ks_r16(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    GGML_UNUSED(n); GGML_UNUSED(s); GGML_UNUSED(bs); GGML_UNUSED(vx); GGML_UNUSED(bx); GGML_UNUSED(vy); GGML_UNUSED(by); GGML_UNUSED(nrc);
+    GGML_ABORT("iq4_ks_r16 matmul is not supported without IQK (AVX2)");
+}
+#endif
+
 static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
     [GGML_TYPE_I8] = {
         .type_name                = "i8",
@@ -885,8 +908,13 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_q6_0,
         .from_float               = quantize_row_q6_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q6_0_ref,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot                  = vec_dot_deq_q6_0,
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot                  = ggml_vec_dot_q6_0_q8_0,
         .vec_dot_type             = GGML_Q8_0_VEC_DOT_TYPE,
+#endif
         .nrows                    = 1,
         .row_meta_size            = 0,
     },
@@ -1009,10 +1037,14 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q4_K,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q4_K_ref,
         .vec_dot                  = ggml_vec_dot_q4_K_q8_K,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+#else
 #ifdef __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
         .vec_dot_type             = GGML_TYPE_Q8_1_X4,
+#endif
 #endif
         .nrows                    = 1,
         .row_meta_size            = 0,
@@ -1039,10 +1071,14 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q5_K,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q5_K_ref,
         .vec_dot                  = ggml_vec_dot_q5_K_q8_K,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+#else
 #ifdef __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
         .vec_dot_type             = GGML_TYPE_Q8_1_X4,
+#endif
 #endif
         .nrows                    = 1,
         .row_meta_size            = 0,
@@ -1069,12 +1105,16 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q6_K,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q6_K_ref,
         .vec_dot                  = ggml_vec_dot_q6_K_q8_K,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+#else
 #ifdef __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
         .vec_dot_type             = GGML_TYPE_Q8_0_X4,
 #endif
 //        .vec_dot_type             = GGML_TYPE_Q8_K,
+#endif
         .nrows                    = 1,
         .row_meta_size            = 0,
     },
@@ -1488,6 +1528,10 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq4_ks_r16,
         .from_float               = quantize_row_iq4_ks_r16,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq4_ks_r16_ref,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot                  = vec_dot_deq_iq4_ks_r16,
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot                  = vec_dot_iq4_ks_r16_q8_0,
 #if defined __AVX2__
 #ifdef HAVE_FANCY_SIMD
@@ -1497,6 +1541,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
 #endif
 #else
         .vec_dot_type             = GGML_TYPE_Q8_0_X4,
+#endif
 #endif
         .nrows                    = 1,
         .row_meta_size            = 4,
@@ -1604,8 +1649,13 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq5_ks,
         .from_float               = quantize_row_iq5_ks,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq5_ks_ref,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot                  = vec_dot_deq_iq5_ks,
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot                  = vec_dot_iq5_ks_q8_k,
         .vec_dot_type             = GGML_TYPE_Q8_K,
+#endif
         .nrows                    = 1,
         .row_meta_size            = 4,
     },
@@ -1859,12 +1909,16 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_iq4_kt,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq4_kt_ref,
         .vec_dot                  = vec_dot_iq4_kt_q8_k,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
 #ifdef HAVE_FANCY_SIMD
         .vec_dot_type             = GGML_TYPE_Q8_K,
 #elif defined __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
         .vec_dot_type             = GGML_TYPE_Q8_0_X4,
+#endif
 #endif
         .nrows                    = 1,
         .row_meta_size            = 4,
@@ -2048,8 +2102,13 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq3_k,
         .from_float               = quantize_row_iq3_k,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq3_k_ref,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot                  = vec_dot_deq_iq3_k,
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot                  = vec_dot_iq3_k_q8_k,
         .vec_dot_type             = GGML_TYPE_Q8_K,
+#endif
         .nrows                    = 1,
         .row_meta_size            = 0,
     },
@@ -2156,8 +2215,13 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq6_k,
         .from_float               = quantize_row_iq6_k,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq6_k_ref,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot                  = vec_dot_deq_iq6_k,
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot                  = vec_dot_iq6_k_q8_k,
         .vec_dot_type             = GGML_TYPE_Q8_K,
+#endif
         .nrows                    = 1,
         .row_meta_size            = 0,
     },
@@ -4269,6 +4333,12 @@ inline static __m128 ggml_v_softcap(__m128 x, float s_before, float s_after) {
     return _mm_mul_ps(th, _mm_set1_ps(s_after));
 }
 
+inline static void ggml_vec_sigmoid_mul_f32(int n, const float * x, const float * y, float * z) {
+    for (int i = 0; i < n; ++i) z[i] = y[i]/(1.0f + expf(-x[i]));
+}
+inline static void ggml_vec_simd_sigmoid_f32(int n, const float * x, float * y) {
+    for (int i = 0; i < n; ++i) y[i] = 1.0f/(1.0f + expf(-x[i]));
+}
 #endif // __ARM_NEON / __AVX2__ / __SSE2__
 
 static void ggml_vec_silu_f32(const int n, float * y, const float * x) {
@@ -4447,9 +4517,9 @@ static void ggml_vec_softcap_relu_f32(const int n, const float * x, float * y, f
     }
 #elif defined(__SSE2__)
     for (; i + 3 < n; i += 4) {
-        __m128 sc = ggml_v_softcap(_mm256_loadu_ps(x + i), s_before, s_after);
-        __m128 sc_relu = _mm128_max_ps(sc, vs_zero);
-        _mm128_storeu_ps(y + i, _mm128_mul_ps(sc_relu, sc_relu));
+        __m128 sc = ggml_v_softcap(_mm_loadu_ps(x + i), s_before, s_after);
+        __m128 sc_relu = _mm_max_ps(sc, _mm_setzero_ps());
+        _mm_storeu_ps(y + i, _mm_mul_ps(sc_relu, sc_relu));
     }
 #elif defined(__ARM_NEON) && defined(__aarch64__)
     float32x4_t vs_before = vdupq_n_f32(s_before);
@@ -8947,6 +9017,54 @@ struct ggml_tensor * ggml_mul_mat_id(
     return result;
 }
 
+#if !GGML_USE_IQK_MULMAT
+// Without IQK the fused MOE_FUSED_UP_GATE op has no compute path, so
+// ggml_moe_up_gate / ggml_moe_up_gate_ext express the same computation with
+// mul_mat_id + add_id + fused_mul_unary instead.
+static struct ggml_tensor * ggml_moe_up_gate_fallback(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as_up,
+            struct ggml_tensor  * as_gate,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * as_up_b,
+            struct ggml_tensor  * as_gate_b,
+            enum   ggml_unary_op  op) {
+    if (as_gate == NULL) {
+        // Combined weight: as_up has ne[1] = 2*n_ff, gate first / up second
+        // (see the combined-tensor handling in
+        // ggml_compute_forward_mul_mat_id_up_gate, where src0_2_cur = base =
+        // gate and src0_1_cur = base + nb02/2 = up). Split the weight tensor
+        // into two views and do two separate mul_mat_ids. The combined bias
+        // in as_up_b uses the same layout, and as_gate_b must be null.
+        GGML_ASSERT(!as_gate_b);
+        GGML_ASSERT(as_up->ne[1] % 2 == 0);
+        const int64_t n_ff = as_up->ne[1] / 2;
+        struct ggml_tensor * gate_w = ggml_view_3d(ctx, as_up, as_up->ne[0], n_ff, as_up->ne[2], as_up->nb[1], as_up->nb[2], 0);
+        struct ggml_tensor * up_w   = ggml_view_3d(ctx, as_up, as_up->ne[0], n_ff, as_up->ne[2], as_up->nb[1], as_up->nb[2], n_ff * as_up->nb[1]);
+        struct ggml_tensor * result_gate = ggml_mul_mat_id(ctx, gate_w, b, ids);
+        struct ggml_tensor * result_up   = ggml_mul_mat_id(ctx, up_w,   b, ids);
+        if (as_up_b) {
+            GGML_ASSERT(as_up_b->ne[0] == 2*n_ff);
+            struct ggml_tensor * gate_bias = ggml_view_2d(ctx, as_up_b, n_ff, as_up_b->ne[1], as_up_b->nb[1], 0);
+            struct ggml_tensor * up_bias   = ggml_view_2d(ctx, as_up_b, n_ff, as_up_b->ne[1], as_up_b->nb[1], n_ff * as_up_b->nb[0]);
+            result_gate = ggml_add_id(ctx, result_gate, gate_bias, ids);
+            result_up   = ggml_add_id(ctx, result_up,   up_bias,   ids);
+        }
+        return ggml_fused_mul_unary(ctx, result_gate, result_up, op);
+    }
+    struct ggml_tensor * result_up   = ggml_mul_mat_id(ctx, as_up,   b, ids);
+    if (as_up_b) {
+        result_up = ggml_add_id(ctx, result_up, as_up_b, ids);
+    }
+    struct ggml_tensor * result_gate = ggml_mul_mat_id(ctx, as_gate, b, ids);
+    if (as_gate_b) {
+        result_gate = ggml_add_id(ctx, result_gate, as_gate_b, ids);
+    }
+    return ggml_fused_mul_unary(ctx, result_gate, result_up, op);
+}
+#endif
+
 struct ggml_tensor * ggml_moe_up_gate(
             struct ggml_context * ctx,
             struct ggml_tensor  * as_up,
@@ -8959,6 +9077,9 @@ struct ggml_tensor * ggml_moe_up_gate(
         struct ggml_tensor * result_gate = ggml_mul_mat_id(ctx, as_gate, b, ids);
         return ggml_fused_mul_unary(ctx, result_gate, result_up, op);
     }
+#if !GGML_USE_IQK_MULMAT
+    return ggml_moe_up_gate_fallback(ctx, as_up, as_gate, b, ids, NULL, NULL, op);
+#endif
     GGML_ASSERT(!ggml_is_transposed(as_up));
     GGML_ASSERT(!as_gate || !ggml_is_transposed(as_gate));
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
@@ -9025,6 +9146,9 @@ struct ggml_tensor * ggml_moe_up_gate_ext(
         }
         return ggml_fused_mul_unary(ctx, result_gate, result_up, op);
     }
+#if !GGML_USE_IQK_MULMAT
+    return ggml_moe_up_gate_fallback(ctx, as_up, as_gate, b, ids, as_up_b, as_gate_b, op);
+#endif
 
     GGML_ASSERT(!ggml_is_transposed(as_up));
     GGML_ASSERT(!as_gate || !ggml_is_transposed(as_gate));
@@ -9087,6 +9211,14 @@ struct ggml_tensor * ggml_fused_up_gate(
         struct ggml_tensor * result_gate = ggml_mul_mat(ctx, gate, b);
         return ggml_fused_mul_unary(ctx, result_gate, result_up, op);
     }
+#if !GGML_USE_IQK_MULMAT
+    // FUSED_UP_GATE has no compute path without IQK; always use the unfused fallback.
+    {
+        struct ggml_tensor * result_up   = ggml_mul_mat(ctx, up,   b);
+        struct ggml_tensor * result_gate = ggml_mul_mat(ctx, gate, b);
+        return ggml_fused_mul_unary(ctx, result_gate, result_up, op);
+    }
+#endif
     GGML_ASSERT(!ggml_is_transposed(up));
     GGML_ASSERT(!ggml_is_transposed(gate));
 
@@ -19625,6 +19757,10 @@ static int ggml_compute_forward_mul_mat(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
+#if !GGML_USE_IQK_MULMAT
+    GGML_UNUSED(cgraph); // only used for the IQK mul_mat fusion
+#endif
+
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const int ith = params->ith;
@@ -19730,9 +19866,9 @@ static int ggml_compute_forward_mul_mat(
 
     }
 
-    const void * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-
     if (src1->type != vec_dot_type && dst->type == GGML_TYPE_F32) {
+#if GGML_USE_IQK_MULMAT
+        const void * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
         struct iqk_exact_cols ec;
         const bool fold = ggml_nt_aec_fold(cgraph, node_n, dst, src1, &ec);
@@ -19789,6 +19925,7 @@ static int ggml_compute_forward_mul_mat(
             return node_n;
         }
         // no IQK kernel: fall through to the generic vec_dot path
+#endif
     }
 
     // Sharded weights must never reach generic kernels: their originals contain inaccessible rows.
@@ -26817,6 +26954,7 @@ static void ggml_compute_forward_delta_net_f32(
         GGML_ASSERT(src6->ne[0] >= (n_tokens - 1)*state_step_stride);
     }
 
+#if GGML_USE_IQK_MULMAT
     iqk_fused_delta_net_fn * kernel = iqk_fused_delta_net;
 #if defined(GGML_NUMA_SHARD) && defined(__AVX512F__)
     if (ggml_numa_shard_active()) {
@@ -26829,102 +26967,105 @@ static void ggml_compute_forward_delta_net_f32(
                 out_data, state_working, saved_steps, (int) state_step_stride, ith, nth)) {
         return;
     }
+#endif
 
     const int64_t total_heads = n_heads * n_seqs;
     const int64_t heads_per_thread = (total_heads + nth - 1) / nth;
     const int64_t h_start = ith * heads_per_thread;
-    const int64_t h_end = (h_start + heads_per_thread < total_heads) ? h_start + heads_per_thread : total_heads;
+    const int64_t h_end = MIN(h_start + heads_per_thread, total_heads);
 
-    const float eps = 1e-12f;
+    const size_t vnb1 = src2->nb[1]/sizeof(float);
+    const size_t vnb2 = src2->nb[2]/sizeof(float);
+    const size_t vnb3 = src2->nb[3]/sizeof(float);
+
     const float scale = 1.0f / sqrtf((float) head_dim);
+    const int64_t state_head_size = head_dim * head_dim;
 
-    float * v_new_buf = (float *) malloc(head_dim * sizeof(float));
-    GGML_ASSERT(v_new_buf);
+    float * buf = (float *) malloc(3 * head_dim * sizeof(float));
+    GGML_ASSERT(buf);
+    float * v_prime = buf;
+    float * out_val = buf + head_dim;
+    float * v_new   = buf + 2*head_dim;
 
     for (int64_t h_idx = h_start; h_idx < h_end; ++h_idx) {
-        const int64_t batch_idx = h_idx / n_heads;
-        const int64_t head_idx  = h_idx % n_heads;
-        const int64_t head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads/gqa_ratio);
+        const int64_t b  = h_idx / n_heads;
+        const int64_t h  = h_idx % n_heads;
+        const int64_t hk = repeat_type == 0 ? h / gqa_ratio : h % (n_heads/gqa_ratio);
 
-        const int64_t qkv_head_offset  = batch_idx * (head_dim * n_tokens * n_heads) + head_idx * (head_dim * n_tokens);
-        const int64_t qkv_head_offset_kq = batch_idx * (head_dim * n_tokens * n_heads/gqa_ratio) + head_idx_kq * (head_dim * n_tokens);
-        const int64_t qkv_token_stride = head_dim;
-        const int64_t g_head_offset    = batch_idx * (n_tokens * n_heads) + head_idx * n_tokens;
-        const int64_t state_head_offset = batch_idx * (head_dim * head_dim * n_heads) + head_idx * (head_dim * head_dim);
-        const int64_t out_head_offset  = batch_idx * (head_dim * n_heads * n_tokens) + head_idx * head_dim;
-        const int64_t out_token_stride = head_dim * n_heads;
+        const int64_t kq_offset    = b * (head_dim * n_tokens * n_heads/gqa_ratio) + hk * (head_dim * n_tokens);
+        const int64_t state_offset = b * (state_head_size * n_heads) + h * state_head_size;
+        const int64_t out_offset   = b * (head_dim * n_heads * n_tokens) + h * head_dim;
 
-        float * state = state_working + state_head_offset;
+        float * state = state_working + state_offset;
         if (state_working != state_in) {
-            for (int64_t i = 0; i < head_dim * head_dim; ++i) {
-                state[i] = state_in[state_head_offset + i];
-            }
+            memcpy(state, state_in + state_offset, state_head_size * sizeof(float));
         }
 
-        const int64_t state_head_size = head_dim * head_dim;
-
         for (int64_t t = 0; t < n_tokens; ++t) {
-            const float * q_t = q_data + qkv_head_offset_kq + t * qkv_token_stride;
-            const float * k_t = k_data + qkv_head_offset_kq + t * qkv_token_stride;
-            const float * v_t = v_data + qkv_head_offset + t * qkv_token_stride;
+            const float * q_t = q_data + kq_offset + t * head_dim;
+            const float * k_t = k_data + kq_offset + t * head_dim;
+            const float * v_t = v_data + b * vnb3 + h * vnb2 + t * vnb1;
 
-            const float g_val    = g_data[g_head_offset + t];
-            const float beta_raw = beta_data[g_head_offset + t];
+            const int64_t gi = b * n_tokens * n_heads + t * n_heads + h;
+            const float beta  = 1.0f / (1.0f + expf(-beta_data[gi]));
+            const float decay = expf(fminf(g_data[gi], 50.0f));
 
-            float q_norm_sq = 0.0f;
-            float k_norm_sq = 0.0f;
-            for (int64_t i = 0; i < head_dim; ++i) {
-                q_norm_sq += q_t[i] * q_t[i];
-                k_norm_sq += k_t[i] * k_t[i];
-            }
-            const float q_norm_inv = 1.0f / sqrtf(q_norm_sq + eps);
-            const float k_norm_inv = 1.0f / sqrtf(k_norm_sq + eps);
+            float kq = 0.0f;
+            for (int64_t i = 0; i < head_dim; ++i) kq += k_t[i] * q_t[i];
+            const float attn = kq * scale;
 
-            const float beta_val = 1.0f / (1.0f + expf(-beta_raw));
-            const float decay    = expf(fminf(g_val, 50.0f));
-
-            float attn_score = 0.0f;
-            for (int64_t i = 0; i < head_dim; ++i) {
-                attn_score += (k_t[i] * k_norm_inv) * (q_t[i] * q_norm_inv * scale);
-            }
-
-            float * out_t = out_data + out_head_offset + t * out_token_stride;
-
-            for (int64_t row = 0; row < head_dim; ++row) {
-                float v_prime = 0.0f;
-                float out_val = 0.0f;
-
-                for (int64_t col = 0; col < head_dim; ++col) {
-                    const float k_col = k_t[col];
-                    const float q_col = q_t[col];
-                    const float s = state[row + col * head_dim];
-
-                    v_prime += s * k_col;
-                    out_val += s * q_col;
+            memset(v_prime, 0, head_dim * sizeof(float));
+            memset(out_val, 0, head_dim * sizeof(float));
+            for (int64_t col = 0; col < head_dim; ++col) {
+                const float * sc = state + col * head_dim;
+                int64_t row = 0;
+#if defined __AVX__
+                const __m256 vk = _mm256_set1_ps(k_t[col]);
+                const __m256 vq = _mm256_set1_ps(q_t[col]);
+                for (; row + 8 <= head_dim; row += 8) {
+                    const __m256 vs = _mm256_loadu_ps(sc + row);
+                    _mm256_storeu_ps(v_prime + row, _mm256_add_ps(_mm256_loadu_ps(v_prime + row), _mm256_mul_ps(vs, vk)));
+                    _mm256_storeu_ps(out_val + row, _mm256_add_ps(_mm256_loadu_ps(out_val + row), _mm256_mul_ps(vs, vq)));
                 }
+#endif
+                for (; row < head_dim; ++row) {
+                    v_prime[row] += sc[row] * k_t[col];
+                    out_val[row] += sc[row] * q_t[col];
+                }
+            }
 
-                const float v_new = v_t[row] * beta_val - v_prime * beta_val * decay * k_norm_inv;
-                v_new_buf[row] = v_new;
-                out_t[row] = out_val * decay * q_norm_inv * scale + v_new * attn_score;
+            float * out_t = out_data + out_offset + t * head_dim * n_heads;
+            for (int64_t row = 0; row < head_dim; ++row) {
+                v_new[row] = v_t[row] * beta - v_prime[row] * beta * decay;
+                out_t[row] = out_val[row] * decay * scale + v_new[row] * attn;
             }
 
             for (int64_t col = 0; col < head_dim; ++col) {
-                const float k_col = k_t[col] * k_norm_inv;
-                for (int64_t row = 0; row < head_dim; ++row) {
-                    float s = state[row + col * head_dim];
-                    s = decay * s + v_new_buf[row] * k_col;
-                    state[row + col * head_dim] = fminf(fmaxf(s, -1e6f), 1e6f);
+                float * sc = state + col * head_dim;
+                int64_t row = 0;
+#if defined __AVX__
+                const __m256 vk = _mm256_set1_ps(k_t[col]);
+                const __m256 vd = _mm256_set1_ps(decay);
+                const __m256 lo = _mm256_set1_ps(-1e6f);
+                const __m256 hi = _mm256_set1_ps( 1e6f);
+                for (; row + 8 <= head_dim; row += 8) {
+                    __m256 vs = _mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(sc + row), vd),
+                            _mm256_mul_ps(_mm256_loadu_ps(v_new + row), vk));
+                    _mm256_storeu_ps(sc + row, _mm256_min_ps(_mm256_max_ps(vs, lo), hi));
+                }
+#endif
+                for (; row < head_dim; ++row) {
+                    sc[row] = fminf(fmaxf(sc[row] * decay + v_new[row] * k_t[col], -1e6f), 1e6f);
                 }
             }
 
             if (saved_steps && t + 1 < n_tokens) {
-                float * next_state = saved_steps + state_head_offset + t * state_step_stride;
-                memcpy(next_state, state, state_head_size * sizeof(float));
+                memcpy(saved_steps + state_offset + t * state_step_stride, state, state_head_size * sizeof(float));
             }
         }
     }
 
-    free(v_new_buf);
+    free(buf);
 }
 
 static void ggml_compute_forward_delta_net(
@@ -29666,11 +29807,21 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_MOE_FUSED_UP_GATE:
             {
+#if GGML_USE_IQK_MULMAT
                 ggml_compute_forward_mul_mat_id_up_gate(params, tensor);
+#else
+                // never emitted by the graph builders in this configuration
+                GGML_ABORT("MOE_FUSED_UP_GATE requires a build with GGML_IQK_MUL_MAT");
+#endif
             } break;
         case GGML_OP_FUSED_UP_GATE:
             {
+#if GGML_USE_IQK_MULMAT
                 ggml_compute_forward_mul_mat_up_gate(params, tensor);
+#else
+                // never emitted by the graph builders in this configuration
+                GGML_ABORT("FUSED_UP_GATE requires a build with GGML_IQK_MUL_MAT");
+#endif
             } break;
         case GGML_OP_OUT_PROD:
             {
@@ -29769,7 +29920,8 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_SOFT_MAX:
             {
-                if (fusion && i + 4 < cgraph->n_nodes &&
+    #if GGML_USE_IQK_MULMAT
+            if (fusion && i + 4 < cgraph->n_nodes &&
                     cgraph->nodes[i+1]->op == GGML_OP_RESHAPE  &&
                     cgraph->nodes[i+2]->op == GGML_OP_ARGSORT  &&
                     cgraph->nodes[i+3]->op == GGML_OP_VIEW     &&
@@ -29790,7 +29942,9 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                         cgraph->nodes[i+1]->src[0]->type == GGML_TYPE_F32) {
                     ggml_compute_forward_fused_softmax_small_gemm_f32(params, cgraph->nodes[i+1]);
                     ++i;
-                } else {
+                } else
+#endif
+                {
                     ggml_compute_forward_soft_max(params, tensor);
                 }
             } break;
@@ -29969,9 +30123,13 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_INDEXER_TOPK:
             {
+#if GGML_USE_IQK_MULMAT
                 if (!iqk_indexer_topk(tensor, params->wdata, (barrier_t)ggml_barrier, (void *)params->shared, params->ith, params->nth)) {
                     GGML_ABORT("Fatal error");
                 }
+#else
+                GGML_ABORT("INDEXER_TOPK requires a build with GGML_IQK_MUL_MAT");
+#endif
             } break;
         case GGML_OP_MASK_TOPK:
             {
@@ -32194,7 +32352,9 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                 } break;
             case GGML_OP_INDEXER_TOPK:
                 {
+#if GGML_USE_IQK_MULMAT
                     cur = iqk_idx_topk_work_buffer_size(node, n_tasks);
+#endif
                 } break;
             case GGML_OP_MASK_TO_IDX:
                 {
@@ -35537,6 +35697,14 @@ int ggml_cpu_has_avx(void) {
 
 int ggml_cpu_has_avx_vnni(void) {
 #if defined(__AVXVNNI__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int ggml_cpu_has_iqk(void) {
+#if GGML_USE_IQK_MULMAT
     return 1;
 #else
     return 0;
