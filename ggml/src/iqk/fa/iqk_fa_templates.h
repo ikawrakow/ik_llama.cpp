@@ -1291,6 +1291,134 @@ struct FlashQKV {
         for (int i = 0; i < D/F16::block_size; ++i) F16::store(qkv_cache + F16::block_size*i, vq[i]);
     }
 
+#if defined(__AVX2__) && !defined(__AVX512F__)
+    template <bool is_full, typename VHelper, typename FMS>
+    inline void accumulate_qkv_avx2(int nq1, const VHelper& vh, const FMS& fms) {
+        constexpr int n_step = D/F16::block_size;
+        const int nq = is_full ? q_step : nq1;
+        alignas(64) float vbuf[2 * k_step * F16::block_size];
+        for (int ii = 0; ii < n_step/2; ++ii) {
+            const int i = 2*ii;
+            for (int l = 0; l < k_step; ++l) {
+                __m256 v0, v1;
+                vh.load(l, i, v0, v1);
+                _mm256_store_ps(vbuf + (2*l + 0)*8, v0);
+                _mm256_store_ps(vbuf + (2*l + 1)*8, v1);
+            }
+            int j = 0;
+            for (; j + 3 < nq; j += 4) {
+                float * r0 = qkv_cache + D*(j + 0) + 8*i;
+                float * r1 = qkv_cache + D*(j + 1) + 8*i;
+                float * r2 = qkv_cache + D*(j + 2) + 8*i;
+                float * r3 = qkv_cache + D*(j + 3) + 8*i;
+                __m256 s00 = _mm256_loadu_ps(r0 + 0), s01 = _mm256_loadu_ps(r0 + 8);
+                __m256 s10 = _mm256_loadu_ps(r1 + 0), s11 = _mm256_loadu_ps(r1 + 8);
+                __m256 s20 = _mm256_loadu_ps(r2 + 0), s21 = _mm256_loadu_ps(r2 + 8);
+                __m256 s30 = _mm256_loadu_ps(r3 + 0), s31 = _mm256_loadu_ps(r3 + 8);
+                const float * c0 = fms.cache + k_step*(j + 0);
+                const float * c1 = fms.cache + k_step*(j + 1);
+                const float * c2 = fms.cache + k_step*(j + 2);
+                const float * c3 = fms.cache + k_step*(j + 3);
+                for (int l = 0; l < k_step; ++l) {
+                    const __m256 v0 = _mm256_load_ps(vbuf + (2*l + 0)*8);
+                    const __m256 v1 = _mm256_load_ps(vbuf + (2*l + 1)*8);
+                    const __m256 w0 = _mm256_broadcast_ss(c0 + l);
+                    const __m256 w1 = _mm256_broadcast_ss(c1 + l);
+                    s00 = _mm256_fmadd_ps(v0, w0, s00);
+                    s01 = _mm256_fmadd_ps(v1, w0, s01);
+                    s10 = _mm256_fmadd_ps(v0, w1, s10);
+                    s11 = _mm256_fmadd_ps(v1, w1, s11);
+                    const __m256 w2 = _mm256_broadcast_ss(c2 + l);
+                    const __m256 w3 = _mm256_broadcast_ss(c3 + l);
+                    s20 = _mm256_fmadd_ps(v0, w2, s20);
+                    s21 = _mm256_fmadd_ps(v1, w2, s21);
+                    s30 = _mm256_fmadd_ps(v0, w3, s30);
+                    s31 = _mm256_fmadd_ps(v1, w3, s31);
+                }
+                _mm256_storeu_ps(r0 + 0, s00); _mm256_storeu_ps(r0 + 8, s01);
+                _mm256_storeu_ps(r1 + 0, s10); _mm256_storeu_ps(r1 + 8, s11);
+                _mm256_storeu_ps(r2 + 0, s20); _mm256_storeu_ps(r2 + 8, s21);
+                _mm256_storeu_ps(r3 + 0, s30); _mm256_storeu_ps(r3 + 8, s31);
+            }
+            if (!is_full || (q_step % 4) != 0) {
+                for (; j + 1 < nq; j += 2) {
+                    float * r0 = qkv_cache + D*(j + 0) + 8*i;
+                    float * r1 = qkv_cache + D*(j + 1) + 8*i;
+                    __m256 s00 = _mm256_loadu_ps(r0 + 0), s01 = _mm256_loadu_ps(r0 + 8);
+                    __m256 s10 = _mm256_loadu_ps(r1 + 0), s11 = _mm256_loadu_ps(r1 + 8);
+                    const float * c0 = fms.cache + k_step*(j + 0);
+                    const float * c1 = fms.cache + k_step*(j + 1);
+                    for (int l = 0; l < k_step; ++l) {
+                        const __m256 v0 = _mm256_load_ps(vbuf + (2*l + 0)*8);
+                        const __m256 v1 = _mm256_load_ps(vbuf + (2*l + 1)*8);
+                        const __m256 w0 = _mm256_broadcast_ss(c0 + l);
+                        const __m256 w1 = _mm256_broadcast_ss(c1 + l);
+                        s00 = _mm256_fmadd_ps(v0, w0, s00);
+                        s01 = _mm256_fmadd_ps(v1, w0, s01);
+                        s10 = _mm256_fmadd_ps(v0, w1, s10);
+                        s11 = _mm256_fmadd_ps(v1, w1, s11);
+                    }
+                    _mm256_storeu_ps(r0 + 0, s00); _mm256_storeu_ps(r0 + 8, s01);
+                    _mm256_storeu_ps(r1 + 0, s10); _mm256_storeu_ps(r1 + 8, s11);
+                }
+                if (j < nq) {
+                    float * r0 = qkv_cache + D*j + 8*i;
+                    __m256 s00 = _mm256_loadu_ps(r0 + 0), s01 = _mm256_loadu_ps(r0 + 8);
+                    const float * c0 = fms.cache + k_step*j;
+                    for (int l = 0; l < k_step; ++l) {
+                        const __m256 v0 = _mm256_load_ps(vbuf + (2*l + 0)*8);
+                        const __m256 v1 = _mm256_load_ps(vbuf + (2*l + 1)*8);
+                        const __m256 w0 = _mm256_broadcast_ss(c0 + l);
+                        s00 = _mm256_fmadd_ps(v0, w0, s00);
+                        s01 = _mm256_fmadd_ps(v1, w0, s01);
+                    }
+                    _mm256_storeu_ps(r0 + 0, s00); _mm256_storeu_ps(r0 + 8, s01);
+                }
+            }
+        }
+        if constexpr (2*(n_step/2) < n_step) {
+            static_assert(std::is_same_v<VHelper, HelperF16>);
+            constexpr int last = n_step - 1;
+            for (int l = 0; l < k_step; ++l) {
+                _mm256_store_ps(vbuf + l*8, vh.load(l, last));
+            }
+            int j = 0;
+            for (; j + 3 < nq; j += 4) {
+                float * r0 = qkv_cache + D*(j + 0) + 8*last;
+                float * r1 = qkv_cache + D*(j + 1) + 8*last;
+                float * r2 = qkv_cache + D*(j + 2) + 8*last;
+                float * r3 = qkv_cache + D*(j + 3) + 8*last;
+                __m256 s0 = _mm256_loadu_ps(r0), s1 = _mm256_loadu_ps(r1);
+                __m256 s2 = _mm256_loadu_ps(r2), s3 = _mm256_loadu_ps(r3);
+                const float * c0 = fms.cache + k_step*(j + 0);
+                const float * c1 = fms.cache + k_step*(j + 1);
+                const float * c2 = fms.cache + k_step*(j + 2);
+                const float * c3 = fms.cache + k_step*(j + 3);
+                for (int l = 0; l < k_step; ++l) {
+                    const __m256 v0 = _mm256_load_ps(vbuf + l*8);
+                    s0 = _mm256_fmadd_ps(v0, _mm256_broadcast_ss(c0 + l), s0);
+                    s1 = _mm256_fmadd_ps(v0, _mm256_broadcast_ss(c1 + l), s1);
+                    s2 = _mm256_fmadd_ps(v0, _mm256_broadcast_ss(c2 + l), s2);
+                    s3 = _mm256_fmadd_ps(v0, _mm256_broadcast_ss(c3 + l), s3);
+                }
+                _mm256_storeu_ps(r0, s0); _mm256_storeu_ps(r1, s1);
+                _mm256_storeu_ps(r2, s2); _mm256_storeu_ps(r3, s3);
+            }
+            if (!is_full || (q_step % 4) != 0) {
+                for (; j < nq; ++j) {
+                    float * r0 = qkv_cache + D*j + 8*last;
+                    __m256 s0 = _mm256_loadu_ps(r0);
+                    const float * c0 = fms.cache + k_step*j;
+                    for (int l = 0; l < k_step; ++l) {
+                        s0 = _mm256_fmadd_ps(_mm256_load_ps(vbuf + l*8), _mm256_broadcast_ss(c0 + l), s0);
+                    }
+                    _mm256_storeu_ps(r0, s0);
+                }
+            }
+        }
+    }
+#endif
+
     // This fails for head sizes of 80 and 112 as D/16 is odd, so we cannot do steps of 2
     // Hence, for now, we will not handle head sizes of 80 and 112
     template <typename VHelper, typename FMS>
@@ -1313,6 +1441,10 @@ struct FlashQKV {
                 }
             }
         }
+#if defined(__AVX2__) && !defined(__AVX512F__)
+        accumulate_qkv_avx2<true>(q_step, vh, fms);
+        return;
+#endif
 #ifdef __AVX512F__
         if constexpr (n_step%4 == 0) {
             typename F16::Data v[16];
@@ -1433,6 +1565,10 @@ struct FlashQKV {
                 }
             }
         }
+#if defined(__AVX2__) && !defined(__AVX512F__)
+        accumulate_qkv_avx2<false>(nq1, vh, fms);
+        return;
+#endif
         for (int ii = 0; ii < n_step/2; ++ii) {
             int i = 2*ii;
             for (int l = 0; l < k_step; l += 4) {
