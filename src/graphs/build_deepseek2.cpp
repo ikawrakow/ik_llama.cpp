@@ -526,6 +526,15 @@ ggml_tensor * llm_build_context::build_dsa_top_k(ggml_cgraph * gf, int il, ggml_
     // cached_k : {head_size, n_kv} -> {head_size, n_kv, 1}; broadcasts over q's n_ihead dim.
     ggml_tensor * indexer_k_b = ggml_reshape_3d(ctx0, cached_k, head_size, n_kv, 1);
 
+    if (cparams.flash_attn && cparams.fused_idx_topk && !lctx.inp_dsa_sink) {
+        auto topk = ggml_indexer_topk(ctx0, indexer_k_b, indexer_q, indexer_weights, KQ_mask, nullptr,
+                GGML_UNARY_OP_RELU, n_top_k, 0, false, nullptr);
+        if (supports_op(topk)) {
+            ggml_build_forward_expand(gf, topk);
+            return topk;
+        }
+    }
+
     ggml_tensor * indexer_score = KQ_mask;
     if (n_tokens < GGML_KQ_MASK_PAD || KQ_mask->type == GGML_TYPE_F32) {
         indexer_score = ggml_view_2d(ctx0, KQ_mask, n_kv, n_tokens, KQ_mask->nb[1], 0);
