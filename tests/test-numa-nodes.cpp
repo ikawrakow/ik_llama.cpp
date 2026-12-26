@@ -1,8 +1,8 @@
 // --numa shard runs on the nodes this process may use: each shard node is a system node with allowed CPUs, each
 // worker runs on the node whose rows it computes, and memory allocated or bound for shard node k lands on system
 // node ggml_numa_node_id(k). Allowed CPUs are the process's, plus under OpenMP binding those of every OpenMP place.
-// On a system with more nodes, run it restricted to two of them (e.g. numactl --cpunodebind=2,3). Needs exactly
-// two nodes with allowed CPUs; skips otherwise.
+// Needs two or more nodes with allowed CPUs; skips otherwise. Restrict it to some nodes to test fewer (e.g.
+// numactl --cpunodebind=2,3).
 
 #undef NDEBUG
 #include "ggml.h"
@@ -102,27 +102,31 @@ int main() {
     ggml_numa_init(GGML_NUMA_STRATEGY_SHARD);
     const std::vector<int> node_of = cpu_nodes();
     const std::vector<int> allowed = nodes_with_allowed_cpus(node_of);
-    if (allowed.size() != 2) {
-        printf("test-numa-nodes: skipped, needs exactly two NUMA nodes with allowed CPUs (found %zu)\n", allowed.size());
+    if (allowed.size() < 2) {
+        printf("test-numa-nodes: skipped, needs two or more NUMA nodes with allowed CPUs (found %zu)\n", allowed.size());
         return 77;
     }
     if (!ggml_numa_shard_active()) {
-        fprintf(stderr, "test-numa-nodes: two nodes with allowed CPUs, but shard found %d\n", ggml_numa_node_count());
+        fprintf(stderr, "test-numa-nodes: %zu nodes with allowed CPUs, but shard found %d\n", allowed.size(),
+                ggml_numa_node_count());
         return 1;
     }
 
-    const int id0 = ggml_numa_node_id(0);
-    const int id1 = ggml_numa_node_id(1);
-    printf("test-numa-nodes: shard nodes 0 and 1 are system nodes %d and %d\n", id0, id1);
-    assert(ggml_numa_node_count() == 2 && id0 < id1);
-    for (int id : {id0, id1}) {
+    // shard nodes: allowed nodes, in ascending order of system node id
+    const int n = ggml_numa_node_count();
+    printf("test-numa-nodes: %d shard nodes, system nodes", n);
+    for (int k = 0; k < n; ++k) {
+        const int id = ggml_numa_node_id(k);
+        printf(" %d", id);
         bool found = false;
-        for (int n : allowed) found |= n == id;
-        assert(found);
+        for (int a : allowed) found |= a == id;
+        assert(found && (k == 0 || ggml_numa_node_id(k - 1) < id));
     }
+    printf("\n");
+    assert(n <= (int) allowed.size());
 
     // each worker of a graph runs on the system node of the rows it computes
-    const int nth = 4;
+    const int nth = 2*n;
     std::vector<int> cpu(nth, -1);
     struct ggml_context * ctx = ggml_init({(size_t) 1 << 20, nullptr, false});
     assert(ctx);
@@ -143,15 +147,15 @@ int main() {
     }
 
     const size_t size = (size_t) 8 << 20;
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < n; ++k) {
         // allocated on shard node k
         char * p = (char *) ggml_numa_alloc(size, k);
         assert(p);
         memset(p, 1, size);
         assert(pages_on(p, size, ggml_numa_node_id(k)));
-        // moved to the other shard node
-        assert(ggml_numa_bind(p, size, 1 - k));
-        assert(pages_on(p, size, ggml_numa_node_id(1 - k)));
+        // moved to the next shard node
+        assert(ggml_numa_bind(p, size, (k + 1) % n));
+        assert(pages_on(p, size, ggml_numa_node_id((k + 1) % n)));
         ggml_numa_free(p, size);
     }
 

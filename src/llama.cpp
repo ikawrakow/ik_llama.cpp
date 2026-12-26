@@ -5943,6 +5943,13 @@ static bool llm_load_tensors(
                 ++ntensor;
             }
             if (ntensor > 0) {
+#if defined(__linux__) && defined(GGML_NUMA_SHARD) && defined(GGML_USE_CUDA)
+                if (ggml_numa_shard_active() && buft == ggml_backend_cuda_host_buffer_type()) {
+                    const bool pin = !dry_run && n_gpu_layers > 0 &&
+                            !getenv("GGML_CUDA_NO_PINNED") && !getenv("GGML_CUDA_NO_PINNED_WEIGHTS");
+                    buft = pin ? ggml_backend_cuda_host_buffer_type_deferred() : ggml_backend_cpu_buffer_type();
+                }
+#endif
                 ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
                 if (buf == nullptr) {
                     LLAMA_LOG_ERROR("Failed to allocate buffer type %s\n", ggml_backend_buft_name(buft));
@@ -6073,8 +6080,7 @@ static bool llm_load_tensors(
     }
 
 #ifdef GGML_NUMA_SHARD
-    // Plan plain CPU buffers together; other host backends retain their own placement.
-    // Reading faults pages in, so shard must establish the policy before loading.
+    // Bind weight pages before CUDA registration or loading can fault them in.
     if (!dry_run && ggml_numa_shard_active()) {
         if (!llama_numa_prepare_weight_load(model)) {
             throw std::runtime_error("NUMA shard: weight placement before loading failed");
@@ -6305,12 +6311,12 @@ static bool llm_load_tensors(
 static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
     try {
 #ifdef GGML_NUMA_SHARD
-        // --numa shard copies the weights from owned (non-mmap) buffers after repacking
+        // Direct NUMA placement needs anonymous weight pages.
         if (params.use_mmap && ggml_numa_shard_active()) {
             LLAMA_LOG_INFO("%s: NUMA shard: using --no-mmap\n", __func__);
             params.use_mmap = false;
         }
-        // the node copies that replace the sharded weights are not locked
+        // The node 1 replica of unsharded weights is not locked.
         if (params.use_mlock && ggml_numa_shard_active()) {
             LLAMA_LOG_ERROR("%s: NUMA shard: --mlock is not supported\n", __func__);
             return -1;
@@ -10525,7 +10531,7 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
     }
     if (!needs_repack) return;
 #ifdef GGML_NUMA_SHARD
-    if (ggml_numa_shard_active() && !model.numa_copy_bufs.empty()) {
+    if (ggml_numa_shard_active() && model.numa_weights_placed) {
         GGML_ABORT("--numa shard: up/gate expert repacking requested after the weights were sharded; "
                    "create a single context per model");
     }

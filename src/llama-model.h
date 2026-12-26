@@ -754,18 +754,10 @@ struct llama_model {
     std::vector<ggml_backend_buffer_t> bufs;
 
 #ifdef GGML_NUMA_SHARD
-    // --numa shard: per-node copies of each host weight buffer. node_base[0] is the original buffer (tensors copied
-    // in full), node_base[1] node 1's copy; shard0 is node 0's copy of its own rows of the sharded weights.
-    struct numa_copy_buffer {
-        ggml_backend_buffer_t buf;
-        size_t size;
-        std::vector<void *> node_base;
-        void * shard0 = nullptr;
-    };
-    mutable std::vector<numa_copy_buffer> numa_copy_bufs;
-    // --numa shard: released, inaccessible ranges of the original weight buffers (restored before freeing)
-    mutable std::vector<std::pair<void *, size_t>> numa_shard_protected;
-
+    // Only unsharded weights need a replica on node 1.
+    mutable void * numa_weight_copy = nullptr;
+    mutable size_t numa_weight_copy_size = 0;
+    mutable bool numa_weights_placed = false;
 #endif
     // model memory mapped files
     llama_mmaps mappings;

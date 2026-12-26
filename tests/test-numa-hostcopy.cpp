@@ -1,7 +1,7 @@
 // --numa shard: ggml_parallel_host_copy splits every range between the nodes' threads. OpenMP can give
 // a smaller team than asked, down to one worker in a serialized nested region; the copy must still be
 // complete. Also checks odd teams, odd lengths and several ranges, and that nothing outside them is written.
-// Needs two NUMA nodes; skips otherwise.
+// Needs two or more NUMA nodes; skips otherwise.
 
 #undef NDEBUG
 #include "ggml.h"
@@ -64,17 +64,19 @@ int main() {
     ggml_free(ggml_init({0, nullptr, false}));
     ggml_numa_init(GGML_NUMA_STRATEGY_SHARD);
     if (!ggml_numa_shard_active()) {
-        printf("test-numa-hostcopy: skipped, needs two NUMA nodes\n");
+        printf("test-numa-hostcopy: skipped, needs two or more NUMA nodes\n");
         return 77;
     }
 
     const std::vector<size_t> lens = { 1, 3, 4097, ((size_t) 1 << 20) + 5 };
 
-    // full teams, even and odd
-    run_graph(4);
-    assert(copy_ok(lens));
-    run_graph(3);
-    assert(copy_ok(lens));
+    // teams of one and two workers per node, an uneven split over every node, and fewer workers than nodes
+    const int n = ggml_numa_node_count();
+    for (int nt : {n, 2*n, 2*n + 1, n - 1}) {
+        if (nt < 2) continue;
+        run_graph(nt);
+        assert(copy_ok(lens));
+    }
 
     // one worker: a nested region is serialized when only one level may be active
     omp_set_max_active_levels(1);
