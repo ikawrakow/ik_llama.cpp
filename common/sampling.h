@@ -274,7 +274,6 @@ struct common_sampler {
 
     std::vector<float>* server_biases;
 
-    // scratch of llama_sampling_sample_from_logits
     std::vector<std::pair<float, int>>         fast_top;
     std::vector<llama_token_data>              fast_pen;
     std::vector<std::pair<llama_token, float>> fast_saved;

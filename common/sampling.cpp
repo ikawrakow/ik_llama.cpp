@@ -626,9 +626,7 @@ static void sampling_grammar_apply_top_k(
     }
 }
 
-// Two more cases that read only the logit row; server biases, grammar, guidance and token probabilities need all candidates:
-//   temp == 0 with repetition penalties: they change only the window tokens;
-//   temp > 0 with a leading top_k: the rest of the chain sees only the top-k entries.
+// temp == 0 with repetition penalties, or temp > 0 with a leading top_k: the logit row is enough
 static bool llama_sampling_from_logits(
                   const struct common_sampler * ctx_sampling,
                   const struct llama_context * ctx_cfg,
@@ -650,7 +648,6 @@ static bool llama_sampling_from_logits(
 }
 
 #if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
-// bit mask of the elements of x[0..8) that are > thr
 __attribute__((target("avx2")))
 static int sampling_gt_mask_avx2(const float * x, float thr) {
     return _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(x), _mm256_set1_ps(thr), _CMP_GT_OQ));
@@ -674,14 +671,13 @@ static int sampling_count_ge_avx2(const float *, int, float) { return 0; }
 static const bool sampling_has_avx2 = false;
 #endif
 
-// The k largest logits in descending order; false if the set or its order is not unique (equal
-// values inside the set or at its boundary) or its smallest value is not finite
+// The k largest logits in descending order; false if equal values make the set or its order ambiguous
 static bool sampling_top_k_from_logits(const float * x, int n, int k, std::vector<std::pair<float, int>> & heap) {
     heap.clear();
     if (k <= 0 || k >= n) {
         return false;
     }
-    auto cmp = [](const std::pair<float, int> & a, const std::pair<float, int> & b) { return a.first > b.first; }; // min-heap
+    auto cmp = [](const std::pair<float, int> & a, const std::pair<float, int> & b) { return a.first > b.first; };
     for (int i = 0; i < k; ++i) {
         heap.push_back({ x[i], i });
     }
@@ -709,7 +705,7 @@ static bool sampling_top_k_from_logits(const float * x, int n, int k, std::vecto
     for (; i < n; ++i) {
         offer(i);
     }
-    std::sort(heap.begin(), heap.end(), cmp); // descending
+    std::sort(heap.begin(), heap.end(), cmp);
     for (int j = 1; j < k; ++j) {
         if (!(heap[j - 1].first > heap[j].first)) {
             return false;
@@ -730,9 +726,7 @@ static bool sampling_top_k_from_logits(const float * x, int n, int k, std::vecto
     return cnt == k;
 }
 
-// Repetition penalties of llama_sampling_prepare_impl() on the window tokens, written into the logit
-// row; the original values go to `saved` (restore in reverse order). The newline token keeps its
-// logit when penalize_nl is off.
+// Penalizes the window tokens in the logit row; `saved` gets the original values, to restore in reverse order
 static void sampling_penalize_logits(struct common_sampler * ctx_sampling, struct llama_context * ctx_main,
         float * logits, int n_vocab, std::vector<std::pair<llama_token, float>> & saved) {
     const common_params_sampling & params = ctx_sampling->params;
@@ -757,7 +751,7 @@ static void sampling_penalize_logits(struct common_sampler * ctx_sampling, struc
     llama_sample_repetition_penalties(ctx_main, &pen_p, last_tokens, n_used,
             params.penalty_repeat, params.penalty_freq, params.penalty_present);
     const llama_token nl_token = params.penalize_nl ? LLAMA_TOKEN_NULL : llama_token_nl(llama_get_model(ctx_main));
-    for (const auto & td : pen) { // a repeated token has one entry per occurrence, all with the same value
+    for (const auto & td : pen) {
         if (td.id != nl_token) {
             saved.push_back({ td.id, logits[td.id] });
             logits[td.id] = td.logit;
@@ -765,8 +759,7 @@ static void sampling_penalize_logits(struct common_sampler * ctx_sampling, struc
     }
 }
 
-// The cases of llama_sampling_from_logits(). Returns false, with the logit row as it was, if equal logits make the
-// top-k set or its order ambiguous.
+// Returns false, with the logit row as it was, if the full path has to run
 static bool llama_sampling_sample_from_logits(
                   struct common_sampler * ctx_sampling,
                   struct llama_context * ctx_main,
@@ -777,8 +770,7 @@ static bool llama_sampling_sample_from_logits(
     const int n_vocab = llama_n_vocab(llama_get_model(ctx_main));
     float * logits = llama_get_logits_ith(ctx_main, idx);
 
-    // the logit bias stays in the row, as llama_sampling_prepare_impl() leaves it; the penalties
-    // are restored. Both are undone exactly if the full path has to run instead.
+    // the logit bias stays in the row, as in llama_sampling_prepare_impl()
     auto & saved = ctx_sampling->fast_saved;
     saved.clear();
     for (auto it = params.logit_bias.begin(); it != params.logit_bias.end(); it++) {
