@@ -477,6 +477,14 @@ bool llama_update_dflash_kv_cache(llama_context & lctx) {
         lctx.dflash.kv.cache_compute_meta.resize(meta_size);
     }
 
+    // Building the K/V update graph for all cross_ctx rows at once needs a compute buffer of
+    // ~cross_ctx * width floats (e.g. 524k x 12288 -> >25 GB), which fails to allocate at large
+    // contexts ("failed to initialize DFlash K/V scheduler"). DSV4 drafts scatter rows through an
+    // index list, so the update can be processed in fixed-size chunks instead.
+    const int32_t kv_chunk_rows = lctx.model.hparams.dflash_dsv4
+            ? std::min<int32_t>(cross_ctx, std::max<int32_t>(512, (int32_t) lctx.cparams.n_ubatch))
+            : cross_ctx;
+
     if (lctx.dflash.kv.cache_sched == nullptr || lctx.dflash.kv.cache_reserved_rows != cross_ctx) {
         std::vector<ggml_backend_buffer_type_t> backend_buft;
         backend_buft.reserve(lctx.backends.size());
@@ -495,7 +503,7 @@ bool llama_update_dflash_kv_cache(llama_context & lctx) {
         }
 
         const int32_t saved_update_rows = lctx.dflash.kv.cache_update_rows;
-        lctx.dflash.kv.cache_update_rows = cross_ctx;
+        lctx.dflash.kv.cache_update_rows = kv_chunk_rows;
         ggml_cgraph * gf_reserve = llm_build_context::llama_build_graph_dflash_kv_cache(lctx);
         lctx.dflash.kv.cache_update_rows = saved_update_rows;
         if (gf_reserve == nullptr) {
@@ -531,11 +539,15 @@ bool llama_update_dflash_kv_cache(llama_context & lctx) {
             llama_reset_dflash_kv_cache_state(&lctx);
         }
 
+      for (int32_t chunk_off = 0; chunk_off < update_rows; chunk_off += kv_chunk_rows) {
+        const int32_t chunk_rows = std::min<int32_t>(kv_chunk_rows, update_rows - chunk_off);
+        const float *     chunk_src = update_src + (size_t) chunk_off * (size_t) width;
+        const llama_pos * chunk_pos = update_pos + chunk_off;
         const int32_t cache_write_start = lctx.dflash.kv.cache_write_pos;
-        lctx.dflash.kv.cache_update_rows = update_rows;
+        lctx.dflash.kv.cache_update_rows = chunk_rows;
         ggml_cgraph * gf_kv = nullptr;
         const bool can_reuse_kv_graph = lctx.dflash.kv.cache_graph != nullptr &&
-                lctx.dflash.kv.cache_graph_rows == update_rows &&
+                lctx.dflash.kv.cache_graph_rows == chunk_rows &&
                 (lctx.model.hparams.dflash_dsv4 ||
                  lctx.dflash.kv.cache_graph_write_pos == lctx.dflash.kv.cache_write_pos);
         if (can_reuse_kv_graph) {
@@ -560,27 +572,27 @@ bool llama_update_dflash_kv_cache(llama_context & lctx) {
             }
 
             lctx.dflash.kv.cache_graph = gf_kv;
-            lctx.dflash.kv.cache_graph_rows = update_rows;
+            lctx.dflash.kv.cache_graph_rows = chunk_rows;
             lctx.dflash.kv.cache_graph_write_pos = lctx.dflash.kv.cache_write_pos;
         }
 
         ggml_backend_t kv_feature_backend = llama_backend_for_tensor(lctx, lctx.dflash.kv.cache_input_target_features);
         if (kv_feature_backend != nullptr) {
-            ggml_backend_tensor_set_async(kv_feature_backend, lctx.dflash.kv.cache_input_target_features, update_src, 0, ggml_nbytes(lctx.dflash.kv.cache_input_target_features));
+            ggml_backend_tensor_set_async(kv_feature_backend, lctx.dflash.kv.cache_input_target_features, chunk_src, 0, ggml_nbytes(lctx.dflash.kv.cache_input_target_features));
         } else {
-            ggml_backend_tensor_set(lctx.dflash.kv.cache_input_target_features, update_src, 0, ggml_nbytes(lctx.dflash.kv.cache_input_target_features));
+            ggml_backend_tensor_set(lctx.dflash.kv.cache_input_target_features, chunk_src, 0, ggml_nbytes(lctx.dflash.kv.cache_input_target_features));
         }
 
         ggml_backend_t kv_pos_backend = llama_backend_for_tensor(lctx, lctx.dflash.kv.cache_input_pos_ctx);
         if (kv_pos_backend != nullptr) {
-            ggml_backend_tensor_set_async(kv_pos_backend, lctx.dflash.kv.cache_input_pos_ctx, update_pos, 0, ggml_nbytes(lctx.dflash.kv.cache_input_pos_ctx));
+            ggml_backend_tensor_set_async(kv_pos_backend, lctx.dflash.kv.cache_input_pos_ctx, chunk_pos, 0, ggml_nbytes(lctx.dflash.kv.cache_input_pos_ctx));
         } else {
-            ggml_backend_tensor_set(lctx.dflash.kv.cache_input_pos_ctx, update_pos, 0, ggml_nbytes(lctx.dflash.kv.cache_input_pos_ctx));
+            ggml_backend_tensor_set(lctx.dflash.kv.cache_input_pos_ctx, chunk_pos, 0, ggml_nbytes(lctx.dflash.kv.cache_input_pos_ctx));
         }
         std::vector<int32_t> update_rows_idx;
         if (lctx.model.hparams.dflash_dsv4) {
-            update_rows_idx.resize((size_t) update_rows);
-            for (int32_t i = 0; i < update_rows; ++i) {
+            update_rows_idx.resize((size_t) chunk_rows);
+            for (int32_t i = 0; i < chunk_rows; ++i) {
                 update_rows_idx[(size_t) i] = (cache_write_start + i) % cross_ctx;
             }
             ggml_backend_t kv_rows_backend = llama_backend_for_tensor(lctx, lctx.dflash.kv.cache_input_rows);
@@ -609,14 +621,15 @@ bool llama_update_dflash_kv_cache(llama_context & lctx) {
         if ((int32_t) lctx.dflash.kv.cache_slot_valid.size() != cross_ctx) {
             lctx.dflash.kv.cache_slot_valid.assign((size_t) cross_ctx, 0);
         }
-        for (int32_t i = 0; i < update_rows; ++i) {
+        for (int32_t i = 0; i < chunk_rows; ++i) {
             const int32_t slot = (cache_write_start + i) % cross_ctx;
-            lctx.dflash.kv.cache_pos[(size_t) slot] = update_pos[i];
+            lctx.dflash.kv.cache_pos[(size_t) slot] = chunk_pos[i];
             lctx.dflash.kv.cache_slot_valid[(size_t) slot] = 1;
         }
 
-        lctx.dflash.kv.cache_n_filled = std::min(cross_ctx, lctx.dflash.kv.cache_n_filled + update_rows);
-        lctx.dflash.kv.cache_write_pos = (lctx.dflash.kv.cache_write_pos + update_rows) % cross_ctx;
+        lctx.dflash.kv.cache_n_filled = std::min(cross_ctx, lctx.dflash.kv.cache_n_filled + chunk_rows);
+        lctx.dflash.kv.cache_write_pos = (lctx.dflash.kv.cache_write_pos + chunk_rows) % cross_ctx;
+      }
         lctx.dflash.kv.cache_applied_window_version = lctx.dflash.target.version;
         lctx.dflash.kv.cache_valid = true;
         lctx.dflash.kv.cache_view_n_filled = lctx.dflash.kv.cache_n_filled;
