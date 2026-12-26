@@ -7542,11 +7542,17 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             }
 
-            auto noalibi_f16 = [&mask_kv_self, &hparams, n_kv, n_swa_eff, data_f16, data_swa_f16] (int j, llama_pos pos, llama_seq_id seq_id, int first, int last) {
+            auto noalibi_f16 = [&mask_kv_self, &hparams, n_kv, n_swa_eff, data_f16, data_swa_f16]<bool is_single_sequence = false> (int j, llama_pos pos, llama_seq_id seq_id, int first, int last) {
                 ggml_half h_inf  = ggml_fp32_to_fp16(-INFINITY);
                 ggml_half h_zero = ggml_fp32_to_fp16(0.f);
                 for (int i = first; i < last; ++i) {
-                    ggml_half h = !mask_kv_self.cells[i].has_seq_id(seq_id) || mask_kv_self.cells[i].pos > pos ? h_inf : h_zero;
+                    ggml_half h;
+                    if constexpr (is_single_sequence) {
+                        h = mask_kv_self.cells[i].pos < 0 || mask_kv_self.cells[i].pos > pos ? h_inf : h_zero;
+                    } else {
+                        h = !mask_kv_self.cells[i].has_seq_id(seq_id) || mask_kv_self.cells[i].pos > pos ? h_inf : h_zero;
+                    }
+                    //ggml_half h = !mask_kv_self.cells[i].has_seq_id(seq_id) || mask_kv_self.cells[i].pos > pos ? h_inf : h_zero;
                     if (data_f16) data_f16[j*n_kv + i] = h;
                     if (data_swa_f16) {
                         if (h != h_inf) {
@@ -7568,7 +7574,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
 
             if (n_kv >= 1024 && n_tokens >= 32) {
                 int n_thread = std::max(1, int(std::thread::hardware_concurrency()/2));
-                int npt = (n_kv + n_thread - 1)/n_thread;
+                int npt = 256*((n_kv/256 + n_thread - 1)/n_thread);
                 auto compute = [&batch, &mask_kv_self, &hparams, &cparams, &noalibi_f16, n_tokens, n_kv, n_swa_eff, npt, data, data_swa, data_f16, data_swa_f16] (int ith) {
                     int first = ith * npt;
                     int last  = std::min(int(n_kv), first + npt);
@@ -7578,7 +7584,11 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                         const llama_seq_id seq_id = batch.seq_id[j][0];
 
                         if (!hparams.use_alibi && cparams.flash_attn) {
-                            noalibi_f16(j, pos, seq_id, first, last);
+                            if (cparams.n_seq_max == 1) {
+                                noalibi_f16.template operator()<true>(j, pos, seq_id, first, last);
+                            } else {
+                                noalibi_f16(j, pos, seq_id, first, last);
+                            }
                             continue;
                         }
 
@@ -7704,7 +7714,11 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     const llama_seq_id seq_id = batch.seq_id[j][0];
 
                     if (!hparams.use_alibi && cparams.flash_attn) {
-                        noalibi_f16(j, pos, seq_id, 0, n_kv);
+                        if (cparams.n_seq_max == 1) {
+                            noalibi_f16.template operator()<true>(j, pos, seq_id, 0, n_kv);
+                        } else {
+                            noalibi_f16(j, pos, seq_id, 0, n_kv);
+                        }
                         continue;
                     }
 
