@@ -880,6 +880,16 @@ static __global__ void k_copy_up_gate_tg(const data_t * __restrict__ src_up, con
     }
 }
 
+static const char * get_cuda_registered_mem_device_ptr(const void * ptr) {
+    cudaPointerAttributes attributes;
+    cudaError_t err = cudaPointerGetAttributes(&attributes, ptr);
+    CUDA_CHECK(cudaGetLastError());
+    if (err == cudaSuccess && attributes.type == cudaMemoryTypeHost) {
+        return (const char *)attributes.devicePointer;
+    }
+    return nullptr;
+}
+
 static void copy_up_and_gate_experts(const ggml_tensor * up, const ggml_tensor * gate, const int32_t * expert_bounds,
         char * dst_up, char * dst_gate, cudaStream_t stream, int n_ids = 0) {
     constexpr int k_block_size = 256;
@@ -887,26 +897,29 @@ static void copy_up_and_gate_experts(const ggml_tensor * up, const ggml_tensor *
     GGML_ASSERT(up->ne[2] == gate->ne[2]);
     GGML_ASSERT(up->nb[2] % sizeof(uint32_t) == 0);
     GGML_ASSERT(gate->nb[2] % sizeof(uint32_t) == 0);
-    auto src_u_ptr = (uintptr_t)up->data;
-    auto src_g_ptr = (uintptr_t)gate->data;
+    auto src_up = get_cuda_registered_mem_device_ptr(up->data);
+    auto src_gate = get_cuda_registered_mem_device_ptr(gate->data);
+    GGML_ASSERT(src_up && src_gate);
+    auto src_u_ptr = (uintptr_t)src_up;
+    auto src_g_ptr = (uintptr_t)src_gate;
     auto dst_u_ptr = (uintptr_t)dst_up;
     auto dst_g_ptr = (uintptr_t)dst_gate;
     if (auto ts = sizeof(uint4); up->nb[2] % ts == 0 && gate->nb[2] % ts == 0 &&
             src_u_ptr % ts == 0 && src_g_ptr % ts == 0 && dst_u_ptr % ts == 0 && dst_g_ptr % ts == 0) {
         if (n_ids > 0) {
-            k_copy_up_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint4 *)up->data, (const uint4 *)gate->data,
+            k_copy_up_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint4 *)src_up, (const uint4 *)src_gate,
                     up->nb[2]/ts, gate->nb[2]/ts, expert_bounds, (uint4 *)dst_up, (uint4 *)dst_gate, n_ids, up->ne[2]);
         } else {
-            k_copy_up_gate<<<up->ne[2], k_block_size, 0, stream>>>((const uint4 *)up->data, (const uint4 *)gate->data,
+            k_copy_up_gate<<<up->ne[2], k_block_size, 0, stream>>>((const uint4 *)src_up, (const uint4 *)src_gate,
                     up->nb[2]/ts, gate->nb[2]/ts, expert_bounds, (uint4 *)dst_up, (uint4 *)dst_gate);
         }
     } else {
         ts = sizeof(uint32_t);
         if (n_ids > 0) {
-            k_copy_up_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint32_t *)up->data, (const uint32_t *)gate->data,
+            k_copy_up_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint32_t *)src_up, (const uint32_t *)src_gate,
                     up->nb[2]/ts, gate->nb[2]/ts, expert_bounds, (uint32_t *)dst_up, (uint32_t *)dst_gate, n_ids, up->ne[2]);
         } else {
-            k_copy_up_gate<<<up->ne[2], k_block_size, 0, stream>>>((const uint32_t *)up->data, (const uint32_t *)gate->data,
+            k_copy_up_gate<<<up->ne[2], k_block_size, 0, stream>>>((const uint32_t *)src_up, (const uint32_t *)src_gate,
                     up->nb[2]/ts, gate->nb[2]/ts, expert_bounds, (uint32_t *)dst_up, (uint32_t *)dst_gate);
         }
     }
@@ -916,20 +929,22 @@ static void copy_up_or_gate_experts(const ggml_tensor * src, const int32_t * exp
     GGML_ASSERT(src);
     GGML_ASSERT(src->nb[2] % sizeof(uint32_t) == 0);
     constexpr int k_block_size = 256;
-    auto src_ptr = (uintptr_t)src->data;
+    auto src_data = get_cuda_registered_mem_device_ptr(src->data);
+    GGML_ASSERT(src_data);
+    auto src_ptr = (uintptr_t)src_data;
     auto dst_ptr = (uintptr_t)dst;
     if (auto ts = sizeof(uint4); src->nb[2] % ts == 0 && src_ptr % ts == 0 && dst_ptr % ts == 0) {
         if (n_ids > 0) {
-            k_copy_up_or_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint4 *)src->data, src->nb[2]/ts, expert_bounds, (uint4 *)dst, n_ids, src->ne[2]);
+            k_copy_up_or_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint4 *)src_data, src->nb[2]/ts, expert_bounds, (uint4 *)dst, n_ids, src->ne[2]);
         } else {
-            k_copy_up_or_gate<<<src->ne[2], k_block_size, 0, stream>>>((const uint4 *)src->data, src->nb[2]/ts, expert_bounds, (uint4 *)dst);
+            k_copy_up_or_gate<<<src->ne[2], k_block_size, 0, stream>>>((const uint4 *)src_data, src->nb[2]/ts, expert_bounds, (uint4 *)dst);
         }
     } else {
         ts = sizeof(uint32_t);
         if (n_ids > 0) {
-            k_copy_up_or_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint32_t *)src->data, src->nb[2]/ts, expert_bounds, (uint32_t *)dst, n_ids, src->ne[2]);
+            k_copy_up_or_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint32_t *)src_data, src->nb[2]/ts, expert_bounds, (uint32_t *)dst, n_ids, src->ne[2]);
         } else {
-            k_copy_up_or_gate<<<src->ne[2], k_block_size, 0, stream>>>((const uint32_t *)src->data, src->nb[2]/ts, expert_bounds, (uint32_t *)dst);
+            k_copy_up_or_gate<<<src->ne[2], k_block_size, 0, stream>>>((const uint32_t *)src_data, src->nb[2]/ts, expert_bounds, (uint32_t *)dst);
         }
     }
 }
@@ -941,16 +956,6 @@ GGML_CALL static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffe
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemset(ctx->dev_ptr, value, buffer->size));
     CUDA_CHECK(cudaDeviceSynchronize());
-}
-
-static bool is_cuda_registered_host_ptr(const void * ptr) {
-    cudaPointerAttributes attributes;
-    cudaError_t err = cudaPointerGetAttributes(&attributes, ptr);
-    CUDA_CHECK(cudaGetLastError());
-    if (err == cudaSuccess) {
-        return (attributes.type == cudaMemoryTypeHost);
-    }
-    return false;
 }
 
 GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_backend_sched_t sched, ggml_backend_t backend, int n_inputs,
@@ -968,7 +973,7 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
             if ((ptr % 4) != 0 || t->nb[2] % 4 != 0) return false;
             for (int j = 0; j < n_inputs; ++j) {
                 if (input_copies[j] == t) {
-                    if (!is_cuda_registered_host_ptr(inputs[j]->data)) return false;
+                    if (!get_cuda_registered_mem_device_ptr(inputs[j]->data)) return false;
                     ptr = (uintptr_t)inputs[j]->data;
                     if ((ptr % 4) != 0 || inputs[j]->nb[2] %4 != 0 || inputs[j]->nb[2] != t->nb[2]) return false;
                     break;
