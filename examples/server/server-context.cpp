@@ -4825,6 +4825,15 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         {"prompt_tokens", prompt_tokens.detokenize(ctx, true)},
                         });
 
+                    if (params_base.verbose_prompt && !server_verbose) {
+                        LOG_INFO("prompt", {
+                            {"id_slot",         slot.id},
+                            {"id_task",         slot.id_task},
+                            {"n_prompt_tokens", slot.n_prompt_tokens},
+                            {"prompt_tokens", prompt_tokens.detokenize(ctx, true)},
+                            });
+                    }
+
                     // empty prompt passed -> release the slot and send empty response
                     if (prompt_tokens.empty()) {
                         LOG_INFO("empty prompt - releasing slot", {
