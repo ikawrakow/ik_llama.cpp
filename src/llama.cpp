@@ -10813,6 +10813,11 @@ struct llama_context * llama_init_from_model(
     cparams.graph_reuse      = params.graph_reuse;
     cparams.dsa              = params.dsa;
     cparams.fused_idx_topk   = params.fused_idx_topk;
+    if (!ggml_cpu_has_iqk()) {
+        LLAMA_LOG_INFO("%s: no IQK kernels, disabling flash attention and the fused indexer top-k\n", __func__);
+        cparams.flash_attn     = false;
+        cparams.fused_idx_topk = false;
+    }
     cparams.swa_compress     = params.swa_compress;
     cparams.force_experts_offload_device = params.force_experts_offload_device;
     cparams.dsv41_replay_keep = params.dsv41_replay_keep;
