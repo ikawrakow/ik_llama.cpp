@@ -26843,7 +26843,7 @@ static void ggml_compute_forward_delta_net_f32(
     }
 
     iqk_fused_delta_net_fn * kernel = iqk_fused_delta_net;
-#if defined(GGML_NUMA_SHARD) && defined(__AVX512F__)
+#if defined(GGML_NUMA_SHARD) && (defined(__AVX512F__) || defined(__AVX2__))
     if (ggml_numa_shard_active()) {
         kernel = iqk_fused_delta_net_shard;
     }

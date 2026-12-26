@@ -2020,106 +2020,800 @@ void iqk_fused_delta_net_neon_impl(int n_heads, int gqa_ratio, int repeat_type, 
 }
 #endif
 #if defined __AVX2__ && !defined __AVX512F__
-// Prompt processing: split the work over (head, block of kRows state rows) instead of over heads only. The rows
-// of the state are independent, so the result does not change. This gives more tasks than heads when there are
-// many threads, and the kRows x head_dim slice of the state, copied into a contiguous buffer, stays in L1.
+// AVX2 single-token register-resident tile (16 or 32 rows) for partial-head shard slices:
+// Keeps vp/ov/vn in YMM registers with zero stack traffic and 2-instruction vmin/vmax clamping.
+#ifdef GGML_NUMA_SHARD
+template <int head_dim, int kTile>
+static inline void iqk_delta_net_avx2_t1_tile(
+        const float * q_t, const float * k_t, const float * v_t,
+        float beta_val, float decay, float attn_score, float scale,
+        const float * state_in, float * out_t, float * state_out) {
+    static_assert(kTile == 16 || kTile == 32);
+    constexpr int nvec = kTile / 8;
+
+    __m256 vp[nvec], ov[nvec];
+    for (int j = 0; j < nvec; ++j) {
+        vp[j] = _mm256_setzero_ps();
+        ov[j] = _mm256_setzero_ps();
+    }
+    for (int col = 0; col < head_dim; ++col) {
+        const __m256 vk = _mm256_set1_ps(k_t[col]);
+        const __m256 vq = _mm256_set1_ps(q_t[col]);
+        const float * scol = state_in + col * head_dim;
+        for (int j = 0; j < nvec; ++j) {
+            const __m256 s = _mm256_loadu_ps(scol + 8 * j);
+            vp[j] = _mm256_fmadd_ps(s, vk, vp[j]);
+            ov[j] = _mm256_fmadd_ps(s, vq, ov[j]);
+        }
+    }
+
+    const __m256 c1 = _mm256_set1_ps(beta_val);
+    const __m256 c2 = _mm256_set1_ps(beta_val * decay);
+    const __m256 c3 = _mm256_set1_ps(decay * scale);
+    const __m256 c4 = _mm256_set1_ps(attn_score);
+    __m256 vn[nvec];
+    for (int j = 0; j < nvec; ++j) {
+        const __m256 v = _mm256_loadu_ps(v_t + 8 * j);
+        vn[j] = _mm256_sub_ps(_mm256_mul_ps(v, c1), _mm256_mul_ps(vp[j], c2));
+        const __m256 o = _mm256_fmadd_ps(vn[j], c4, _mm256_mul_ps(ov[j], c3));
+        _mm256_storeu_ps(out_t + 8 * j, o);
+    }
+
+    const __m256 vd   = _mm256_set1_ps(decay);
+    const __m256 vmin = _mm256_set1_ps(-1e6f);
+    const __m256 vmax = _mm256_set1_ps( 1e6f);
+    for (int col = 0; col < head_dim; ++col) {
+        const __m256 vk = _mm256_set1_ps(k_t[col]);
+        const float * sin_col  = state_in  + col * head_dim;
+        float       * sout_col = state_out + col * head_dim;
+        for (int j = 0; j < nvec; ++j) {
+            __m256 vs = _mm256_loadu_ps(sin_col + 8 * j);
+            vs = _mm256_fmadd_ps(vn[j], vk, _mm256_mul_ps(vs, vd));
+            vs = _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs));
+            _mm256_storeu_ps(sout_col + 8 * j, vs);
+        }
+    }
+}
+#endif
+
+// AVX2 whole-head single-token 4-column blocked linear streaming kernel:
+// Streams the entire head linearly in 2 passes (preserving DRAM stream prefetching on cold state),
+// cuts L1 vp/ov/vn traffic 4x vs single-column loops, and stays within 11 YMM registers (zero spills).
 template <int head_dim>
-IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
-        size_t vnb1, size_t vnb2, size_t vnb3,
+static inline void iqk_delta_net_avx2_t1_full_head(
+        const float * q_t, const float * k_t, const float * v_t,
+        float beta_val, float decay, float attn_score, float scale,
+        const float * state_in, float * out_t, float * state_out) {
+    static_assert(head_dim % 8 == 0 && head_dim % 4 == 0);
+    alignas(32) float vp[head_dim], ov[head_dim], vn[head_dim];
+
+    // Pass 1: 4-column blocked linear stream (11 YMM live)
+    {
+        const __m256 vk0 = _mm256_set1_ps(k_t[0]);
+        const __m256 vk1 = _mm256_set1_ps(k_t[1]);
+        const __m256 vk2 = _mm256_set1_ps(k_t[2]);
+        const __m256 vk3 = _mm256_set1_ps(k_t[3]);
+        const __m256 vq0 = _mm256_set1_ps(q_t[0]);
+        const __m256 vq1 = _mm256_set1_ps(q_t[1]);
+        const __m256 vq2 = _mm256_set1_ps(q_t[2]);
+        const __m256 vq3 = _mm256_set1_ps(q_t[3]);
+        const float * s0 = state_in + 0 * head_dim;
+        const float * s1 = state_in + 1 * head_dim;
+        const float * s2 = state_in + 2 * head_dim;
+        const float * s3 = state_in + 3 * head_dim;
+        for (int r = 0; r < head_dim; r += 8) {
+            __m256 s   = _mm256_loadu_ps(s0 + r);
+            __m256 avp = _mm256_mul_ps(s, vk0);
+            __m256 aov = _mm256_mul_ps(s, vq0);
+            s = _mm256_loadu_ps(s1 + r); avp = _mm256_fmadd_ps(s, vk1, avp); aov = _mm256_fmadd_ps(s, vq1, aov);
+            s = _mm256_loadu_ps(s2 + r); avp = _mm256_fmadd_ps(s, vk2, avp); aov = _mm256_fmadd_ps(s, vq2, aov);
+            s = _mm256_loadu_ps(s3 + r); avp = _mm256_fmadd_ps(s, vk3, avp); aov = _mm256_fmadd_ps(s, vq3, aov);
+            _mm256_store_ps(vp + r, avp);
+            _mm256_store_ps(ov + r, aov);
+        }
+    }
+    for (int col = 4; col < head_dim; col += 4) {
+        const __m256 vk0 = _mm256_set1_ps(k_t[col + 0]);
+        const __m256 vk1 = _mm256_set1_ps(k_t[col + 1]);
+        const __m256 vk2 = _mm256_set1_ps(k_t[col + 2]);
+        const __m256 vk3 = _mm256_set1_ps(k_t[col + 3]);
+        const __m256 vq0 = _mm256_set1_ps(q_t[col + 0]);
+        const __m256 vq1 = _mm256_set1_ps(q_t[col + 1]);
+        const __m256 vq2 = _mm256_set1_ps(q_t[col + 2]);
+        const __m256 vq3 = _mm256_set1_ps(q_t[col + 3]);
+        const float * s0 = state_in + (col + 0) * head_dim;
+        const float * s1 = state_in + (col + 1) * head_dim;
+        const float * s2 = state_in + (col + 2) * head_dim;
+        const float * s3 = state_in + (col + 3) * head_dim;
+        for (int r = 0; r < head_dim; r += 8) {
+            __m256 avp = _mm256_load_ps(vp + r);
+            __m256 aov = _mm256_load_ps(ov + r);
+            __m256 s;
+            s = _mm256_loadu_ps(s0 + r); avp = _mm256_fmadd_ps(s, vk0, avp); aov = _mm256_fmadd_ps(s, vq0, aov);
+            s = _mm256_loadu_ps(s1 + r); avp = _mm256_fmadd_ps(s, vk1, avp); aov = _mm256_fmadd_ps(s, vq1, aov);
+            s = _mm256_loadu_ps(s2 + r); avp = _mm256_fmadd_ps(s, vk2, avp); aov = _mm256_fmadd_ps(s, vq2, aov);
+            s = _mm256_loadu_ps(s3 + r); avp = _mm256_fmadd_ps(s, vk3, avp); aov = _mm256_fmadd_ps(s, vq3, aov);
+            _mm256_store_ps(vp + r, avp);
+            _mm256_store_ps(ov + r, aov);
+        }
+    }
+
+    const __m256 c1 = _mm256_set1_ps(beta_val);
+    const __m256 c2 = _mm256_set1_ps(beta_val * decay);
+    const __m256 c3 = _mm256_set1_ps(decay * scale);
+    const __m256 c4 = _mm256_set1_ps(attn_score);
+    for (int r = 0; r < head_dim; r += 8) {
+        const __m256 vv   = _mm256_loadu_ps(v_t + r);
+        const __m256 vnew = _mm256_sub_ps(_mm256_mul_ps(vv, c1), _mm256_mul_ps(_mm256_load_ps(vp + r), c2));
+        _mm256_store_ps(vn + r, vnew);
+        _mm256_storeu_ps(out_t + r, _mm256_fmadd_ps(vnew, c4, _mm256_mul_ps(_mm256_load_ps(ov + r), c3)));
+    }
+
+    // Pass 2: 4-column blocked linear stream (9 YMM live, 2-insn vmin/vmax clamp)
+    const __m256 vd   = _mm256_set1_ps(decay);
+    const __m256 vmin = _mm256_set1_ps(-1e6f);
+    const __m256 vmax = _mm256_set1_ps( 1e6f);
+    for (int col = 0; col < head_dim; col += 4) {
+        const __m256 vk0 = _mm256_set1_ps(k_t[col + 0]);
+        const __m256 vk1 = _mm256_set1_ps(k_t[col + 1]);
+        const __m256 vk2 = _mm256_set1_ps(k_t[col + 2]);
+        const __m256 vk3 = _mm256_set1_ps(k_t[col + 3]);
+        const float * in0 = state_in  + (col + 0) * head_dim;
+        const float * in1 = state_in  + (col + 1) * head_dim;
+        const float * in2 = state_in  + (col + 2) * head_dim;
+        const float * in3 = state_in  + (col + 3) * head_dim;
+        float       * o0  = state_out + (col + 0) * head_dim;
+        float       * o1  = state_out + (col + 1) * head_dim;
+        float       * o2  = state_out + (col + 2) * head_dim;
+        float       * o3  = state_out + (col + 3) * head_dim;
+        for (int r = 0; r < head_dim; r += 8) {
+            const __m256 vnew = _mm256_load_ps(vn + r);
+            __m256 vs;
+            vs = _mm256_fmadd_ps(vnew, vk0, _mm256_mul_ps(_mm256_loadu_ps(in0 + r), vd));
+            _mm256_storeu_ps(o0 + r, _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs)));
+            vs = _mm256_fmadd_ps(vnew, vk1, _mm256_mul_ps(_mm256_loadu_ps(in1 + r), vd));
+            _mm256_storeu_ps(o1 + r, _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs)));
+            vs = _mm256_fmadd_ps(vnew, vk2, _mm256_mul_ps(_mm256_loadu_ps(in2 + r), vd));
+            _mm256_storeu_ps(o2 + r, _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs)));
+            vs = _mm256_fmadd_ps(vnew, vk3, _mm256_mul_ps(_mm256_loadu_ps(in3 + r), vd));
+            _mm256_storeu_ps(o3 + r, _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs)));
+        }
+    }
+}
+
+// AVX2 whole-head contiguous streaming path for checkpoint-saving MTP (saved_steps != nullptr):
+// Streams columns linearly without stride gaps (preventing strided RFO misses into saved_steps),
+// blocks 4 columns in Pass 1 / final Pass 2 and 2 columns in the fused Pass 2 + Save + Pass 1 loop
+// so every inner loop stays within 16 YMM registers with zero spills and minimal L1 accumulator traffic.
+template <int head_dim>
+static inline void iqk_delta_net_avx2_full_head_saved(
+        int n_tokens, int n_heads, int head_idx, size_t vnb1, int out_token_stride,
+        const float * q_head, const float * k_head, const float * v_head,
+        const float * g_batch, const float * beta_batch, float scale,
+        const float * state_in, float * out_head, float * state_out,
+        float * saved_head, size_t state_step_stride) {
+    static_assert(head_dim % 8 == 0 && head_dim % 4 == 0);
+    alignas(32) float vp[head_dim], ov[head_dim], vn[head_dim];
+
+    // t = 0 Pass 1: 4-column blocked linear stream (11 YMM live, 4x fewer vp/ov stores)
+    {
+        const float * q0 = q_head;
+        const float * k0 = k_head;
+        for (int col = 0; col < head_dim; col += 4) {
+            const __m256 vk0 = _mm256_set1_ps(k0[col + 0]);
+            const __m256 vk1 = _mm256_set1_ps(k0[col + 1]);
+            const __m256 vk2 = _mm256_set1_ps(k0[col + 2]);
+            const __m256 vk3 = _mm256_set1_ps(k0[col + 3]);
+            const __m256 vq0 = _mm256_set1_ps(q0[col + 0]);
+            const __m256 vq1 = _mm256_set1_ps(q0[col + 1]);
+            const __m256 vq2 = _mm256_set1_ps(q0[col + 2]);
+            const __m256 vq3 = _mm256_set1_ps(q0[col + 3]);
+            const float * s0 = state_in + (col + 0) * head_dim;
+            const float * s1 = state_in + (col + 1) * head_dim;
+            const float * s2 = state_in + (col + 2) * head_dim;
+            const float * s3 = state_in + (col + 3) * head_dim;
+            for (int r = 0; r < head_dim; r += 8) {
+                __m256 avp = (col == 0) ? _mm256_setzero_ps() : _mm256_load_ps(vp + r);
+                __m256 aov = (col == 0) ? _mm256_setzero_ps() : _mm256_load_ps(ov + r);
+                __m256 s;
+                s = _mm256_loadu_ps(s0 + r); avp = _mm256_fmadd_ps(s, vk0, avp); aov = _mm256_fmadd_ps(s, vq0, aov);
+                s = _mm256_loadu_ps(s1 + r); avp = _mm256_fmadd_ps(s, vk1, avp); aov = _mm256_fmadd_ps(s, vq1, aov);
+                s = _mm256_loadu_ps(s2 + r); avp = _mm256_fmadd_ps(s, vk2, avp); aov = _mm256_fmadd_ps(s, vq2, aov);
+                s = _mm256_loadu_ps(s3 + r); avp = _mm256_fmadd_ps(s, vk3, avp); aov = _mm256_fmadd_ps(s, vq3, aov);
+                _mm256_store_ps(vp + r, avp);
+                _mm256_store_ps(ov + r, aov);
+            }
+        }
+    }
+
+    for (int t = 0; t < n_tokens; ++t) {
+        const float g_val    = g_batch[(size_t) t * n_heads + head_idx];
+        const float beta_raw = beta_batch[(size_t) t * n_heads + head_idx];
+        const float beta_val = 1.0f / (1.0f + expf(-beta_raw));
+        const float decay    = expf(g_val < 50.0f ? g_val : 50.0f);
+
+        const float * q_t = q_head + (size_t) t * head_dim;
+        const float * k_t = k_head + (size_t) t * head_dim;
+        __m256 vqksum = _mm256_setzero_ps();
+        for (int i = 0; i < head_dim; i += 8) {
+            vqksum = _mm256_fmadd_ps(_mm256_loadu_ps(k_t + i), _mm256_loadu_ps(q_t + i), vqksum);
+        }
+        const float attn_score = hsum_float_8(vqksum) * scale;
+
+        const __m256 c1 = _mm256_set1_ps(beta_val);
+        const __m256 c2 = _mm256_set1_ps(beta_val * decay);
+        const __m256 c3 = _mm256_set1_ps(decay * scale);
+        const __m256 c4 = _mm256_set1_ps(attn_score);
+
+        const float * v_t   = v_head + (size_t) t * vnb1;
+        float       * out_t = out_head + (size_t) t * out_token_stride;
+        for (int r = 0; r < head_dim; r += 8) {
+            const __m256 vv   = _mm256_loadu_ps(v_t + r);
+            const __m256 vnew = _mm256_sub_ps(_mm256_mul_ps(vv, c1), _mm256_mul_ps(_mm256_load_ps(vp + r), c2));
+            _mm256_store_ps(vn + r, vnew);
+            _mm256_storeu_ps(out_t + r, _mm256_fmadd_ps(vnew, c4, _mm256_mul_ps(_mm256_load_ps(ov + r), c3)));
+        }
+
+        const float * s_src = (t == 0) ? state_in : state_out;
+        const __m256 vd   = _mm256_set1_ps(decay);
+        const __m256 vmin = _mm256_set1_ps(-1e6f);
+        const __m256 vmax = _mm256_set1_ps( 1e6f);
+
+        if (t + 1 < n_tokens) {
+            const float * k_next = k_t + head_dim;
+            const float * q_next = q_t + head_dim;
+            float * sav_t = saved_head + (size_t) t * state_step_stride;
+
+            // 2-column blocked fused Pass 2(t) + saved_steps[t] + Pass 1(t+1) (13 YMM live)
+            for (int col = 0; col < head_dim; col += 2) {
+                const __m256 vk0  = _mm256_set1_ps(k_t[col + 0]);
+                const __m256 vk1  = _mm256_set1_ps(k_t[col + 1]);
+                const __m256 vkn0 = _mm256_set1_ps(k_next[col + 0]);
+                const __m256 vkn1 = _mm256_set1_ps(k_next[col + 1]);
+                const __m256 vqn0 = _mm256_set1_ps(q_next[col + 0]);
+                const __m256 vqn1 = _mm256_set1_ps(q_next[col + 1]);
+                const float * in0 = s_src     + (col + 0) * head_dim;
+                const float * in1 = s_src     + (col + 1) * head_dim;
+                float       * o0  = state_out + (col + 0) * head_dim;
+                float       * o1  = state_out + (col + 1) * head_dim;
+                float       * sv0 = sav_t     + (col + 0) * head_dim;
+                float       * sv1 = sav_t     + (col + 1) * head_dim;
+                for (int r = 0; r < head_dim; r += 8) {
+                    const __m256 vnew = _mm256_load_ps(vn + r);
+                    __m256 avp = (col == 0) ? _mm256_setzero_ps() : _mm256_load_ps(vp + r);
+                    __m256 aov = (col == 0) ? _mm256_setzero_ps() : _mm256_load_ps(ov + r);
+
+                    __m256 vs = _mm256_fmadd_ps(vnew, vk0, _mm256_mul_ps(_mm256_loadu_ps(in0 + r), vd));
+                    vs = _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs));
+                    _mm256_storeu_ps(o0  + r, vs);
+                    _mm256_storeu_ps(sv0 + r, vs);
+                    avp = _mm256_fmadd_ps(vs, vkn0, avp);
+                    aov = _mm256_fmadd_ps(vs, vqn0, aov);
+
+                    vs = _mm256_fmadd_ps(vnew, vk1, _mm256_mul_ps(_mm256_loadu_ps(in1 + r), vd));
+                    vs = _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs));
+                    _mm256_storeu_ps(o1  + r, vs);
+                    _mm256_storeu_ps(sv1 + r, vs);
+                    avp = _mm256_fmadd_ps(vs, vkn1, avp);
+                    aov = _mm256_fmadd_ps(vs, vqn1, aov);
+
+                    _mm256_store_ps(vp + r, avp);
+                    _mm256_store_ps(ov + r, aov);
+                }
+            }
+        } else {
+            // Final Pass 2: 4-column blocked linear stream (9 YMM live, 4x fewer vn L1 loads)
+            for (int col = 0; col < head_dim; col += 4) {
+                const __m256 vk0 = _mm256_set1_ps(k_t[col + 0]);
+                const __m256 vk1 = _mm256_set1_ps(k_t[col + 1]);
+                const __m256 vk2 = _mm256_set1_ps(k_t[col + 2]);
+                const __m256 vk3 = _mm256_set1_ps(k_t[col + 3]);
+                const float * in0 = s_src     + (col + 0) * head_dim;
+                const float * in1 = s_src     + (col + 1) * head_dim;
+                const float * in2 = s_src     + (col + 2) * head_dim;
+                const float * in3 = s_src     + (col + 3) * head_dim;
+                float       * o0  = state_out + (col + 0) * head_dim;
+                float       * o1  = state_out + (col + 1) * head_dim;
+                float       * o2  = state_out + (col + 2) * head_dim;
+                float       * o3  = state_out + (col + 3) * head_dim;
+                for (int r = 0; r < head_dim; r += 8) {
+                    const __m256 vnew = _mm256_load_ps(vn + r);
+                    __m256 vs;
+                    vs = _mm256_fmadd_ps(vnew, vk0, _mm256_mul_ps(_mm256_loadu_ps(in0 + r), vd));
+                    _mm256_storeu_ps(o0 + r, _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs)));
+                    vs = _mm256_fmadd_ps(vnew, vk1, _mm256_mul_ps(_mm256_loadu_ps(in1 + r), vd));
+                    _mm256_storeu_ps(o1 + r, _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs)));
+                    vs = _mm256_fmadd_ps(vnew, vk2, _mm256_mul_ps(_mm256_loadu_ps(in2 + r), vd));
+                    _mm256_storeu_ps(o2 + r, _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs)));
+                    vs = _mm256_fmadd_ps(vnew, vk3, _mm256_mul_ps(_mm256_loadu_ps(in3 + r), vd));
+                    _mm256_storeu_ps(o3 + r, _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs)));
+                }
+            }
+        }
+    }
+}
+
+// AVX2 multi-token 16-row (64 B cache-line) L1-tiled kernel:
+// - Keeps the 16 x head_dim slice contiguous in L1 (4-8 KiB, avoiding 512 B stride L1d set conflicts).
+// - Fuses state update for token t, optional saved_steps write, and matvec for token t + 1 into one pass.
+// - Fits all live vectors in 14 YMM registers (zero stack spills).
+template <int head_dim>
+static inline void iqk_delta_net_avx2_multi_tile16(
+        int chunk_len, bool save_last_step, size_t vnb1, int out_token_stride,
+        const float * q_head, const float * k_head, const float * v_head,
+        const float * beta_arr, const float * decay_arr, const float * attn_arr,
+        float scale, const float * state_in, float * out_head, float * state_out,
+        float * saved_head, size_t state_step_stride, float * S) {
+    constexpr int kTile = 16;
+
+    __m256 vp0 = _mm256_setzero_ps(), vp1 = _mm256_setzero_ps();
+    __m256 ov0 = _mm256_setzero_ps(), ov1 = _mm256_setzero_ps();
+    for (int col = 0; col < head_dim; ++col) {
+        const __m256 vk = _mm256_set1_ps(k_head[col]);
+        const __m256 vq = _mm256_set1_ps(q_head[col]);
+        const float * sin_col = state_in + col * head_dim;
+        float       * scol    = S + col * kTile;
+        const __m256 s0 = _mm256_loadu_ps(sin_col + 0);
+        const __m256 s1 = _mm256_loadu_ps(sin_col + 8);
+        _mm256_store_ps(scol + 0, s0);
+        _mm256_store_ps(scol + 8, s1);
+        vp0 = _mm256_fmadd_ps(s0, vk, vp0);
+        vp1 = _mm256_fmadd_ps(s1, vk, vp1);
+        ov0 = _mm256_fmadd_ps(s0, vq, ov0);
+        ov1 = _mm256_fmadd_ps(s1, vq, ov1);
+    }
+
+    const __m256 vmin = _mm256_set1_ps(-1e6f);
+    const __m256 vmax = _mm256_set1_ps( 1e6f);
+
+    for (int t = 0; t + 1 < chunk_len; ++t) {
+        const float beta_val   = beta_arr[t];
+        const float decay      = decay_arr[t];
+        const float attn_score = attn_arr[t];
+
+        const __m256 c1 = _mm256_set1_ps(beta_val);
+        const __m256 c2 = _mm256_set1_ps(beta_val * decay);
+        const __m256 c3 = _mm256_set1_ps(decay * scale);
+        const __m256 c4 = _mm256_set1_ps(attn_score);
+
+        const float * v_t   = v_head + (size_t) t * vnb1;
+        float       * out_t = out_head + (size_t) t * out_token_stride;
+        const __m256 vn0 = _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(v_t + 0), c1), _mm256_mul_ps(vp0, c2));
+        const __m256 vn1 = _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(v_t + 8), c1), _mm256_mul_ps(vp1, c2));
+        _mm256_storeu_ps(out_t + 0, _mm256_fmadd_ps(vn0, c4, _mm256_mul_ps(ov0, c3)));
+        _mm256_storeu_ps(out_t + 8, _mm256_fmadd_ps(vn1, c4, _mm256_mul_ps(ov1, c3)));
+
+        const float * k_t    = k_head + (size_t) t * head_dim;
+        const float * k_next = k_t + head_dim;
+        const float * q_next = q_head + (size_t) (t + 1) * head_dim;
+        const __m256 vd = _mm256_set1_ps(decay);
+
+        vp0 = _mm256_setzero_ps();
+        vp1 = _mm256_setzero_ps();
+        ov0 = _mm256_setzero_ps();
+        ov1 = _mm256_setzero_ps();
+
+        if (saved_head) {
+            float * sav_t = saved_head + (size_t) t * state_step_stride;
+            for (int col = 0; col < head_dim; ++col) {
+                const __m256 vk  = _mm256_set1_ps(k_t[col]);
+                const __m256 vkn = _mm256_set1_ps(k_next[col]);
+                const __m256 vqn = _mm256_set1_ps(q_next[col]);
+                float * scol = S + col * kTile;
+                float * dcol = sav_t + col * head_dim;
+                __m256 s0 = _mm256_load_ps(scol + 0);
+                __m256 s1 = _mm256_load_ps(scol + 8);
+                s0 = _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(s0, vd));
+                s1 = _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(s1, vd));
+                s0 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, s0));
+                s1 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, s1));
+                _mm256_store_ps(scol + 0, s0);
+                _mm256_store_ps(scol + 8, s1);
+                _mm256_storeu_ps(dcol + 0, s0);
+                _mm256_storeu_ps(dcol + 8, s1);
+                vp0 = _mm256_fmadd_ps(s0, vkn, vp0);
+                vp1 = _mm256_fmadd_ps(s1, vkn, vp1);
+                ov0 = _mm256_fmadd_ps(s0, vqn, ov0);
+                ov1 = _mm256_fmadd_ps(s1, vqn, ov1);
+            }
+        } else {
+            for (int col = 0; col < head_dim; ++col) {
+                const __m256 vk  = _mm256_set1_ps(k_t[col]);
+                const __m256 vkn = _mm256_set1_ps(k_next[col]);
+                const __m256 vqn = _mm256_set1_ps(q_next[col]);
+                float * scol = S + col * kTile;
+                __m256 s0 = _mm256_load_ps(scol + 0);
+                __m256 s1 = _mm256_load_ps(scol + 8);
+                s0 = _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(s0, vd));
+                s1 = _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(s1, vd));
+                s0 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, s0));
+                s1 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, s1));
+                _mm256_store_ps(scol + 0, s0);
+                _mm256_store_ps(scol + 8, s1);
+                vp0 = _mm256_fmadd_ps(s0, vkn, vp0);
+                vp1 = _mm256_fmadd_ps(s1, vkn, vp1);
+                ov0 = _mm256_fmadd_ps(s0, vqn, ov0);
+                ov1 = _mm256_fmadd_ps(s1, vqn, ov1);
+            }
+        }
+    }
+
+    const int t = chunk_len - 1;
+    const float beta_val   = beta_arr[t];
+    const float decay      = decay_arr[t];
+    const float attn_score = attn_arr[t];
+
+    const __m256 c1 = _mm256_set1_ps(beta_val);
+    const __m256 c2 = _mm256_set1_ps(beta_val * decay);
+    const __m256 c3 = _mm256_set1_ps(decay * scale);
+    const __m256 c4 = _mm256_set1_ps(attn_score);
+
+    const float * v_t   = v_head + (size_t) t * vnb1;
+    float       * out_t = out_head + (size_t) t * out_token_stride;
+    const __m256 vn0 = _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(v_t + 0), c1), _mm256_mul_ps(vp0, c2));
+    const __m256 vn1 = _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(v_t + 8), c1), _mm256_mul_ps(vp1, c2));
+    _mm256_storeu_ps(out_t + 0, _mm256_fmadd_ps(vn0, c4, _mm256_mul_ps(ov0, c3)));
+    _mm256_storeu_ps(out_t + 8, _mm256_fmadd_ps(vn1, c4, _mm256_mul_ps(ov1, c3)));
+
+    const float * k_t = k_head + (size_t) t * head_dim;
+    const __m256 vd   = _mm256_set1_ps(decay);
+    float * sav_last  = (saved_head && save_last_step) ? saved_head + (size_t) t * state_step_stride : nullptr;
+    for (int col = 0; col < head_dim; ++col) {
+        const __m256 vk = _mm256_set1_ps(k_t[col]);
+        const float * scol     = S + col * kTile;
+        float       * sout_col = state_out + col * head_dim;
+        __m256 s0 = _mm256_load_ps(scol + 0);
+        __m256 s1 = _mm256_load_ps(scol + 8);
+        s0 = _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(s0, vd));
+        s1 = _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(s1, vd));
+        s0 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, s0));
+        s1 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, s1));
+        _mm256_storeu_ps(sout_col + 0, s0);
+        _mm256_storeu_ps(sout_col + 8, s1);
+        if (sav_last) {
+            float * dcol = sav_last + col * head_dim;
+            _mm256_storeu_ps(dcol + 0, s0);
+            _mm256_storeu_ps(dcol + 8, s1);
+        }
+    }
+}
+
+// Non-shard whole-head AVX2 single-token path: owns complete heads so threads on different NUMA
+// nodes (e.g. --numa distribute round-robin ith % n_nodes) never split a head or share 4 KiB pages,
+// and streams each head linearly in 2 passes (4-column blocked).
+template <int head_dim>
+IQK_NOINLINE void iqk_fused_delta_net_avx2_whole_t1(int n_heads, int gqa_ratio, int repeat_type, int n_seqs,
+        size_t vnb2, size_t vnb3,
         const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
         const float * state_in, float * out_data, float * state_out, int ith, int nth) {
-    constexpr int kRows = 32;
-    static_assert(head_dim % kRows == 0);
-    constexpr int nblock = head_dim/kRows;
-    const int ntask = n_heads * n_seqs * nblock;
-    const int tasks_per_thread = (ntask + nth - 1)/nth;
-    const int first = ith*tasks_per_thread;
-    const int last  = std::min(ntask, first + tasks_per_thread);
+    const int total_heads = n_heads * n_seqs;
+    const int heads_per_thread = (total_heads + nth - 1) / nth;
+    const int h_start = ith * heads_per_thread;
+    const int h_end   = std::min(total_heads, h_start + heads_per_thread);
+    if (h_start >= h_end) {
+        return;
+    }
 
     const float scale = 1.0f / sqrtf((float) head_dim);
 
-    float S[head_dim*kRows];
-    float v_new_buf[kRows];
-    float v_prime[kRows], out_val[kRows];
+    for (int h_idx = h_start; h_idx < h_end; ++h_idx) {
+        const int batch_idx   = h_idx / n_heads;
+        const int head_idx    = h_idx % n_heads;
+        const int head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads / gqa_ratio);
 
-    for (int task = first; task < last; ++task) {
-        const int h_idx = task / nblock;
-        const int r0    = (task % nblock) * kRows;
-        const int batch_idx = h_idx / n_heads;
-        const int head_idx  = h_idx % n_heads;
-        const int head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads/gqa_ratio);
+        const size_t qkv_head_offset_kq = (size_t) batch_idx * (head_dim * (n_heads / gqa_ratio))
+                                        + (size_t) head_idx_kq * head_dim;
+        const size_t g_batch_offset     = (size_t) batch_idx * n_heads;
+        const size_t state_head_offset  = (size_t) batch_idx * (head_dim * head_dim * n_heads)
+                                        + (size_t) head_idx * (head_dim * head_dim);
+        const size_t out_head_offset    = (size_t) batch_idx * (head_dim * n_heads)
+                                        + (size_t) head_idx * head_dim;
 
-        const int qkv_head_offset_kq  = batch_idx * (head_dim * n_tokens * n_heads/gqa_ratio) + head_idx_kq * (head_dim * n_tokens);
-        const int qkv_token_stride = head_dim;
-        const int g_batch_offset   = batch_idx * n_tokens * n_heads;
-        const int state_head_offset = batch_idx * (head_dim * head_dim * n_heads) + head_idx * (head_dim * head_dim);
-        const int out_head_offset  = batch_idx * (head_dim * n_heads * n_tokens) + head_idx * head_dim + r0;
-        const int out_token_stride = head_dim * n_heads;
+        const float * q_head = q_data + qkv_head_offset_kq;
+        const float * k_head = k_data + qkv_head_offset_kq;
+        const float * v_head = v_data + (size_t) batch_idx * vnb3 + (size_t) head_idx * vnb2;
+        const float * sin_p  = state_in + state_head_offset;
+        float       * sout_p = state_out + state_head_offset;
+        float       * out_p  = out_data + out_head_offset;
 
-        for (int col = 0; col < head_dim; ++col) {
-            std::memcpy(S + col*kRows, state_in + state_head_offset + col*head_dim + r0, kRows*sizeof(float));
+        const float g_val    = g_data[g_batch_offset + head_idx];
+        const float beta_raw = beta_data[g_batch_offset + head_idx];
+        const float beta_val = 1.0f / (1.0f + expf(-beta_raw));
+        const float decay    = expf(g_val < 50.0f ? g_val : 50.0f);
+
+        __m256 vqksum = _mm256_setzero_ps();
+        for (int i = 0; i < head_dim; i += 8) {
+            vqksum = _mm256_fmadd_ps(_mm256_loadu_ps(k_head + i), _mm256_loadu_ps(q_head + i), vqksum);
+        }
+        const float attn_score = hsum_float_8(vqksum) * scale;
+
+        iqk_delta_net_avx2_t1_full_head<head_dim>(
+                q_head, k_head, v_head, beta_val, decay, attn_score, scale,
+                sin_p, out_p, sout_p);
+    }
+}
+
+// Non-shard whole-head AVX2 multi-token path (short T < 32 or checkpoint-saving MTP):
+// Owns complete heads to avoid cross-socket head splitting under --numa distribute while using
+// the linear fused streaming kernel (saved_steps != nullptr) or L1-tiled kernel (saved_steps == nullptr).
+template <int head_dim>
+IQK_NOINLINE void iqk_fused_delta_net_avx2_whole_multi(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
+        size_t vnb1, size_t vnb2, size_t vnb3,
+        const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
+        const float * state_in, float * out_data, float * state_out, float * saved_steps, int state_step_stride, int ith, int nth) {
+    constexpr int kBlock = 16;
+    static_assert(head_dim % kBlock == 0);
+    constexpr int kChunk = 128;
+
+    const int total_heads = n_heads * n_seqs;
+    const int heads_per_thread = (total_heads + nth - 1) / nth;
+    const int h_start = ith * heads_per_thread;
+    const int h_end   = std::min(total_heads, h_start + heads_per_thread);
+    if (h_start >= h_end) {
+        return;
+    }
+
+    const float scale = 1.0f / sqrtf((float) head_dim);
+    alignas(32) float S[head_dim * kBlock];
+    float beta_buf[kChunk], decay_buf[kChunk], attn_buf[kChunk];
+
+    for (int h_idx = h_start; h_idx < h_end; ++h_idx) {
+        const int batch_idx   = h_idx / n_heads;
+        const int head_idx    = h_idx % n_heads;
+        const int head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads / gqa_ratio);
+
+        const size_t qkv_head_offset_kq = (size_t) batch_idx * (head_dim * n_tokens * (n_heads / gqa_ratio))
+                                        + (size_t) head_idx_kq * (head_dim * n_tokens);
+        const size_t g_batch_offset     = (size_t) batch_idx * n_tokens * n_heads;
+        const size_t state_head_offset  = (size_t) batch_idx * (head_dim * head_dim * n_heads)
+                                        + (size_t) head_idx * (head_dim * head_dim);
+        const size_t out_head_offset    = (size_t) batch_idx * (head_dim * n_heads * n_tokens)
+                                        + (size_t) head_idx * head_dim;
+        const int out_token_stride      = head_dim * n_heads;
+
+        const float * q_head = q_data + qkv_head_offset_kq;
+        const float * k_head = k_data + qkv_head_offset_kq;
+        const float * v_head = v_data + (size_t) batch_idx * vnb3 + (size_t) head_idx * vnb2;
+        const float * sin_p  = state_in + state_head_offset;
+        float       * sout_p = state_out + state_head_offset;
+        float       * out_p  = out_data + out_head_offset;
+        float       * sav_p  = saved_steps ? saved_steps + state_head_offset : nullptr;
+
+        if (n_tokens <= 0) {
+            if (state_out != state_in) {
+                std::memcpy(sout_p, sin_p, (size_t) head_dim * head_dim * sizeof(float));
+            }
+            continue;
         }
 
-        for (int t = 0; t < n_tokens; ++t) {
-            const float * q_t = q_data + qkv_head_offset_kq + t * qkv_token_stride;
-            const float * k_t = k_data + qkv_head_offset_kq + t * qkv_token_stride;
-            const float * v_t = v_data + batch_idx * vnb3 + head_idx * vnb2 + t * vnb1 + r0;
-
-            const float g_val    = g_data[g_batch_offset + t * n_heads + head_idx];
-            const float beta_raw = beta_data[g_batch_offset + t * n_heads + head_idx];
-
-            auto vqksum = _mm256_setzero_ps();
-            for (int i = 0; i < head_dim; i += 8) {
-                auto vq = _mm256_loadu_ps(q_t + i);
-                auto vk = _mm256_loadu_ps(k_t + i);
-                vqksum = _mm256_fmadd_ps(vk, vq, vqksum);
-            }
-            const float kq_sum = hsum_float_8(vqksum);
-
-            const float beta_val = 1.0f / (1.0f + expf(-beta_raw));
-            const float decay    = expf(fminf(g_val, 50.0f));
-
-            float attn_score = kq_sum * scale;
-
-            float * out_t = out_data + out_head_offset + t * out_token_stride;
-
-            std::memset(v_prime, 0, kRows*sizeof(float));
-            std::memset(out_val, 0, kRows*sizeof(float));
-            for (int col = 0; col < head_dim; ++col) {
-                const float k_col = k_t[col];
-                const float q_col = q_t[col];
-                for (int row = 0; row < kRows; ++row) {
-                    const float s = S[row + col * kRows];
-                    v_prime[row] += s * k_col;
-                    out_val[row] += s * q_col;
-                }
-            }
-            for (int row = 0; row < kRows; ++row) {
-                const float v_new = v_t[row] * beta_val - v_prime[row] * beta_val * decay;
-                v_new_buf[row] = v_new;
-                out_t[row] = out_val[row] * decay * scale + v_new * attn_score;
-            }
-
-            auto vd = _mm256_set1_ps(decay);
-            auto vmin = _mm256_set1_ps(-1e6f);
-            auto vmax = _mm256_set1_ps( 1e6f);
-            for (int col = 0; col < head_dim; ++col) {
-                auto vk = _mm256_set1_ps(k_t[col]);
-                for (int row = 0; row < kRows; row += 8) {
-                    auto vs = _mm256_loadu_ps(S + col * kRows + row);
-                    auto vn = _mm256_loadu_ps(v_new_buf + row);
-                    vs = _mm256_fmadd_ps(vn, vk, _mm256_mul_ps(vs, vd));
-                    auto mask_l = _mm256_cmp_ps(vs, vmin, _CMP_LT_OQ);
-                    auto mask_u = _mm256_cmp_ps(vs, vmax, _CMP_GT_OQ);
-                    vs = _mm256_or_ps(_mm256_and_ps(mask_l, vmin), _mm256_andnot_ps(mask_l, vs));
-                    vs = _mm256_or_ps(_mm256_and_ps(mask_u, vmax), _mm256_andnot_ps(mask_u, vs));
-                    _mm256_storeu_ps(S + col * kRows + row, vs);
-                }
-            }
+        if (sav_p != nullptr) {
+            iqk_delta_net_avx2_full_head_saved<head_dim>(
+                    n_tokens, n_heads, head_idx, vnb1, out_token_stride,
+                    q_head, k_head, v_head, g_data + g_batch_offset, beta_data + g_batch_offset, scale,
+                    sin_p, out_p, sout_p, sav_p, (size_t) state_step_stride);
+            continue;
         }
 
-        for (int col = 0; col < head_dim; ++col) {
-            std::memcpy(state_out + state_head_offset + col*head_dim + r0, S + col*kRows, kRows*sizeof(float));
+        for (int t0 = 0; t0 < n_tokens; t0 += kChunk) {
+            const int chunk_len = std::min(kChunk, n_tokens - t0);
+            for (int tc = 0; tc < chunk_len; ++tc) {
+                const int t = t0 + tc;
+                const float g_val    = g_data[g_batch_offset + (size_t) t * n_heads + head_idx];
+                const float beta_raw = beta_data[g_batch_offset + (size_t) t * n_heads + head_idx];
+                beta_buf[tc]  = 1.0f / (1.0f + expf(-beta_raw));
+                decay_buf[tc] = expf(g_val < 50.0f ? g_val : 50.0f);
+
+                const float * q_t = q_head + (size_t) t * head_dim;
+                const float * k_t = k_head + (size_t) t * head_dim;
+                __m256 vqksum = _mm256_setzero_ps();
+                for (int i = 0; i < head_dim; i += 8) {
+                    vqksum = _mm256_fmadd_ps(_mm256_loadu_ps(k_t + i), _mm256_loadu_ps(q_t + i), vqksum);
+                }
+                attn_buf[tc] = hsum_float_8(vqksum) * scale;
+            }
+
+            const float * chunk_sin = (t0 == 0) ? sin_p : sout_p;
+            const float * chunk_q   = q_head + (size_t) t0 * head_dim;
+            const float * chunk_k   = k_head + (size_t) t0 * head_dim;
+            const float * chunk_v   = v_head + (size_t) t0 * vnb1;
+            float       * chunk_out = out_p + (size_t) t0 * out_token_stride;
+
+            for (int r = 0; r < head_dim; r += kBlock) {
+                iqk_delta_net_avx2_multi_tile16<head_dim>(
+                        chunk_len, false, vnb1, out_token_stride,
+                        chunk_q, chunk_k, chunk_v + r,
+                        beta_buf, decay_buf, attn_buf, scale,
+                        chunk_sin + r, chunk_out + r, sout_p + r,
+                        nullptr, 0, S);
+            }
+        }
+    }
+}
+
+// Row-split AVX2 single-token entry point for --numa shard (contiguous worker teams per node):
+// Keeps a minimal stack frame (no scratchpad) and uses register-resident 32/16-row tiles.
+#ifdef GGML_NUMA_SHARD
+template <int head_dim>
+IQK_NOINLINE void iqk_fused_delta_net_avx2_shard_t1(int n_heads, int gqa_ratio, int repeat_type, int n_seqs,
+        size_t vnb2, size_t vnb3,
+        const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
+        const float * state_in, float * out_data, float * state_out, int ith, int nth) {
+    constexpr int kBlock = 16;
+    static_assert(head_dim % kBlock == 0);
+    constexpr int blocks_per_head = head_dim / kBlock;
+
+    const int total_heads = n_heads * n_seqs;
+    const int64_t blocks = int64_t(total_heads) * blocks_per_head;
+    const int end = int(blocks * (ith + 1) / nth);
+    int block = int(blocks * ith / nth);
+    if (block >= end) {
+        return;
+    }
+
+    const float scale = 1.0f / sqrtf((float) head_dim);
+
+    while (block < end) {
+        const int h_idx = block / blocks_per_head;
+        const int first = block % blocks_per_head;
+        const int count = std::min(blocks_per_head - first, end - block);
+        block += count;
+
+        const int first_row = first * kBlock;
+        const int rows      = count * kBlock;
+
+        const int batch_idx   = h_idx / n_heads;
+        const int head_idx    = h_idx % n_heads;
+        const int head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads / gqa_ratio);
+
+        const size_t qkv_head_offset_kq = (size_t) batch_idx * (head_dim * (n_heads / gqa_ratio))
+                                        + (size_t) head_idx_kq * head_dim;
+        const size_t g_batch_offset     = (size_t) batch_idx * n_heads;
+        const size_t state_head_offset  = (size_t) batch_idx * (head_dim * head_dim * n_heads)
+                                        + (size_t) head_idx * (head_dim * head_dim) + first_row;
+        const size_t out_head_offset    = (size_t) batch_idx * (head_dim * n_heads)
+                                        + (size_t) head_idx * head_dim + first_row;
+
+        const float * q_head = q_data + qkv_head_offset_kq;
+        const float * k_head = k_data + qkv_head_offset_kq;
+        const float * v_head = v_data + (size_t) batch_idx * vnb3 + (size_t) head_idx * vnb2 + first_row;
+        const float * sin_p  = state_in + state_head_offset;
+        float       * sout_p = state_out + state_head_offset;
+        float       * out_p  = out_data + out_head_offset;
+
+        const float g_val    = g_data[g_batch_offset + head_idx];
+        const float beta_raw = beta_data[g_batch_offset + head_idx];
+        const float beta_val = 1.0f / (1.0f + expf(-beta_raw));
+        const float decay    = expf(g_val < 50.0f ? g_val : 50.0f);
+
+        __m256 vqksum = _mm256_setzero_ps();
+        for (int i = 0; i < head_dim; i += 8) {
+            vqksum = _mm256_fmadd_ps(_mm256_loadu_ps(k_head + i), _mm256_loadu_ps(q_head + i), vqksum);
+        }
+        const float attn_score = hsum_float_8(vqksum) * scale;
+
+        int r = 0;
+        for (; r + 32 <= rows; r += 32) {
+            iqk_delta_net_avx2_t1_tile<head_dim, 32>(
+                    q_head, k_head, v_head + r, beta_val, decay, attn_score, scale,
+                    sin_p + r, out_p + r, sout_p + r);
+        }
+        if (r < rows) {
+            iqk_delta_net_avx2_t1_tile<head_dim, 16>(
+                    q_head, k_head, v_head + r, beta_val, decay, attn_score, scale,
+                    sin_p + r, out_p + r, sout_p + r);
+        }
+    }
+}
+#endif
+
+// Row-split multi-token AVX2 fused delta-net (prompt processing, and --numa shard MTP/PP):
+// Partitions (sequence, head, 16-row block) proportionally across threads and coalesces adjacent
+// blocks within each head. With equal worker teams per NUMA node and divisible head counts,
+// node boundaries fall cleanly between heads (matching NUMA shard state and checkpoint layout).
+template <int head_dim>
+IQK_NOINLINE void iqk_fused_delta_net_avx2_rows_multi(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
+        size_t vnb1, size_t vnb2, size_t vnb3,
+        const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
+        const float * state_in, float * out_data, float * state_out, float * saved_steps, int state_step_stride, int ith, int nth) {
+    constexpr int kBlock = 16;
+    static_assert(head_dim % kBlock == 0);
+    constexpr int blocks_per_head = head_dim / kBlock;
+    constexpr int kChunk = 128;
+
+    const int total_heads = n_heads * n_seqs;
+    const int64_t blocks = int64_t(total_heads) * blocks_per_head;
+    const int end = int(blocks * (ith + 1) / nth);
+    int block = int(blocks * ith / nth);
+    if (block >= end) {
+        return;
+    }
+
+    const float scale = 1.0f / sqrtf((float) head_dim);
+    alignas(32) float S[head_dim * kBlock];
+    float beta_buf[kChunk], decay_buf[kChunk], attn_buf[kChunk];
+
+    while (block < end) {
+        const int h_idx = block / blocks_per_head;
+        const int first = block % blocks_per_head;
+        const int count = std::min(blocks_per_head - first, end - block);
+        block += count;
+
+        const int first_row = first * kBlock;
+        const int rows      = count * kBlock;
+
+        const int batch_idx   = h_idx / n_heads;
+        const int head_idx    = h_idx % n_heads;
+        const int head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads / gqa_ratio);
+
+        const size_t qkv_head_offset_kq = (size_t) batch_idx * (head_dim * n_tokens * (n_heads / gqa_ratio))
+                                        + (size_t) head_idx_kq * (head_dim * n_tokens);
+        const size_t g_batch_offset     = (size_t) batch_idx * n_tokens * n_heads;
+        const size_t state_head_offset  = (size_t) batch_idx * (head_dim * head_dim * n_heads)
+                                        + (size_t) head_idx * (head_dim * head_dim) + first_row;
+        const size_t out_head_offset    = (size_t) batch_idx * (head_dim * n_heads * n_tokens)
+                                        + (size_t) head_idx * head_dim + first_row;
+        const int out_token_stride      = head_dim * n_heads;
+
+        const float * q_head = q_data + qkv_head_offset_kq;
+        const float * k_head = k_data + qkv_head_offset_kq;
+        const float * v_head = v_data + (size_t) batch_idx * vnb3 + (size_t) head_idx * vnb2 + first_row;
+        const float * sin_p  = state_in + state_head_offset;
+        float       * sout_p = state_out + state_head_offset;
+        float       * out_p  = out_data + out_head_offset;
+        float       * sav_p  = saved_steps ? saved_steps + state_head_offset : nullptr;
+
+        if (n_tokens <= 0) {
+            if (state_out != state_in) {
+                for (int col = 0; col < head_dim; ++col) {
+                    std::memcpy(sout_p + col * head_dim, sin_p + col * head_dim, (size_t) rows * sizeof(float));
+                }
+            }
+            continue;
+        }
+
+        // Whole-head checkpoint-saving MTP: stream contiguously to avoid strided RFO misses
+        if (rows == head_dim && sav_p != nullptr) {
+            iqk_delta_net_avx2_full_head_saved<head_dim>(
+                    n_tokens, n_heads, head_idx, vnb1, out_token_stride,
+                    q_head, k_head, v_head, g_data + g_batch_offset, beta_data + g_batch_offset, scale,
+                    sin_p, out_p, sout_p, sav_p, (size_t) state_step_stride);
+            continue;
+        }
+
+        for (int t0 = 0; t0 < n_tokens; t0 += kChunk) {
+            const int chunk_len = std::min(kChunk, n_tokens - t0);
+            for (int tc = 0; tc < chunk_len; ++tc) {
+                const int t = t0 + tc;
+                const float g_val    = g_data[g_batch_offset + (size_t) t * n_heads + head_idx];
+                const float beta_raw = beta_data[g_batch_offset + (size_t) t * n_heads + head_idx];
+                beta_buf[tc]  = 1.0f / (1.0f + expf(-beta_raw));
+                decay_buf[tc] = expf(g_val < 50.0f ? g_val : 50.0f);
+
+                const float * q_t = q_head + (size_t) t * head_dim;
+                const float * k_t = k_head + (size_t) t * head_dim;
+                __m256 vqksum = _mm256_setzero_ps();
+                for (int i = 0; i < head_dim; i += 8) {
+                    vqksum = _mm256_fmadd_ps(_mm256_loadu_ps(k_t + i), _mm256_loadu_ps(q_t + i), vqksum);
+                }
+                attn_buf[tc] = hsum_float_8(vqksum) * scale;
+            }
+
+            const float * chunk_sin = (t0 == 0) ? sin_p : sout_p;
+            const float * chunk_q   = q_head + (size_t) t0 * head_dim;
+            const float * chunk_k   = k_head + (size_t) t0 * head_dim;
+            const float * chunk_v   = v_head + (size_t) t0 * vnb1;
+            float       * chunk_out = out_p + (size_t) t0 * out_token_stride;
+            float       * chunk_sav = sav_p ? sav_p + (size_t) t0 * (size_t) state_step_stride : nullptr;
+            const bool save_last    = (t0 + chunk_len < n_tokens);
+
+            for (int r = 0; r < rows; r += kBlock) {
+                iqk_delta_net_avx2_multi_tile16<head_dim>(
+                        chunk_len, save_last, vnb1, out_token_stride,
+                        chunk_q, chunk_k, chunk_v + r,
+                        beta_buf, decay_buf, attn_buf, scale,
+                        chunk_sin + r, chunk_out + r, sout_p + r,
+                        chunk_sav ? chunk_sav + r : nullptr, (size_t) state_step_stride, S);
+            }
         }
     }
 }
@@ -2137,10 +2831,16 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
 #endif
 #if defined __AVX2__ && !defined __AVX512F__
     if (n_tokens >= 32 && !saved_steps) {
-        iqk_fused_delta_net_rows<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+        iqk_fused_delta_net_avx2_rows_multi<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+                q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, nullptr, 0, ith, nth);
+    } else if (n_tokens == 1) {
+        iqk_fused_delta_net_avx2_whole_t1<head_dim>(n_heads, gqa_ratio, repeat_type, n_seqs, vnb2, vnb3,
                 q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, ith, nth);
-        return;
+    } else {
+        iqk_fused_delta_net_avx2_whole_multi<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+                q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, saved_steps, state_step_stride, ith, nth);
     }
+    return;
 #endif
     // The default specialization owns whole heads. The shard scheduler
     // supplies one head and a compile-time number of value rows per call.
@@ -2422,6 +3122,28 @@ bool iqk_fused_delta_net_shard(int head_dim, int n_heads, int gqa_ratio, int rep
     const auto kernel = head_dim == 64 ? iqk_fused_delta_net_shard_impl<64> : iqk_fused_delta_net_shard_impl<128>;
     kernel(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3, q_data, k_data, v_data, g_data, beta_data,
             state_in, out_data, state_out, saved_steps, state_step_stride, ith, nth);
+    return true;
+#elif defined(__AVX2__)
+    if (head_dim != 64 && head_dim != 128) {
+        return false;
+    }
+    if (n_tokens == 1) {
+        if (head_dim == 64) {
+            iqk_fused_delta_net_avx2_shard_t1<64>(n_heads, gqa_ratio, repeat_type, n_seqs, vnb2, vnb3,
+                    q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, ith, nth);
+        } else {
+            iqk_fused_delta_net_avx2_shard_t1<128>(n_heads, gqa_ratio, repeat_type, n_seqs, vnb2, vnb3,
+                    q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, ith, nth);
+        }
+    } else {
+        if (head_dim == 64) {
+            iqk_fused_delta_net_avx2_rows_multi<64>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+                    q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, saved_steps, state_step_stride, ith, nth);
+        } else {
+            iqk_fused_delta_net_avx2_rows_multi<128>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+                    q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, saved_steps, state_step_stride, ith, nth);
+        }
+    }
     return true;
 #else
     return iqk_fused_delta_net(head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
