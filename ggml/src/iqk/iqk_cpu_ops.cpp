@@ -644,6 +644,42 @@ float iqk_exp_with_thresh(int n, float * logits, float max, float min) {
     //return result[0] + result[1];
 }
 
+int iqk_argmax(int n, const float * x) {
+    int i = 0, best = 0;
+#if defined __AVX2__ || defined __ARM_NEON
+    // Only a block with a larger value is searched for its position.
+    constexpr int k_block = 1024;
+    for (; i + k_block <= n; i += k_block) {
+        float max = x[best];
+#ifdef __AVX2__
+        // max_ps returns the second operand if one is NaN, so NaNs are skipped
+        __m256 vm[4];
+        for (int k = 0; k < 4; ++k) vm[k] = _mm256_set1_ps(max);
+        for (int j = i; j < i + k_block; j += 32) {
+            for (int k = 0; k < 4; ++k) vm[k] = _mm256_max_ps(_mm256_loadu_ps(x + j + 8*k), vm[k]);
+        }
+        alignas(32) float tmp[8];
+        _mm256_store_ps(tmp, _mm256_max_ps(_mm256_max_ps(vm[0], vm[1]), _mm256_max_ps(vm[2], vm[3])));
+        for (float v : tmp) max = std::max(max, v);
+#else
+        float32x4_t vm[4];
+        for (int k = 0; k < 4; ++k) vm[k] = vdupq_n_f32(max);
+        for (int j = i; j < i + k_block; j += 16) {
+            for (int k = 0; k < 4; ++k) vm[k] = vmaxnmq_f32(vm[k], vld1q_f32(x + j + 4*k));
+        }
+        max = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(vm[0], vm[1]), vmaxnmq_f32(vm[2], vm[3])));
+#endif
+        if (max > x[best]) {
+            for (best = i; x[best] != max; ++best);
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        if (x[i] > x[best]) best = i;
+    }
+    return best;
+}
+
 bool iqk_ssm_conv4(int nr, int nc, int nt,
         uint64_t nb01, uint64_t nb10, uint64_t nb11, uint64_t nb21,
         const float * x0_in, const float * s0_in, const float * c_in,

@@ -738,9 +738,7 @@ llama_token llama_sample_token_greedy_logits_impl(struct llama_sampling * smpl, 
 
     const int64_t t_start_sample_us = ggml_time_us();
 
-    const float * max_iter = std::max_element(logits, logits + n_logits);
-
-    llama_token result = (llama_token) (max_iter - logits);
+    llama_token result = iqk_argmax(n_logits, logits);
     if (smpl) {
         smpl->t_sample_us += ggml_time_us() - t_start_sample_us;
         smpl->n_sample++;
