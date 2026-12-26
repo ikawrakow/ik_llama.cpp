@@ -1,5 +1,6 @@
-// Upload from a sharded weight whose original was released, without CUDA or a NUMA topology:
-// the node copies are plain vectors and the destination is a CPU backend buffer.
+// Upload from a sharded weight whose original was released, without CUDA or a NUMA topology: the node copies are
+// plain vectors and the destination is a CPU backend buffer. Runs with 2 to GGML_NUMA_MAX_NODES copies, and checks
+// that ggml_numa_owner_rows partitions a weight's rows between that many nodes.
 #undef NDEBUG
 #include "ggml-numa-impl.h"
 #include "ggml-alloc.h"
@@ -9,7 +10,28 @@
 #include <cstring>
 #include <vector>
 
-int main() {
+// the nodes' ranges are contiguous, cover every row, end on multiples of 16 except the last, and are within
+// 16 rows of rows/n; with two nodes the boundary is ggml_numa_owner_boundary
+static void check_owner_rows() {
+    for (int64_t rows : {16, 32, 48, 64, 96, 768, 1000, 2880, 4096, 5120, 14336}) {
+        for (int n = 2; n <= GGML_NUMA_MAX_NODES; ++n) {
+            int64_t prev = 0;
+            for (int k = 0; k < n; ++k) {
+                int64_t r0, r1;
+                ggml_numa_owner_rows(rows, k, n, &r0, &r1);
+                assert(r0 == prev && r0 <= r1);
+                assert(k == n - 1 ? r1 == rows : r1 % 16 == 0);
+                assert(r1 - r0 >= rows / n - 16 && r1 - r0 <= rows / n + 16);
+                prev = r1;
+            }
+        }
+        int64_t r0, r1;
+        ggml_numa_owner_rows(rows, 0, 2, &r0, &r1);
+        assert(r1 == ggml_numa_owner_boundary(rows));
+    }
+}
+
+static void check_upload(int n) {
     constexpr int rows = 64;
 
     ggml_context * ctx = ggml_init({1 << 20, nullptr, true});
@@ -19,14 +41,23 @@ int main() {
     const size_t bytes = ggml_nbytes(w);
 
     // The original is deliberately stale. Only the owner has valid bytes.
-    std::vector<unsigned char> host(bytes), expected(bytes), n0(bytes), n1(bytes);
+    std::vector<unsigned char> host(bytes), expected(bytes);
+    std::vector<std::vector<unsigned char>> node(n, std::vector<unsigned char>(bytes));
     for (size_t i = 0; i < bytes; ++i) {
         expected[i] = 1 + i%251;
-        (i%unit < unit/2 ? n0 : n1)[i] = expected[i];
+        const int64_t row = (int64_t) ((i % unit) / w->nb[1]);
+        for (int k = 0; k < n; ++k) {
+            int64_t r0, r1;
+            ggml_numa_owner_rows(rows, k, n, &r0, &r1);
+            if (row >= r0 && row < r1) node[k][i] = expected[i];
+        }
     }
     w->data = host.data();
     ggml_tensor * up = ggml_view_3d(ctx, w, 16, rows, 4, w->nb[1], w->nb[2], unit);
-    ggml_numa_copies copies = {{n0.data(), n1.data()}, 0};
+    ggml_numa_copies copies = {{nullptr}, 0};
+    for (int k = 0; k < n; ++k) {
+        copies.data[k] = node[k].data();
+    }
     w->data_numa = &copies;
     ggml_numa_tensor_set_shard_unit(w, rows);
     assert(ggml_numa_tensor_shard_unit(up) == rows);
@@ -55,7 +86,11 @@ int main() {
     };
     check(dst, w, 0, bytes, bytes);                         // whole tensor
     check(dst, w, 2*unit, 4*unit + 512, 4*unit + 512);     // experts plus padding
-    check(dst, w, unit/2 - 7, 19, 19);                     // across the owner boundary
+    for (int k = 0; k < n - 1; ++k) {                      // across each owner boundary
+        int64_t r0, r1;
+        ggml_numa_owner_rows(rows, k, n, &r0, &r1);
+        if (r1 > 0) check(dst, w, r1*w->nb[1] - 7, 19, 19);
+    }
     check(dup, up, 0, ggml_nbytes(up), ggml_nbytes(up));   // strided view
     check(dup, up, 6*unit, 2*unit, unit);                  // last up expert, clipped
 
@@ -70,4 +105,11 @@ int main() {
     ggml_free(dctx);
     ggml_backend_free(backend);
     ggml_free(ctx);
+}
+
+int main() {
+    check_owner_rows();
+    for (int n = 2; n <= GGML_NUMA_MAX_NODES; ++n) {
+        check_upload(n);
+    }
 }
