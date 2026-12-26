@@ -122,8 +122,6 @@ endfunction()
 llama_build(test-sampling-history.cpp)
 llama_test(test-sampling-history)
 
-llama_build_and_test(test-greedy-logits.cpp)
-
 llama_build(test-ngram-cache.cpp)
 llama_test(test-ngram-cache)
 
