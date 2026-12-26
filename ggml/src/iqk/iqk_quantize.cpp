@@ -1096,100 +1096,123 @@ void quantize_row_q8_1_x4_T(const float * x, Block * y, int64_t k) {
         }
     }
 #else
-    for (int i = 0; i < nb; i++) {
-        int i4 = i/4, ir = i%4;
-        // Load elements into 4 AVX vectors
+    const __m256 signBit = _mm256_set1_ps( -0.0f );
+    const __m256i perm   = _mm256_setr_epi32( 0, 4, 1, 5, 2, 6, 3, 7 );
+    const __m256i m1     = _mm256_set1_epi16( 1 );
+    const __m128  v127   = _mm_set1_ps( 127.0f );
+    const __m128  vone   = _mm_set1_ps( 1.0f );
+    const __m128  vzero  = _mm_setzero_ps();
+
+    auto quant_block = [&](const float * xb, __m256 mul, void * dst_qs) -> int {
+        __m256i i0 = _mm256_cvtps_epi32( _mm256_mul_ps( _mm256_loadu_ps( xb +  0 ), mul ) );
+        __m256i i1 = _mm256_cvtps_epi32( _mm256_mul_ps( _mm256_loadu_ps( xb +  8 ), mul ) );
+        __m256i i2 = _mm256_cvtps_epi32( _mm256_mul_ps( _mm256_loadu_ps( xb + 16 ), mul ) );
+        __m256i i3 = _mm256_cvtps_epi32( _mm256_mul_ps( _mm256_loadu_ps( xb + 24 ), mul ) );
+
+        __m256i p01 = _mm256_packs_epi32( i0, i1 );
+        __m256i p23 = _mm256_packs_epi32( i2, i3 );
+        __m256i q8  = _mm256_permutevar8x32_epi32( _mm256_packs_epi16( p01, p23 ), perm );
+        _mm256_storeu_si256( (__m256i *)dst_qs, q8 );
+
+        return hsum_i32_8( _mm256_madd_epi16( m1, _mm256_add_epi16( p01, p23 ) ) );
+    };
+
+    const int n4 = nb / 4;
+    for (int i4 = 0; i4 < n4; ++i4) {
+        __m128 m4[4];
+        for (int ir = 0; ir < 4; ++ir) {
+            const float * xb = x + 32*ir;
+            __m256 m01 = _mm256_max_ps( _mm256_andnot_ps( signBit, _mm256_loadu_ps( xb +  0 ) ),
+                                        _mm256_andnot_ps( signBit, _mm256_loadu_ps( xb +  8 ) ) );
+            __m256 m23 = _mm256_max_ps( _mm256_andnot_ps( signBit, _mm256_loadu_ps( xb + 16 ) ),
+                                        _mm256_andnot_ps( signBit, _mm256_loadu_ps( xb + 24 ) ) );
+            __m256 m   = _mm256_max_ps( m01, m23 );
+            m4[ir]     = _mm_max_ps( _mm256_extractf128_ps( m, 1 ), _mm256_castps256_ps128( m ) );
+        }
+        _MM_TRANSPOSE4_PS( m4[0], m4[1], m4[2], m4[3] );
+        __m128 max4 = _mm_max_ps( _mm_max_ps( m4[0], m4[1] ), _mm_max_ps( m4[2], m4[3] ) );
+        __m128 d4   = _mm_div_ps( max4, v127 );
+
+        if constexpr (std::is_same_v<Block, block_q8_1>) {
+            alignas(16) float ds[4];
+            _mm_store_ps( ds, d4 );
+            for (int ir = 0; ir < 4; ++ir) {
+                y4[i4].d[ir] = GGML_FP32_TO_FP16( ds[ir] );
+            }
+            const __m128 id4 = _mm_blendv_ps( vzero, _mm_div_ps( vone, d4 ), _mm_cmpgt_ps( d4, vzero ) );
+            const __m256 mul0 = _mm256_broadcastss_ps( id4 );
+            const __m256 mul1 = _mm256_broadcastss_ps( _mm_permute_ps( id4, 0x55 ) );
+            const __m256 mul2 = _mm256_broadcastss_ps( _mm_permute_ps( id4, 0xaa ) );
+            const __m256 mul3 = _mm256_broadcastss_ps( _mm_permute_ps( id4, 0xff ) );
+            y4[i4].d[4] = GGML_FP32_TO_FP16( ds[0] * quant_block( x +  0, mul0, y4[i4].qs +  0 ) );
+            y4[i4].d[5] = GGML_FP32_TO_FP16( ds[1] * quant_block( x + 32, mul1, y4[i4].qs + 32 ) );
+            y4[i4].d[6] = GGML_FP32_TO_FP16( ds[2] * quant_block( x + 64, mul2, y4[i4].qs + 64 ) );
+            y4[i4].d[7] = GGML_FP32_TO_FP16( ds[3] * quant_block( x + 96, mul3, y4[i4].qs + 96 ) );
+        } else {
+            const __m128i u       = _mm_castps_si128( d4 );
+            const __m128i abs_u   = _mm_and_si128( u, _mm_set1_epi32( 0x7fffffff ) );
+            const __m128i is_nan  = _mm_cmpgt_epi32( abs_u, _mm_set1_epi32( 0x7f800000 ) );
+            const __m128i lsb     = _mm_and_si128( _mm_srli_epi32( u, 16 ), _mm_set1_epi32( 1 ) );
+            const __m128i rne     = _mm_srli_epi32( _mm_add_epi32( _mm_add_epi32( u, _mm_set1_epi32( 0x7fff ) ), lsb ), 16 );
+            const __m128i nan_v   = _mm_or_si128( _mm_srli_epi32( u, 16 ), _mm_set1_epi32( 0x40 ) );
+            const __m128i bf16_32 = _mm_blendv_epi8( rne, nan_v, is_nan );
+            _mm_storel_epi64( (__m128i *)y4[i4].d, _mm_packus_epi32( bf16_32, bf16_32 ) );
+            d4 = _mm_castsi128_ps( _mm_slli_epi32( bf16_32, 16 ) );
+
+            const __m128 id4 = _mm_blendv_ps( vzero, _mm_div_ps( vone, d4 ), _mm_cmpgt_ps( d4, vzero ) );
+            const __m256 mul0 = _mm256_broadcastss_ps( id4 );
+            const __m256 mul1 = _mm256_broadcastss_ps( _mm_permute_ps( id4, 0x55 ) );
+            const __m256 mul2 = _mm256_broadcastss_ps( _mm_permute_ps( id4, 0xaa ) );
+            const __m256 mul3 = _mm256_broadcastss_ps( _mm_permute_ps( id4, 0xff ) );
+            auto * i16 = (int16_t *)y4[i4].d;
+            i16[4] = quant_block( x +  0, mul0, y4[i4].qs +  0 );
+            i16[5] = quant_block( x + 32, mul1, y4[i4].qs + 32 );
+            i16[6] = quant_block( x + 64, mul2, y4[i4].qs + 64 );
+            i16[7] = quant_block( x + 96, mul3, y4[i4].qs + 96 );
+        }
+        x += 128;
+    }
+
+    for (int i = nb4; i < nb; ++i) {
         __m256 v0 = _mm256_loadu_ps( x );
         __m256 v1 = _mm256_loadu_ps( x + 8 );
         __m256 v2 = _mm256_loadu_ps( x + 16 );
         __m256 v3 = _mm256_loadu_ps( x + 24 );
         x += 32;
 
-        // Compute max(abs(e)) for the block
-        const __m256 signBit = _mm256_set1_ps( -0.0f );
-        __m256 maxAbs = _mm256_andnot_ps( signBit, v0 );
-        maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, v1 ) );
-        maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, v2 ) );
-        maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, v3 ) );
-
+        __m256 maxAbs = _mm256_max_ps(
+                _mm256_max_ps( _mm256_andnot_ps( signBit, v0 ), _mm256_andnot_ps( signBit, v1 ) ),
+                _mm256_max_ps( _mm256_andnot_ps( signBit, v2 ), _mm256_andnot_ps( signBit, v3 ) ) );
         __m128 max4 = _mm_max_ps( _mm256_extractf128_ps( maxAbs, 1 ), _mm256_castps256_ps128( maxAbs ) );
         max4 = _mm_max_ps( max4, _mm_movehl_ps( max4, max4 ) );
         max4 = _mm_max_ss( max4, _mm_movehdup_ps( max4 ) );
-        const float max_scalar = _mm_cvtss_f32( max4 );
+        float d = _mm_cvtss_f32( max4 ) / 127.f;
 
-        // Quantize these floats
-        float d = max_scalar / 127.f;
         if constexpr (std::is_same_v<Block, block_q8_1>) {
-            if (i < nb4) {
-                y4[i4].d[ir] = GGML_FP32_TO_FP16(d);
-            } else {
-                y[i].d = GGML_FP32_TO_FP16(d);
-            }
+            y[i].d = GGML_FP32_TO_FP16( d );
         } else {
-            auto t = GGML_FP32_TO_BF16(d);
-            d = ggml_bf16_to_fp32(t);
-            if (i < nb4) {
-                y4[i4].d[ir] = t.bits;
-            } else {
-                y[i].d = t.bits;
-            }
+            auto t = GGML_FP32_TO_BF16( d );
+            d = GGML_BF16_TO_FP32( t );
+            y[i].d = t.bits;
         }
-        const float id = d > 0 ? 1/d : 0.f;
+        const float id = d > 0 ? 1.f/d : 0.f;
         const __m256 mul = _mm256_set1_ps( id );
 
-        // Apply the multiplier
-        v0 = _mm256_mul_ps( v0, mul );
-        v1 = _mm256_mul_ps( v1, mul );
-        v2 = _mm256_mul_ps( v2, mul );
-        v3 = _mm256_mul_ps( v3, mul );
+        __m256i i0 = _mm256_cvtps_epi32( _mm256_mul_ps( v0, mul ) );
+        __m256i i1 = _mm256_cvtps_epi32( _mm256_mul_ps( v1, mul ) );
+        __m256i i2 = _mm256_cvtps_epi32( _mm256_mul_ps( v2, mul ) );
+        __m256i i3 = _mm256_cvtps_epi32( _mm256_mul_ps( v3, mul ) );
 
-        // Round to nearest integer
-        v0 = _mm256_round_ps( v0, _MM_ROUND_NEAREST );
-        v1 = _mm256_round_ps( v1, _MM_ROUND_NEAREST );
-        v2 = _mm256_round_ps( v2, _MM_ROUND_NEAREST );
-        v3 = _mm256_round_ps( v3, _MM_ROUND_NEAREST );
-
-        // Convert floats to integers
-        __m256i i0 = _mm256_cvtps_epi32( v0 );
-        __m256i i1 = _mm256_cvtps_epi32( v1 );
-        __m256i i2 = _mm256_cvtps_epi32( v2 );
-        __m256i i3 = _mm256_cvtps_epi32( v3 );
-
-        // Compute the sum of the quants and set y[i].s
-        int isum = hsum_i32_8(_mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
+        __m256i p01 = _mm256_packs_epi32( i0, i1 );
+        __m256i p23 = _mm256_packs_epi32( i2, i3 );
+        int isum = hsum_i32_8( _mm256_madd_epi16( m1, _mm256_add_epi16( p01, p23 ) ) );
         if constexpr (std::is_same_v<Block, block_q8_1>) {
-            if (i < nb4) {
-                y4[i4].d[ir+4] = GGML_FP32_TO_FP16(d * isum);
-            } else {
-                y[i].s = GGML_FP32_TO_FP16(d * isum);
-            }
+            y[i].s = GGML_FP32_TO_FP16( d * isum );
         } else {
-            if (i < nb4) {
-                auto i16 = (int16_t *)y4[i4].d;
-                i16[ir+4] = isum;
-            } else {
-                auto i16 = (int16_t *)&y[i].s;
-                i16[0] = isum;
-            }
+            ((int16_t *)&y[i].s)[0] = isum;
         }
-
-        // Convert int32 to int16
-        i0 = _mm256_packs_epi32( i0, i1 );  // 0, 1, 2, 3,  8, 9, 10, 11,  4, 5, 6, 7, 12, 13, 14, 15
-        i2 = _mm256_packs_epi32( i2, i3 );  // 16, 17, 18, 19,  24, 25, 26, 27,  20, 21, 22, 23, 28, 29, 30, 31
-                                            // Convert int16 to int8
-        i0 = _mm256_packs_epi16( i0, i2 );  // 0, 1, 2, 3,  8, 9, 10, 11,  16, 17, 18, 19,  24, 25, 26, 27,  4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31
-
-        // We got our precious signed bytes, but the order is now wrong
-        // These AVX2 pack instructions process 16-byte pieces independently
-        // The following instruction is fixing the order
-        const __m256i perm = _mm256_setr_epi32( 0, 4, 1, 5, 2, 6, 3, 7 );
-        i0 = _mm256_permutevar8x32_epi32( i0, perm );
-
-        if (i < nb4) {
-            _mm256_storeu_si256((__m256i *)y4[i4].qs + ir, i0);
-        } else {
-            _mm256_storeu_si256((__m256i *)y[i].qs, i0);
-        }
+        __m256i q8 = _mm256_permutevar8x32_epi32( _mm256_packs_epi16( p01, p23 ), perm );
+        _mm256_storeu_si256( (__m256i *)y[i].qs, q8 );
     }
 #endif
 }
