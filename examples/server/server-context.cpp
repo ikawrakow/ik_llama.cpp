@@ -5278,6 +5278,16 @@ void server_context::speculative_decoding_accept() {
             }
         }
 
+        // a restore after a rejected draft can decode again and replace the logits
+        std::vector<completion_token_output> results(ids.size());
+        for (int i = 0; i < (int) ids.size(); ++i) {
+            results[i].tok = ids[i];
+            results[i].prob = 1.0f;
+            if (slot.sparams.n_probs > 0) {
+                populate_token_probs(slot, results[i], slot.params.post_sampling_probs, params_base.special, slot.i_batch_dft[i]);
+            }
+        }
+
         slot.i_batch_dft.clear();
         slot.drafted.clear();
         slot.draft_proposal_dists.clear();
@@ -5326,21 +5336,16 @@ void server_context::speculative_decoding_accept() {
         bool rewind_failed = false;
         size_t i = 0;
         for (; i < ids.size(); ++i) {
-            completion_token_output result;
+            completion_token_output & result = results[i];
 
             slot.n_decoded += 1;
 
-            result.tok = ids[i];
             result.text_to_send = common_token_to_piece(ctx, result.tok, accept_special_token(slot, result.tok));
-            result.prob = 1.0f; // set later
             if (i > 0) {
                 // buffer_and_check_string_ban needs to have cache_tokens and n_past updated as more token is processed
                 // does not work if they are added all at once
                 slot.cache_tokens.push_back(ids[i - 1]);
                 slot.n_past++;
-            }
-            if (slot.sparams.n_probs > 0) {
-                populate_token_probs(slot, result, slot.params.post_sampling_probs, params_base.special, i);
             }
 
             slot.ctx_sampling->n_rewind = 0;
