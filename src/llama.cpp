@@ -7588,7 +7588,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             };
 
-            if (n_kv >= 1024 && n_tokens >= 32) {
+            const bool need_full_mask = data || data_f16 || data_swa || data_swa_f16;
+            if (need_full_mask && n_kv >= 1024 && n_tokens >= 32) {
                 int n_thread = std::max(1, int(std::thread::hardware_concurrency()/2));
                 int npt = (n_kv + n_thread - 1)/n_thread;
                 auto compute = [&batch, &mask_kv_self, &hparams, &cparams, &noalibi_f16, n_tokens, n_kv, n_swa_eff, npt, data, data_swa, data_f16, data_swa_f16] (int ith) {
@@ -7715,7 +7716,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     }
                 }
             }
-            else {
+            else if (need_full_mask) {
 
             // For causal attention, use only the previous KV cells
             // of the correct sequence for each token of the batch.
