@@ -154,6 +154,35 @@ bool iqk_fa_indexed_kv_heads_rows(int int_type_k, int int_type_v, int Dk, int Dv
 // The multi-token path re-reads every chunk once per query token, so the K+V bytes of a chunk
 // should stay inside L2.
 static constexpr size_t kChunkL2Budget = 512*1024;
+static constexpr int kMultiTokenGqaSplitKMaxNq = 16;
+static constexpr int kMultiTokenGqaSplitKMinNk = 4096;
+
+static inline int iqk_fa_swa_effective_nek1(int nek1, int neq1, int n_swa, bool has_mask) {
+    if (n_swa > 0 && has_mask) {
+        constexpr int kMinBatch = 256;
+        int ntokens = std::max(kMinBatch, neq1 + kMinBatch - 2);
+        int nblock  = (ntokens + n_swa + kMinBatch - 1)/kMinBatch;
+        int first   = nek1 - nblock*kMinBatch;
+        if (first > 0) return nek1 - first;
+    }
+    return nek1;
+}
+
+static inline bool iqk_fa_use_multi_token_gqa_split_k(
+        bool has_rel_bias, int neq1, int neq2, int neq3, int rk2, int rv2, int nek1, int nek2, int nth) {
+    if (has_rel_bias || neq3 != 1 || rk2 <= 1 || rk2 != rv2 || nek2 <= 1 || nek1/32 <= 1 || nth < 1) {
+        return false;
+    }
+    if (neq1 >= 2 && neq1 <= 7) {
+        return true;
+    }
+    if (neq1 >= 8 && neq1 <= kMultiTokenGqaSplitKMaxNq && nek1 >= kMultiTokenGqaSplitKMinNk) {
+        int ntg   = nth/simple_gcd(neq2*neq3, nth);
+        int neq1g = (neq1 + ntg - 1)/ntg;
+        return neq1g <= rk2;
+    }
+    return false;
+}
 
 static inline int iqk_fa_split_k_max_nk(size_t kv_row_bytes) {
     if (kv_row_bytes == 0) return 0;
@@ -257,17 +286,17 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
         //return work_size * nth;
     }
     int rk2 = Q->ne[2]/K->ne[2];
+    const int eff_nek1 = iqk_fa_swa_effective_nek1(K->ne[1], Q->ne[1], dst->op_params[4], dst->src[3] != nullptr);
+    // multi-token GQA split-K (2..16 query tokens), must match iqk_flash_attn_noalibi
+    if (iqk_fa_use_multi_token_gqa_split_k(dst->src[6] != nullptr, Q->ne[1], Q->ne[2], Q->ne[3], rk2, Q->ne[2]/V->ne[2], eff_nek1, K->ne[2], nth)) {
+        const int max_nk = iqk_fa_split_k_max_nk(ggml_row_size(K->type, K->ne[0]) + ggml_row_size(V->type, V->ne[0]));
+        int nstep_k = iqk_fa_split_k_max_steps(eff_nek1, K->ne[2], nth, max_nk);
+        size_t result_size = (V->ne[0] + 16)*rk2*sizeof(float)*Q->ne[1];
+        return nstep_k*result_size;
+    }
     size_t size = 0;
     if (Q->ne[1] >= 8 && K->type == GGML_TYPE_Q8_0) {
         size = ggml_row_size(GGML_TYPE_Q8_0, K->ne[0]) * K->ne[1]*K->ne[2]*K->ne[3];
-    }
-    // multi-token GQA split-K (2..7 query tokens), must match iqk_flash_attn_noalibi
-    if (!dst->src[6] && Q->ne[1] >= 2 && Q->ne[1] <= 7 && Q->ne[3] == 1 && rk2 > 1 && Q->ne[2]/V->ne[2] == rk2 &&
-        K->ne[2] > 1 && nth >= 1 && K->ne[1]/32 > 1) {
-        const int max_nk = iqk_fa_split_k_max_nk(ggml_row_size(K->type, K->ne[0]) + ggml_row_size(V->type, V->ne[0]));
-        int nstep_k = iqk_fa_split_k_max_steps(K->ne[1], K->ne[2], nth, max_nk);
-        size_t result_size = (V->ne[0] + 16)*rk2*sizeof(float)*Q->ne[1];
-        return size + nstep_k*result_size;
     }
     if (Q->ne[1] == 1 && Q->ne[3] == 1 && Q->ne[2]/K->ne[2] > 1 && nth >= 1 && (K->ne[1]/32 > 1 || dst->src[6])) {
         if (K->ne[2] > 1) {
@@ -601,8 +630,9 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
 
     int int_type_k = int_type_k_in;
     auto work_buffer = work_buffer_in;
+    const bool use_mt_gqa_split_k = iqk_fa_use_multi_token_gqa_split_k(rs != nullptr, neq1, neq2, neq3, rk2, rv2, nek1, nek2, nth);
     // The no-mask padding path needs row-addressable K.
-    if (neq1 >= 8 && (mask || nek1%32 == 0)) {
+    if (!use_mt_gqa_split_k && neq1 >= 8 && (mask || nek1%32 == 0)) {
         uint64_t row_size = 0;
         work_buffer = iqk_repack_k(int_type_k, Dk, nek1, nek2, nek3, stride_k, nbk2, nbk3, k, work_buffer_in, ith, nth, int_type_k, row_size);
         if (int_type_k != int_type_k_in) {
@@ -772,10 +802,10 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
         }
     }
 
-    // GQA split-K for 2..7 query tokens (e.g. speculative decoding): same scheme as the
+    // GQA split-K for 2..16 query tokens (e.g. speculative decoding): same scheme as the
     // single-token path below, each chunk is processed for every query token.
     // Must match the multi-token branch of iqk_fa_work_buffer_size.
-    if (!rs && neq3 == 1 && rk2 > 1 && rk2 == rv2 && neq1 >= 2 && neq1 <= 7 && nek2 > 1 && nek1/32 > 1 && nth >= 1) {
+    if (use_mt_gqa_split_k) {
         const size_t result_size_tok = (Dv + 16)*rk2*sizeof(float);
         const size_t result_size     = result_size_tok*neq1;
         const int max_nk = iqk_fa_split_k_max_nk(ggml_row_size(ggml_type(int_type_k_in), Dk) + ggml_row_size(ggml_type(int_type_v), Dv));
