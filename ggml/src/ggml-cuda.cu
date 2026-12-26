@@ -3964,7 +3964,7 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
     auto src0 = dst->src[0];
     auto src1 = dst->src[1];
     auto ids  = dst->src[2];
-    if (!ggml_is_quantized(src0->type) || ids->ne[1] > 1) return -1;
+    if (!ctx.fusion || !ggml_cuda_mmvq_type_supported(src0->type) || ids->ne[1] > 4) return -1;
     if (src0->type == GGML_TYPE_NVFP4_KS) return -1;
     auto softcap = graph->nodes[i+1];
     if (softcap->op != GGML_OP_SOFTCAP || softcap->src[0] != dst) return -1;
@@ -3973,6 +3973,12 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
         relu->src[0] != softcap || relu->src[1] != softcap) return -1;
     auto down = graph->nodes[i+3];
     if (down->op != GGML_OP_MUL_MAT_ID || down->src[1] != relu || down->src[2] != ids) return -1;
+    if (!ggml_cuda_mmvq_type_supported(down->src[0]->type)) return -1;
+    // relu is not computed: a LoRA on the down experts reads it
+    for (int j = i + 4; j < graph->n_nodes; ++j) {
+        if (graph->nodes[j]->src[1] == relu) return -1;
+        if (graph->nodes[j]->op == GGML_OP_MUL_MAT_ID) break;
+    }
     //printf("%s: could fuse mul_mat_id(%s) -> softcap(%s) -> relu(%s) -> down(%s)\n", __func__, src0->name, softcap->name, relu->name, down->src[0]->name);
 
     const int device_id = ctx.device;
@@ -3988,7 +3994,7 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
     local_src1.nb[2] = local_src1.nb[3] = 0;
     local_src1.ne[1] = local_src1.ne[2] = local_src1.ne[3] = 1;
 
-    const int Ny = 1;
+    const int Ny = ids->ne[1];
 
     const int64_t src1_padded_col_size = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_quantized(ctx.pool());
@@ -3999,10 +4005,14 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
             src0->type, stream);
     CUDA_CHECK(cudaGetLastError());
 
-    ggml_cuda_op_mul_mat_vec_q_id(ctx, src0, &local_src1, ids, &local_dst, nullptr,
-        (const char *)src0->data, nullptr, src1_quantized.get(), (float *)dst->data,
-        0, src0->ne[1], 1, src1_padded_col_size, stream);
-    CUDA_CHECK(cudaGetLastError());
+    auto local_ids = *ids;
+    for (int iy = 0; iy < Ny; ++iy) {
+        local_ids.data = (char *)ids->data + iy*ids->nb[1];
+        ggml_cuda_op_mul_mat_vec_q_id(ctx, src0, &local_src1, &local_ids, &local_dst, nullptr,
+            (const char *)src0->data, nullptr, src1_quantized.get() + iy*src_1_ddq_size, (float *)((char *)dst->data + iy*dst->nb[2]),
+            0, src0->ne[1], 1, src1_padded_col_size, stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     //// TODO: fuse this into ggml_cuda_op_mul_mat_vec_q_id
     //ggml_cuda_op_softcap_relu(ctx, relu);
@@ -4032,10 +4042,13 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
     auto local_src0 = *down->src[0];
     local_src0.ne[2] = local_src0.ne[3] = 1;
 
-    ggml_cuda_op_mul_mat_vec_q_id(ctx, &local_src0, &local_src1, ids, &local_next, nullptr,
-            (const char *)down->src[0]->data, nullptr, dst_quantized.get(), (float *)down->data,
-                            0, down->src[0]->ne[1], 1, dst_padded_col_size, stream);
-    CUDA_CHECK(cudaGetLastError());
+    for (int iy = 0; iy < Ny; ++iy) {
+        local_ids.data = (char *)ids->data + iy*ids->nb[1];
+        ggml_cuda_op_mul_mat_vec_q_id(ctx, &local_src0, &local_src1, &local_ids, &local_next, nullptr,
+            (const char *)down->src[0]->data, nullptr, dst_quantized.get() + iy*dst_ddq_size, (float *)((char *)down->data + iy*down->nb[2]),
+            0, down->src[0]->ne[1], 1, dst_padded_col_size, stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     return i+3;
 }
