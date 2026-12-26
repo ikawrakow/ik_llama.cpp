@@ -498,6 +498,17 @@ bool llama_numa_weight_plan::build(const llama_model & model, bool before_load) 
         }
     }
 
+    // -muge loads two contiguous views, then llama_repack_up_gate_exps interleaves
+    // them per expert. Plan for the final layout in both passes.
+    for (const auto & l : model.layers) {
+        const auto * ug = l.ffn_up_gate_exps;
+        if (ug && !ug->extra && l.ffn_gate_exps && l.ffn_up_exps &&
+                l.ffn_gate_exps->view_src == ug && l.ffn_up_exps->view_src == ug &&
+                views[ug].size() == 2) {
+            views.erase(ug);
+        }
+    }
+
     // a tied output head (output == token_embd, or a view of it): compare roots and data ranges
     auto root_of = [](const ggml_tensor * t) { while (t && t->view_src) t = t->view_src; return t; };
     auto shares_output = [&](const ggml_tensor * t) {

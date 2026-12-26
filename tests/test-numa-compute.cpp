@@ -151,6 +151,7 @@ int main() {
         {"fused_up_gate",     ggml_fused_up_gate(ctx, up.w, gate.w, x, GGML_UNARY_OP_SILU),
                               ggml_fused_up_gate(ctx, up.ref, gate.ref, x, GGML_UNARY_OP_SILU)},
         {"mul_mat_id",        ggml_mul_mat_id(ctx, exps.w, xe, ids), ggml_mul_mat_id(ctx, exps.ref, xe, ids)},
+        {"mul_mat_id merged", ggml_mul_mat_id(ctx, merged.w, xe, ids), ggml_mul_mat_id(ctx, merged.ref, xe, ids)},
         {"moe_up_gate",       ggml_moe_up_gate(ctx, up_e.w, gate_e.w, xe, ids, GGML_UNARY_OP_SILU),
                               ggml_moe_up_gate(ctx, up_e.ref, gate_e.ref, xe, ids, GGML_UNARY_OP_SILU)},
         {"moe_up_gate merged", ggml_moe_up_gate(ctx, merged.w, nullptr, xe, ids, GGML_UNARY_OP_SILU),
