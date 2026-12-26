@@ -10701,6 +10701,11 @@ struct llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    if (params.n_seq_max > (uint32_t) llama_seq_set::max_seq) {
+        LLAMA_LOG_ERROR("%s: n_seq_max = %u exceeds the maximum of %d sequences\n", __func__, params.n_seq_max, llama_seq_set::max_seq);
+        return nullptr;
+    }
+
     if (model->arch == LLM_ARCH_OPENPANGU) {
         std::string error_msg;
         if (!llama_openpangu_validate_latent_cache_types(params.type_k, params.type_v, &error_msg)) {
