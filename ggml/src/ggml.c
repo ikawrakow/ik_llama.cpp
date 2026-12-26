@@ -11568,6 +11568,25 @@ struct ggml_tensor * ggml_indexer_mask(
     return result;
 }
 
+struct ggml_tensor * ggml_compact_indexer_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * topk,
+            int                   npad) {
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(topk->type == GGML_TYPE_I32);
+    GGML_ASSERT(topk->ne[1] <= mask->ne[1] && topk->ne[2] == mask->ne[2] && topk->ne[3] == mask->ne[3]);
+    GGML_ASSERT(npad >= topk->ne[0] && npad <= mask->ne[0]);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, mask->type, npad, mask->ne[1], mask->ne[2], mask->ne[3]);
+    result->src[0] = mask;
+    result->src[1] = topk;
+    result->op = GGML_OP_MASK_TOPK;
+    result->op_params[0] = 1;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_visible_mask(
             struct ggml_context * ctx,
             struct ggml_tensor  * n_visible,
