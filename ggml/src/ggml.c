@@ -19919,13 +19919,102 @@ static bool ggml_compute_forward_moe_clear_empty(
 
 // ggml_compute_forward_mul_mat_id
 
+struct mmid_row_mapping {
+    int32_t i1;
+    int32_t i2;
+};
+
+#define GGML_MOE_ACT_BLOCK   128
+#define GGML_MOE_ACT_CHUNK   256
+#define GGML_MOE_ACT_COLUMNS 1024
+
+static size_t ggml_moe_act_work_size(void) {
+    return GGML_PAD(GGML_MOE_ACT_COLUMNS*(GGML_MOE_ACT_BLOCK*sizeof(float) + sizeof(struct mmid_row_mapping)), 64);
+}
+
+static bool ggml_moe_can_fuse_act(const struct ggml_cgraph * cgraph, int i) {
+#if GGML_USE_IQK_MULMAT && defined(GGML_EXPERT_CHUNKING)
+    if (i + 2 >= cgraph->n_nodes || ggml_is_numa()) {
+        return false;
+    }
+    const struct ggml_tensor * up  = cgraph->nodes[i];
+    const struct ggml_tensor * cap = cgraph->nodes[i+1];
+    const struct ggml_tensor * act = cgraph->nodes[i+2];
+    if (up->op != GGML_OP_MUL_MAT_ID || cap->op != GGML_OP_SOFTCAP || act->op != GGML_OP_FUSED_MUL_UNARY ||
+        cap->src[0] != up || act->src[0] != cap || act->src[1] != cap ||
+        (enum ggml_unary_op)act->op_params[0] != GGML_UNARY_OP_RELU) {
+        return false;
+    }
+    if (up->type != GGML_TYPE_F32 || act->type != GGML_TYPE_F32 || act->data != up->data ||
+        !ggml_is_contiguous(up) || !ggml_is_contiguous(act) ||
+        up->ne[0] % GGML_MOE_ACT_BLOCK != 0 || up->ne[2] < 32 || up->ne[3] != 1 || up->src[1]->ne[1] != 1) {
+        return false;
+    }
+    const struct ggml_tensor * src0 = up->src[0];
+    const enum ggml_type vec_dot_type = ggml_mul_mat_vec_dot_type(src0, up->ne[2], GGML_OP_MUL_MAT_ID);
+    const struct mmid_row_mapping row = { 0, 0 };
+    if (!iqk_mul_mat_moe(GGML_MOE_ACT_BLOCK, 1, src0->ne[0], 1, src0->type, src0->data, src0->nb[1],
+                vec_dot_type, up->src[1]->data, ggml_row_size(vec_dot_type, src0->ne[0]),
+                (float *)up->data, up->nb[1], up->nb[2], &row, 1, 1)) {
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(i);
+    return false;
+#endif
+}
+
+#if GGML_USE_IQK_MULMAT && defined(GGML_EXPERT_CHUNKING)
+static void ggml_moe_up_act_chunk(
+        const struct ggml_tensor * up, const struct ggml_tensor * act,
+        int cur_a, int first, int last, const struct mmid_row_mapping * rows, int n_rows,
+        enum ggml_type vec_dot_type, const char * src1, float * work) {
+
+    const struct ggml_tensor * src0 = up->src[0];
+    const char * src0_cur = (const char *)src0->data + cur_a*src0->nb[2];
+    const size_t src1_row_size = ggml_row_size(vec_dot_type, src0->ne[0]);
+
+    struct mmid_row_mapping * work_rows = (struct mmid_row_mapping *)(work + GGML_MOE_ACT_COLUMNS*GGML_MOE_ACT_BLOCK);
+
+    float cap[2];
+    memcpy(cap, act->src[0]->op_params, sizeof(cap));
+
+    const int n_part = (n_rows + GGML_MOE_ACT_COLUMNS - 1)/GGML_MOE_ACT_COLUMNS;
+    for (int ip = 0; ip < n_part; ++ip) {
+        const int c0 = (int64_t)n_rows*ip/n_part;
+        const int nc = (int64_t)n_rows*(ip + 1)/n_part - c0;
+        for (int c = 0; c < nc; ++c) {
+            work_rows[c] = (struct mmid_row_mapping) { c, rows[c0 + c].i2 };
+        }
+        for (int row = first; row < last; row += GGML_MOE_ACT_BLOCK) {
+            const bool ok = iqk_mul_mat_moe(GGML_MOE_ACT_BLOCK, nc, src0->ne[0], 1,
+                    src0->type, src0_cur + row*src0->nb[1], src0->nb[1],
+                    vec_dot_type, src1, src1_row_size,
+                    work, GGML_MOE_ACT_BLOCK*sizeof(float), 0, work_rows, 0, 1);
+            GGML_ASSERT(ok);
+            for (int c = 0; c < nc; ++c) {
+                const struct mmid_row_mapping m = rows[c0 + c];
+                float * x = work + c*GGML_MOE_ACT_BLOCK;
+                float * y = (float *)((char *)act->data + m.i1*act->nb[1] + m.i2*act->nb[2]) + row;
+                ggml_vec_softcap_relu_f32(GGML_MOE_ACT_BLOCK, x, y, cap[0], cap[1]);
+            }
+        }
+    }
+}
+#endif
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
-              struct ggml_tensor * dst) {
+              struct ggml_tensor * dst,
+        const struct ggml_tensor * act) {
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
+
+    GGML_UNUSED(act);
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -19974,11 +20063,6 @@ static void ggml_compute_forward_mul_mat_id(
     char * wdata_src1_end = (src1->type == vec_dot_type) ?
             (char *) params->wdata :
             (char *) params->wdata + GGML_PAD(ggml_row_size(vec_dot_type, src1->ne[0])*ggml_nrows(src1), sizeof(int64_t));
-
-    struct mmid_row_mapping {
-        int32_t i1;
-        int32_t i2;
-    };
 
     int64_t * matrix_row_counts = (int64_t *) (wdata_src1_end); // [n_as]
     struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *)(matrix_row_counts + n_as); // [n_as][ne11]
@@ -20070,7 +20154,9 @@ static void ggml_compute_forward_mul_mat_id(
         ggml_numa_expert_rows(own_x, own_node, ne01, &e_r0, &e_nr);
         atomic_int * counter = own_x ? ggml_numa_chunk_counter(params->shared, own_node) : &params->shared->current_chunk;
 
-        const int chunks_per_expert = MAX(1, MIN(own_nth, (int)(e_nr / 32)));
+        const int chunks_per_expert = act ? (int)((ne01 + GGML_MOE_ACT_CHUNK - 1)/GGML_MOE_ACT_CHUNK) :
+            MAX(1, MIN(own_nth, (int)(e_nr / 32)));
+        float * act_work = act ? (float *)(GGML_PAD((uintptr_t)(matrix_rows + n_as*ne12), 64) + ith*ggml_moe_act_work_size()) : NULL;
 
         int total_chunks = 0;
         for (int a = 0; a < n_as; a++) {
@@ -20096,7 +20182,12 @@ static void ggml_compute_forward_mul_mat_id(
 
             const char * src0_cur = src0_data + cur_a*nb02 + e_r0*nb01;
 
-            if (!iqk_mul_mat_moe(e_nr, matrix_row_counts[cur_a], ne00, ne11,
+            if (act && !idle) {
+                const int first = local_chunk*GGML_MOE_ACT_CHUNK;
+                ggml_moe_up_act_chunk(dst, act, cur_a, first, MIN(ne01, first + GGML_MOE_ACT_CHUNK),
+                        matrix_rows + cur_a*ne12, matrix_row_counts[cur_a], vec_dot_type, (const char *)wdata_mm, act_work);
+            }
+            else if (!iqk_mul_mat_moe(e_nr, matrix_row_counts[cur_a], ne00, ne11,
                         src0->type, src0_cur, nb01,
                         vec_dot_type, (const char *)wdata_mm, row_size_mm,
                         (float *)dst->data + e_r0, nb1, nb2,
@@ -29658,7 +29749,9 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_MUL_MAT_ID:
             {
-                ggml_compute_forward_mul_mat_id(params, tensor);
+                const struct ggml_tensor * act = ggml_moe_can_fuse_act(cgraph, i) ? cgraph->nodes[i+2] : NULL;
+                ggml_compute_forward_mul_mat_id(params, tensor, act);
+                if (act) i += 2;
             } break;
         case GGML_OP_MOE_FUSED_UP_GATE:
             {
@@ -32055,6 +32148,9 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                     cur += GGML_PAD(cur, sizeof(int64_t));       // align
                     cur += n_as * sizeof(int64_t);               // matrix_row_counts
                     cur += n_as * src1->ne[2] * sizeof(int64_t); // matrix_rows
+                    if (ggml_moe_can_fuse_act(cgraph, i)) {
+                        cur += 64 + n_tasks * ggml_moe_act_work_size();
+                    }
                 } break;
             case GGML_OP_MOE_FUSED_UP_GATE:
                 {
