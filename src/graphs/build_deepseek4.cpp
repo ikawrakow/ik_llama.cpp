@@ -1282,7 +1282,7 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
     auto & slot_in   = is_a ? lctx.dsv4.inputs.csa : lctx.dsv4.inputs.hca;
     auto & slot_plan = is_a ? lctx.dsv4.csa_plan   : lctx.dsv4.hca_plan;
     auto & slot_ctx  = is_a ? lctx.dsv4.csa_ctx    : lctx.dsv4.hca_ctx;
-    ggml_tensor * slot_k = is_a ? lctx.dsv4.cache.csa_k[il] : lctx.dsv4.cache.hca_k[il];
+    ggml_tensor * slot_k = is_a ? lctx.dsv4.cache.csa_k[il] : is_b ? lctx.dsv4.cache.hca_k[il] : nullptr;
     const bool slot_ready = (is_a || is_b) && slot_in.state_pos != nullptr && slot_plan.state_pos.size() > 0;
 
     if (shared && slot_ready && hparams.dsv41_is_kv_source(il)) {
