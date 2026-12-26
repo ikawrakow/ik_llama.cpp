@@ -2588,6 +2588,12 @@ extern "C" {
             struct ggml_tensor  * mask,
             struct ggml_tensor  * topk);
 
+    GGML_API struct ggml_tensor * ggml_compact_indexer_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * topk,
+            int                   npad);
+
     // n_visible is I32 [1, n_rows]; row i of the result is 0 in its first n_visible[i] columns, -INFINITY after
     GGML_API struct ggml_tensor * ggml_visible_mask(
             struct ggml_context * ctx,

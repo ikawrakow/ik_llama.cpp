@@ -291,10 +291,8 @@ static ggml_tensor * qwen4exp_qsa_mask(
         ggml_cgraph       * gf,
         ggml_tensor       * cur,
         ggml_tensor       * inp_pos,
-        ggml_tensor       * KQ_mask,
         int                 il,
-        const llm_build_cb & cb,
-        ggml_tensor      ** top_k_out) {
+        const llm_build_cb & cb) {
     const llama_hparams  & hparams = bctx.hparams;
     const llama_model    & model   = bctx.model;
     const llama_kv_cache & kv_self = bctx.kv_self;
@@ -302,7 +300,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
     ggml_tensor * kr_cache = il < (int) kv_self.kr_l.size() ? kv_self.kr_l[il] : nullptr;
     ggml_tensor * kp_cache = il < (int) kv_self.kp_l.size() ? kv_self.kp_l[il] : nullptr;
     if (!kr_cache || !kp_cache || !model.layers[il].indexer_k_proj) {
-        return KQ_mask;
+        return nullptr;
     }
 
     const int32_t idx_dim  = hparams.indexer_head_size;
@@ -441,7 +439,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
     // still had to run: it is the only chance these blocks get to enter the cache
     if (width >= n_kv) {
         ggml_build_forward_expand(gf, kp_all);
-        return KQ_mask;
+        return nullptr;
     }
 
     ggml_tensor * q = llm_build_context::llm_build_lora_mm(lctx, ctx0, model.layers[il].indexer_q_proj, cur);
@@ -483,8 +481,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
         selected = ggml_concat(ctx0, selected, inp->tail_cells, 0);
         selected = ggml_reshape_4d_ext(ctx0, selected, GGML_TYPE_I32, stride*n_top + r-1, n_tokens, 1, 1);
         ggml_build_forward_expand(gf, selected);
-        *top_k_out = selected;
-        return ggml_indexer_mask(ctx0, KQ_mask, selected);
+        return selected;
     }
 
     auto cut_mask = inp->cut_mask;
@@ -499,10 +496,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
         fused->src[6] = inp->blk_mask;
         cb(fused, "qsa_top_k", il);
         ggml_build_forward_expand(gf, fused);
-        ggml_tensor * mask = ggml_indexer_mask(ctx0, KQ_mask, fused);
-        cb(mask, "qsa_mask", il);
-        *top_k_out = fused;
-        return mask;
+        return fused;
     }
 
     ggml_tensor * score = ggml_mul_mat(ctx0, pooled,
@@ -528,11 +522,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
     ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, expanded, width));
     cb(top_k, "qsa_top_k", il);
 
-    ggml_tensor * mask = ggml_indexer_mask(ctx0, KQ_mask, top_k);
-    cb(mask, "qsa_mask", il);
-    *top_k_out = top_k;
-
-    return mask;
+    return top_k;
 }
 
 static bool qwen4exp_qsa_gather(
@@ -569,7 +559,10 @@ static bool qwen4exp_qsa_gather(
     const int32_t width   = top_k->ne[0];
 
     // not worth the extra copy until the cache is a few times the selection width
-    if (3*n_pad > bctx.n_kv) {
+    //if (3*n_pad > bctx.n_kv) {
+    //    return false;
+    //}
+    if (n_pad > bctx.n_kv) {
         return false;
     }
 
@@ -595,18 +588,22 @@ static bool qwen4exp_qsa_gather(
     *v_out = ggml_view_3d(ctx0, v, n_embd_head_v, n_pad, n_head_kv, v->nb[2], v->nb[1], 0);
     cb(*v_out, "qsa_v_sel", il);
 
-    // gather the mask too: a selected cell can belong to another sequence or lie past its end
-    ggml_tensor * m = ggml_view_2d(ctx0, KQ_mask, 1, bctx.n_kv, ggml_element_size(KQ_mask), 0);
-    m = ggml_get_rows(ctx0, m, ggml_reshape_1d(ctx0, top_k, width));
-    cb(m, "gather_m", il);
-    ggml_tensor * tail = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pad*KQ_mask->ne[1] - width);
-    tail = ggml_fill_inplace(ctx0, tail, -INFINITY);
-    m = ggml_concat(ctx0, ggml_reshape_1d(ctx0, m, width), tail, 0);
-    cb(m, "m_concat", il);
-    m = ggml_cast(ctx0, m, GGML_TYPE_F16);
-    cb(m, "m_cast", il);
-    *mask_out = ggml_reshape_2d(ctx0, m, n_pad, KQ_mask->ne[1]);
-    cb(*mask_out, "qsa_mask_sel", il);
+    auto mask = ggml_compact_indexer_mask(ctx0, KQ_mask, idx, n_pad);
+    cb(mask, "qsa_mask_sel", il);
+    *mask_out = mask;
+
+    //// gather the mask too: a selected cell can belong to another sequence or lie past its end
+    //ggml_tensor * m = ggml_view_2d(ctx0, KQ_mask, 1, bctx.n_kv, ggml_element_size(KQ_mask), 0);
+    //m = ggml_get_rows(ctx0, m, ggml_reshape_1d(ctx0, top_k, width));
+    //cb(m, "gather_m", il);
+    //ggml_tensor * tail = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pad*KQ_mask->ne[1] - width);
+    //tail = ggml_fill_inplace(ctx0, tail, -INFINITY);
+    //m = ggml_concat(ctx0, ggml_reshape_1d(ctx0, m, width), tail, 0);
+    //cb(m, "m_concat", il);
+    //m = ggml_cast(ctx0, m, GGML_TYPE_F16);
+    //cb(m, "m_cast", il);
+    //*mask_out = ggml_reshape_2d(ctx0, m, n_pad, KQ_mask->ne[1]);
+    //cb(*mask_out, "qsa_mask_sel", il);
 
     return true;
 }
@@ -729,17 +726,13 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         } else {
             // the indexer reads the same block input as q/k/v, and returns the causal mask
             // itself when the layer carries no compression ratio
-            ggml_tensor * top_k = nullptr;
-            ggml_tensor * mask = hparams.is_qsa(il)
-                ? qwen4exp_qsa_mask(*this, ctx0, lctx, gf, cur, inp_pos, KQ_mask, il, cb, &top_k)
-                : KQ_mask;
+            auto top_k = hparams.is_qsa(il) ? qwen4exp_qsa_mask(*this, ctx0, lctx, gf, cur, inp_pos, il, cb) : nullptr;
 
+            auto mask = KQ_mask;
             ggml_tensor * k_sel = nullptr;
             ggml_tensor * v_sel = nullptr;
-            const int32_t n_pad = top_k
-                ? GGML_PAD(top_k->ne[0], llama_kv_cache::get_padding(cparams.flash_attn)) : 0;
-            const bool gathered = top_k &&
-                qwen4exp_qsa_gather(*this, ctx0, top_k, n_pad, KQ_mask, il, cb, &k_sel, &v_sel, &mask);
+            const int32_t n_pad = top_k ? GGML_PAD(top_k->ne[0], llama_kv_cache::get_padding(cparams.flash_attn)) : 0;
+            const bool gathered = top_k && qwen4exp_qsa_gather(*this, ctx0, top_k, n_pad, KQ_mask, il, cb, &k_sel, &v_sel, &mask);
 
             ggml_tensor * selected = nullptr;
             if (top_k && !gathered && flash_attn && !kv_self.k_l[il]->extra && !kv_self.v_l[il]->extra) {
@@ -750,6 +743,10 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                     ggml_build_forward_expand(gf, selected);
                     mask = nullptr;
                 }
+            }
+
+            if (top_k && !selected && !gathered) {
+                mask = ggml_indexer_mask(ctx0, KQ_mask, top_k);
             }
 
             const int n_nodes = gf->n_nodes;
