@@ -1370,6 +1370,9 @@ static bool llama_kv_cache_init(
         if (!llama_model_is_gemma4_mtp_assistant(&model)) {
             LLAMA_LOG_WARN("%s: --swa-compress is not implemented for this model; ignoring\n", __func__);
         }
+    } else if (cparams.swa_compress && cparams.n_seq_max > 1) {
+        LLAMA_LOG_WARN("%s: --swa-compress is single-sequence only; disabling compaction for n_seq_max = %u\n",
+                __func__, cparams.n_seq_max);
     } else if (cparams.swa_compress) {
         std::vector<uint32_t> plan((size_t) hparams.n_layer, kv_size);
         bool any = false;
@@ -8802,7 +8805,7 @@ static int llama_decode_internal(
                 ++grouped;
             }
             n_tokens = grouped;
-        } else if (llm_arch_is_hybrid(model.arch) &&
+        } else if (llm_arch_is_hybrid(model.arch) && !llm_arch_is_dsv4(model.arch) &&
                 n_tokens > 1 &&
                 batch_all.n_seq_id != nullptr &&
                 batch_all.seq_id != nullptr) {
