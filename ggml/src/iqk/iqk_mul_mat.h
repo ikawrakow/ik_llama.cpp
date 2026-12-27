@@ -96,6 +96,16 @@ typedef bool iqk_fused_delta_net_fn(int head_dim, int n_heads, int gqa_ratio, in
         const float * state_in, float * out_data, float * state_out, float * saved_steps, int state_step_stride, int ith, int nth);
 
 IQK_API iqk_fused_delta_net_fn iqk_fused_delta_net;
+
+// as iqk_fused_delta_net, with buffers laid out for n_lay >= n_tokens tokens and ckpt_mode 1 = state-before-batch + operand log
+IQK_API bool iqk_fused_delta_net_ex(int head_dim, int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
+        size_t vnb1, size_t vnb2, size_t vnb3,
+        const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
+        const float * state_in, float * out_data, float * state_out, float * saved_steps, int state_step_stride, int ith, int nth,
+        int n_lay, int ckpt_mode);
+
+// true when iqk_fused_delta_net_ex() handles this head size (it returns false otherwise)
+IQK_API bool iqk_fused_delta_net_ex_supported(int head_dim);
 #ifdef GGML_NUMA_SHARD
 IQK_API iqk_fused_delta_net_fn iqk_fused_delta_net_shard;
 #endif

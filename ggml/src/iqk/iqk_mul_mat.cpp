@@ -2124,12 +2124,22 @@ IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repea
     }
 }
 #endif
+// LLAMA_DN_S0_FUSE=1: ckpt_mode 1 writes the pre-batch state s0 from the registers the t=0 state update
+// already loads, instead of a separate pass over the state. Arithmetic unchanged.
+static inline bool dn_s0_fuse_enabled() {
+    static const bool v = []{ const char * e = getenv("LLAMA_DN_S0_FUSE"); return e && *e == '1'; }();
+    return v;
+}
 template <int head_dim, int shard_rows = 0>
 void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
         size_t vnb1, size_t vnb2, size_t vnb3,
         const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
         const float * state_in, float * out_data, float * state_out, float * saved_steps, int state_step_stride, int ith, int nth,
-        int shard_head = 0, int first_row = 0) {
+        int shard_head = 0, int first_row = 0, int n_lay = -1, int ckpt_mode = 0) {
+    // n_lay: token count the q/k/g/beta/out buffers were laid out for (-1: n_tokens). A replay runs the first
+    // n_tokens of a longer batch through this same code, so the state it produces is bit-identical.
+    // ckpt_mode 1: save the state before the batch plus per-token operands behind it; rollback replays them.
+    if (n_lay < 0) n_lay = n_tokens;
 #ifdef __ARM_NEON
     iqk_fused_delta_net_neon_impl<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
             q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, saved_steps, state_step_stride, ith, nth);
@@ -2160,6 +2170,19 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
     static_assert(head_dim % 8 == 0);
 #endif
 
+    // operand log layout behind the saved state (floats): q | k | v[head][token][dim] | g | beta
+    const size_t log_qk = (size_t) head_dim * n_lay * (n_heads/gqa_ratio) * n_seqs;
+    const size_t log_gb = (size_t) n_lay * n_heads * n_seqs;
+    float * log_base = (ckpt_mode >= 1 && saved_steps) ? saved_steps + state_step_stride : nullptr;
+    float * log_v    = log_base ? log_base + 2*log_qk : nullptr;
+    const bool s0_fuse_on = log_base && ckpt_mode == 1 && dn_s0_fuse_enabled();
+    if (log_base && ith == 0) {
+        std::memcpy(log_base,          q_data, log_qk*sizeof(float));
+        std::memcpy(log_base + log_qk, k_data, log_qk*sizeof(float));
+        std::memcpy(log_v + (size_t) head_dim*n_lay*n_heads*n_seqs,      g_data,    log_gb*sizeof(float));
+        std::memcpy(log_v + (size_t) head_dim*n_lay*n_heads*n_seqs + log_gb, beta_data, log_gb*sizeof(float));
+    }
+
     const float scale = 1.0f / sqrtf((float) head_dim);
 
 #ifdef __AVX512F__
@@ -2174,12 +2197,13 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
         const int head_idx  = h_idx % n_heads;
         const int head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads/gqa_ratio);
 
-        const int qkv_head_offset_kq  = batch_idx * (head_dim * n_tokens * n_heads/gqa_ratio) + head_idx_kq * (head_dim * n_tokens);
+        const int qkv_head_offset_kq  = batch_idx * (head_dim * n_lay * n_heads/gqa_ratio) + head_idx_kq * (head_dim * n_lay);
         const int qkv_token_stride = head_dim;
-        const int g_batch_offset   = batch_idx * n_tokens * n_heads;
+        const int g_batch_offset   = batch_idx * n_lay * n_heads;
         const int state_head_offset = batch_idx * (head_dim * head_dim * n_heads) + head_idx * (head_dim * head_dim) + first_row;
-        const int out_head_offset  = batch_idx * (head_dim * n_heads * n_tokens) + head_idx * head_dim + first_row;
+        const int out_head_offset  = batch_idx * (head_dim * n_heads * n_lay) + head_idx * head_dim + first_row;
         const int out_token_stride = head_dim * n_heads;
+        float * s0f = log_base ? saved_steps + state_head_offset : nullptr;
 
         auto copy_state = [](float * dst, const float * src) {
             if constexpr (rows == head_dim) {
@@ -2203,6 +2227,17 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
                 for (int i = 0; i < head_dim * head_dim; ++i) {
                     state[i] = state_in[state_head_offset + i];
                 }
+            }
+        }
+        if (log_base) {
+            if (ckpt_mode == 1 && !s0_fuse_on) {
+                // state before the batch; only read back on a rollback
+                std::memcpy(saved_steps + state_head_offset, state, (size_t) head_dim * head_dim * sizeof(float));
+            }
+            for (int t = 0; t < n_tokens; ++t) {
+                std::memcpy(log_v + ((size_t) h_idx*n_lay + t)*head_dim,
+                        v_data + (size_t) batch_idx * vnb3 + (size_t) head_idx * vnb2 + (size_t) t * vnb1 + first_row,
+                        head_dim*sizeof(float));
             }
         }
 
@@ -2286,6 +2321,7 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
                 auto vk = _mm512_set1_ps(k_t[col]);
                 for (int j = 0; j < rows/16; ++j) {
                     auto vs = _mm512_loadu_ps(state + col * head_dim + 16*j);
+                    if (s0f && s0_fuse_on && t == 0) _mm512_storeu_ps(s0f + col * head_dim + 16*j, vs);
                     vs = _mm512_fmadd_ps(v_prime[j], vk, _mm512_mul_ps(vs, vd));
                     vs = _mm512_max_ps(vmin, _mm512_min_ps(vmax, vs));
                     _mm512_storeu_ps(state + col * head_dim + 16*j, vs);
@@ -2317,6 +2353,7 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
                 auto vk = _mm256_set1_ps(k_t[col]);
                 for (int row = 0; row < head_dim; row += 8) {
                     auto vs = _mm256_loadu_ps(state + col * head_dim + row);
+                    if (s0f && s0_fuse_on && t == 0) _mm256_storeu_ps(s0f + col * head_dim + row, vs);
                     auto vn = _mm256_loadu_ps(v_new_buf + row);
                     vs = _mm256_fmadd_ps(vn, vk, _mm256_mul_ps(vs, vd));
                     auto mask_l = _mm256_cmp_ps(vs, vmin, _CMP_LT_OQ);
@@ -2338,7 +2375,7 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
 #endif
 #endif
 
-            if (saved_steps && t + 1 < n_tokens) {
+            if (saved_steps && !log_base && t + 1 < n_tokens) {
                 float * this_state = saved_steps + state_head_offset + t * state_step_stride;
                 copy_state(this_state, state);
             }
@@ -2408,6 +2445,30 @@ bool iqk_fused_delta_net(int head_dim, int n_heads, int gqa_ratio, int repeat_ty
                 out_data, state_out, saved_steps, state_step_stride, ith, nth);
     }
     return true;
+}
+
+bool iqk_fused_delta_net_ex(int head_dim, int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
+        size_t vnb1, size_t vnb2, size_t vnb3,
+        const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
+        const float * state_in, float * out_data, float * state_out, float * saved_steps, int state_step_stride, int ith, int nth,
+        int n_lay, int ckpt_mode) {
+    if (head_dim == 64) {
+        iqk_fused_delta_net_impl<64>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+                q_data, k_data, v_data, g_data, beta_data, state_in,
+                out_data, state_out, saved_steps, state_step_stride, ith, nth, 0, 0, n_lay, ckpt_mode);
+        return true;
+    }
+    if (head_dim == 128) {
+        iqk_fused_delta_net_impl<128>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+                q_data, k_data, v_data, g_data, beta_data, state_in,
+                out_data, state_out, saved_steps, state_step_stride, ith, nth, 0, 0, n_lay, ckpt_mode);
+        return true;
+    }
+    return false;
+}
+
+bool iqk_fused_delta_net_ex_supported(int head_dim) {
+    return head_dim == 64 || head_dim == 128;
 }
 
 #ifdef GGML_NUMA_SHARD
@@ -3389,6 +3450,17 @@ bool iqk_fused_delta_net(int, int, int, int, int, int,
         size_t, size_t, size_t,
         const float *, const float *, const float *, const float *, const float *,
         const float *, float *, float *, float *, int, int, int) {
+    return false;
+}
+
+bool iqk_fused_delta_net_ex(int, int, int, int, int, int,
+        size_t, size_t, size_t,
+        const float *, const float *, const float *, const float *, const float *,
+        const float *, float *, float *, float *, int, int, int, int, int) {
+    return false;
+}
+
+bool iqk_fused_delta_net_ex_supported(int) {
     return false;
 }
 

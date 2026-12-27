@@ -2839,13 +2839,19 @@ static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backen
         size_t ssm_bytes, size_t conv_bytes,
         ggml_tensor * s_l, ggml_tensor * per_step_ssm, ggml_tensor * per_step_conv,
         std::unordered_set<ggml_backend_t> & backends_to_sync,
-        std::vector<ggml_host_copy_range> * host_copies) {
+        std::vector<ggml_host_copy_range> * host_copies,
+        std::vector<ggml_dn_replay_job> * replay_jobs = nullptr) {
     if (host_copies && s_l->buffer && per_step_ssm->buffer && per_step_conv->buffer &&
         ggml_backend_buffer_is_host(s_l->buffer) && ggml_backend_buffer_is_host(per_step_ssm->buffer) &&
         ggml_backend_buffer_is_host(per_step_conv->buffer)) {
         const size_t slot_off = slot * s_l->nb[1];
-        host_copies->push_back({ (char *) s_l->data + slot_off + conv_bytes,
-                                 (const char *) per_step_ssm->data + (size_t) step * ssm_bytes, ssm_bytes });
+        if (replay_jobs && ggml_dn_replay_available(per_step_ssm->data)) {
+            // LLAMA_DN_REPLAY: the buffer holds the pre-batch state + operand log, not one state per step
+            replay_jobs->push_back({ (char *) s_l->data + slot_off + conv_bytes, per_step_ssm->data, step });
+        } else {
+            host_copies->push_back({ (char *) s_l->data + slot_off + conv_bytes,
+                                     (const char *) per_step_ssm->data + (size_t) step * ssm_bytes, ssm_bytes });
+        }
         host_copies->push_back({ (char *) s_l->data + slot_off,
                                  (const char *) per_step_conv->data + (size_t) step * conv_bytes, conv_bytes });
         return;
@@ -2887,6 +2893,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
     std::unordered_set<ggml_backend_t> backends_to_sync;
     // host-resident states are collected and copied at once, in parallel, after the loop
     std::vector<ggml_host_copy_range> host_copies;
+    std::vector<ggml_dn_replay_job> replay_jobs;
     const uint32_t n_layer = (uint32_t) s_l.size();
 
     for (uint32_t il = 0; il < n_layer; ++il) {
@@ -2936,7 +2943,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
                 (size_t) ckpt.per_step_max_allocated * sizeof(float);
             restore_recurrent_cache_tensors(step, slot, sched, ssm_bytes, conv_bytes,
                 s_l[il], per_step_ssm.front(), per_step_conv.front(),
-                backends_to_sync, &host_copies);
+                backends_to_sync, &host_copies, &replay_jobs);
         } else {
             auto split_sl = (const ggml_split_tensor_t *) s_l[il]->extra;
             for (int id = 0; id < split_sl->n_device; ++id) {
@@ -2967,6 +2974,10 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
     }
     for (const auto & c : host_copies) {
         memcpy(c.dst, c.src, c.bytes);
+    }
+    if (!replay_jobs.empty() && !ggml_dn_replay_run(replay_jobs.data(), (int) replay_jobs.size())) {
+        LLAMA_LOG_ERROR("%s: recurrent state replay failed (step %d)\n", __func__, step);
+        return false;
     }
 
     return true;

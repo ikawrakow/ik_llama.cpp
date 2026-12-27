@@ -3158,6 +3158,15 @@ extern "C" {
         size_t       bytes;
     };
     GGML_API bool              ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_items);
+    // LLAMA_DN_REPLAY=1: recurrent-state rollback by replay (see ggml.c). `state` is the live state of one layer,
+    // `ckpt_buf` its per-step checkpoint buffer, `step` the index a per-step restore would have used.
+    struct ggml_dn_replay_job {
+        void       * state;
+        const void * ckpt_buf;
+        int          step;
+    };
+    GGML_API bool              ggml_dn_replay_available(const void * ckpt_buf);
+    GGML_API bool              ggml_dn_replay_run(const struct ggml_dn_replay_job * jobs, int n_jobs);
     // same as ggml_graph_compute() but the work data is allocated as a part of the context
     // note: the drawback of this API is that you must have ensured that the context has enough memory for the work data
     GGML_API enum ggml_status  ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int n_threads);
