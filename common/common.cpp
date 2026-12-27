@@ -581,6 +581,77 @@ static std::vector<int32_t> cpu_affinity_filter(const std::vector<int32_t> & cpu
     return result;
 }
 
+#elif defined(_WIN32)
+std::vector<int32_t> cpu_get_math_cpus()       { return {}; }
+std::vector<int32_t> cpu_get_efficiency_cpus() { return {}; }
+
+// One logical CPU per physical core, intersected with the process affinity mask.
+static std::vector<int32_t> win_cpu_detect_primaries() {
+    std::vector<int32_t> primaries;
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask  = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) || proc_mask == 0) {
+        proc_mask = sys_mask != 0 ? sys_mask : ~(DWORD_PTR)0;
+    }
+    DWORD len = 0;
+    GetLogicalProcessorInformation(nullptr, &len);
+    if (len == 0) {
+        return primaries;
+    }
+    std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> buf(len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) + 1);
+    if (!GetLogicalProcessorInformation(buf.data(), &len)) {
+        return primaries;
+    }
+    const size_t n = len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION);
+    for (size_t i = 0; i < n; ++i) {
+        const auto & e = buf[i];
+        if (e.Relationship != RelationProcessorCore) {
+            continue;
+        }
+        DWORD_PTR m = e.ProcessorMask & proc_mask;
+        if (m == 0) {
+            continue;
+        }
+        int cpu = 0;
+        while (cpu < 64 && ((m >> cpu) & 1) == 0) {
+            ++cpu;
+        }
+        if (cpu < 64) {
+            primaries.push_back(cpu);
+        }
+    }
+    std::sort(primaries.begin(), primaries.end());
+    return primaries;
+}
+
+static std::vector<int32_t> cpu_affinity_auto_cpus() {
+    static const std::vector<int32_t> cpus = win_cpu_detect_primaries();
+    return cpus;
+}
+
+static std::vector<int32_t> cpu_affinity_auto_cpus_draft() {
+    return cpu_affinity_auto_cpus();
+}
+
+static std::vector<int32_t> cpu_affinity_filter(const std::vector<int32_t> & cpus) {
+    if (cpus.empty()) {
+        return cpus;
+    }
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask  = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) {
+        return cpus;
+    }
+    std::vector<int32_t> result;
+    for (const int32_t cpu : cpus) {
+        if (cpu >= 0 && cpu < 64 && ((proc_mask >> cpu) & 1)) {
+            result.push_back(cpu);
+        } else {
+            fprintf(stderr, "warning: CPU %d is outside the process affinity, ignored\n", cpu);
+        }
+    }
+    return result;
+}
 #else
 std::vector<int32_t> cpu_get_math_cpus()       { return {}; }
 std::vector<int32_t> cpu_get_efficiency_cpus() { return {}; }
