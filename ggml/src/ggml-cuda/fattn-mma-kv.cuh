@@ -28,9 +28,9 @@ static __device__ __forceinline__ uint4 fattn_mma_expand_q4_0(const char * row, 
 }
 #endif // CP_ASYNC_AVAILABLE
 
-template<int D, ggml_type type_KV, int rows = tile_A::I, int tile_stride = D/2 + 4, int src_D = D>
+template<int D, ggml_type type_KV, int rows = tile_A::I, int tile_stride = D/2 + 4, int src_D = D, bool use_sparse = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_stage_inplace(
-        const void * kv, int row0, int stride, half2 * tile, int k0 = 0) {
+        const void * kv, int row0, int stride, half2 * tile, int k0 = 0, const int * kv_idx = nullptr) {
 #ifdef CP_ASYNC_AVAILABLE
     constexpr int row_bytes = fattn_mma_raw_row_bytes<type_KV>(D);
     half2 * warp_tile = tile + threadIdx.y*rows*tile_stride;
@@ -50,6 +50,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_stage_inplace(
         for (int i = threadIdx.x; i < rows*units; i += WARP_SIZE) {
             const int col = unit*(i%units);
             const char * ptr = src + int64_t(i/units)*stride + col;
+            if constexpr (use_sparse) {
+                const int row = max(kv_idx[threadIdx.y*rows + i/units], 0);
+                ptr = (const char *)kv + int64_t(row)*stride + fattn_mma_raw_row_bytes<type_KV>(k0) + col;
+            }
             if constexpr (unit == 16) {
                 cp_async_cg_16<0>(dst + unit*i, ptr);
             } else {
@@ -58,7 +62,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_stage_inplace(
         }
     }
 #else
-    GGML_UNUSED(kv); GGML_UNUSED(row0); GGML_UNUSED(stride); GGML_UNUSED(tile); GGML_UNUSED(k0);
+    GGML_UNUSED(kv); GGML_UNUSED(row0); GGML_UNUSED(stride); GGML_UNUSED(tile); GGML_UNUSED(k0); GGML_UNUSED(kv_idx);
     NO_DEVICE_CODE;
 #endif
 }
@@ -113,10 +117,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_expand_inplace(
 #endif
 }
 
-template<int D, ggml_type type_KV, int rows, int tile_stride, int src_D>
+template<int D, ggml_type type_KV, int rows, int tile_stride, int src_D, bool use_sparse = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_inplace(
-        const void * kv, int row0, int stride, half2 * tile, int k0) {
-    flash_attn_ext_f16_stage_inplace<D, type_KV, rows, tile_stride, src_D>(kv, row0, stride, tile, k0);
+        const void * kv, int row0, int stride, half2 * tile, int k0, const int * kv_idx = nullptr) {
+    flash_attn_ext_f16_stage_inplace<D, type_KV, rows, tile_stride, src_D, use_sparse>(kv, row0, stride, tile, k0, kv_idx);
     cp_async_wait_all();
     ggml_cuda_syncwarp();
     flash_attn_ext_f16_expand_inplace<D, type_KV, rows, tile_stride>(tile);
