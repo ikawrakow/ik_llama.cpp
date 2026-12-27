@@ -961,7 +961,7 @@ void quantize_row_q8_0_x4(const float * x, void * vy, int64_t k) {
             }
         }
     }
-#else
+#elif defined(__AVX2__)
     for (int i = 0; i < nb; i++) {
         int i4 = i/4, ir = i%4;
         // Load elements into 4 AVX vectors
@@ -1007,14 +1007,10 @@ void quantize_row_q8_0_x4(const float * x, void * vy, int64_t k) {
         __m256i i3 = _mm256_cvtps_epi32( v3 );
 
         // Convert int32 to int16
-        i0 = _mm256_packs_epi32( i0, i1 );  // 0, 1, 2, 3,  8, 9, 10, 11,  4, 5, 6, 7, 12, 13, 14, 15
-        i2 = _mm256_packs_epi32( i2, i3 );  // 16, 17, 18, 19,  24, 25, 26, 27,  20, 21, 22, 23, 28, 29, 30, 31
-                                            // Convert int16 to int8
-        i0 = _mm256_packs_epi16( i0, i2 );  // 0, 1, 2, 3,  8, 9, 10, 11,  16, 17, 18, 19,  24, 25, 26, 27,  4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31
+        i0 = _mm256_packs_epi32( i0, i1 );
+        i2 = _mm256_packs_epi32( i2, i3 );
+        i0 = _mm256_packs_epi16( i0, i2 );
 
-        // We got our precious signed bytes, but the order is now wrong
-        // These AVX2 pack instructions process 16-byte pieces independently
-        // The following instruction is fixing the order
         const __m256i perm = _mm256_setr_epi32( 0, 4, 1, 5, 2, 6, 3, 7 );
         i0 = _mm256_permutevar8x32_epi32( i0, perm );
 
@@ -1022,6 +1018,32 @@ void quantize_row_q8_0_x4(const float * x, void * vy, int64_t k) {
             _mm256_storeu_si256((__m256i *)y4[i4].qs + ir, i0);
         } else {
             _mm256_storeu_si256((__m256i *)y[i].qs, i0);
+        }
+    }
+#else
+    for (int i = 0; i < nb; i++) {
+        int i4 = i/4, ir = i%4;
+        float amax = 0.0f;
+        for (int j = 0; j < QK8_0; j++) {
+            float a = fabsf(x[i*QK8_0 + j]);
+            if (a > amax) amax = a;
+        }
+        const float d = amax / 127.0f;
+        const float id = d > 0 ? 1.0f/d : 0.0f;
+        if (i < nb4) {
+            y4[i4].d[ir] = GGML_FP32_TO_FP16(d);
+        } else {
+            y[i].d = GGML_FP32_TO_FP16(d);
+        }
+        for (int j = 0; j < QK8_0; j++) {
+            int val = (int)roundf(x[i*QK8_0 + j] * id);
+            if (val > 127) val = 127;
+            if (val < -128) val = -128;
+            if (i < nb4) {
+                y4[i4].qs[ir*QK8_0 + j] = (int8_t)val;
+            } else {
+                y[i].qs[j] = (int8_t)val;
+            }
         }
     }
 #endif
@@ -1095,7 +1117,7 @@ void quantize_row_q8_1_x4_T(const float * x, Block * y, int64_t k) {
             }
         }
     }
-#else
+#elif defined(__AVX2__)
     for (int i = 0; i < nb; i++) {
         int i4 = i/4, ir = i%4;
         // Load elements into 4 AVX vectors
@@ -1174,14 +1196,10 @@ void quantize_row_q8_1_x4_T(const float * x, Block * y, int64_t k) {
         }
 
         // Convert int32 to int16
-        i0 = _mm256_packs_epi32( i0, i1 );  // 0, 1, 2, 3,  8, 9, 10, 11,  4, 5, 6, 7, 12, 13, 14, 15
-        i2 = _mm256_packs_epi32( i2, i3 );  // 16, 17, 18, 19,  24, 25, 26, 27,  20, 21, 22, 23, 28, 29, 30, 31
-                                            // Convert int16 to int8
-        i0 = _mm256_packs_epi16( i0, i2 );  // 0, 1, 2, 3,  8, 9, 10, 11,  16, 17, 18, 19,  24, 25, 26, 27,  4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31
+        i0 = _mm256_packs_epi32( i0, i1 );
+        i2 = _mm256_packs_epi32( i2, i3 );
+        i0 = _mm256_packs_epi16( i0, i2 );
 
-        // We got our precious signed bytes, but the order is now wrong
-        // These AVX2 pack instructions process 16-byte pieces independently
-        // The following instruction is fixing the order
         const __m256i perm = _mm256_setr_epi32( 0, 4, 1, 5, 2, 6, 3, 7 );
         i0 = _mm256_permutevar8x32_epi32( i0, perm );
 
@@ -1189,6 +1207,59 @@ void quantize_row_q8_1_x4_T(const float * x, Block * y, int64_t k) {
             _mm256_storeu_si256((__m256i *)y4[i4].qs + ir, i0);
         } else {
             _mm256_storeu_si256((__m256i *)y[i].qs, i0);
+        }
+    }
+#else
+    for (int i = 0; i < nb; i++) {
+        int i4 = i/4, ir = i%4;
+        float amax = 0.0f;
+        for (int j = 0; j < QK8_1; j++) {
+            float a = fabsf(x[i*QK8_1 + j]);
+            if (a > amax) amax = a;
+        }
+        float d = amax / 127.0f;
+        if constexpr (std::is_same_v<Block, block_q8_1>) {
+            if (i < nb4) {
+                y4[i4].d[ir] = GGML_FP32_TO_FP16(d);
+            } else {
+                y[i].d = GGML_FP32_TO_FP16(d);
+            }
+        } else {
+            auto t = GGML_FP32_TO_BF16(d);
+            d = ggml_bf16_to_fp32(t);
+            if (i < nb4) {
+                y4[i4].d[ir] = t.bits;
+            } else {
+                y[i].d = t.bits;
+            }
+        }
+        const float id = d > 0 ? 1.0f/d : 0.0f;
+        int sum = 0;
+        for (int j = 0; j < QK8_1; j++) {
+            int val = (int)roundf(x[i*QK8_1 + j] * id);
+            if (val > 127) val = 127;
+            if (val < -128) val = -128;
+            if (i < nb4) {
+                y4[i4].qs[ir*QK8_1 + j] = (int8_t)val;
+            } else {
+                y[i].qs[j] = (int8_t)val;
+            }
+            sum += val;
+        }
+        if constexpr (std::is_same_v<Block, block_q8_1>) {
+            if (i < nb4) {
+                y4[i4].d[ir+4] = GGML_FP32_TO_FP16(d * sum);
+            } else {
+                y[i].s = GGML_FP32_TO_FP16(d * sum);
+            }
+        } else {
+            if (i < nb4) {
+                auto i16 = (int16_t *)y4[i4].d;
+                i16[ir+4] = sum;
+            } else {
+                auto i16 = (int16_t *)&y[i].s;
+                i16[0] = sum;
+            }
         }
     }
 #endif
@@ -2957,18 +3028,68 @@ void dequantize_row_iq3_ks(const block_iq3_ks * x, float * y, int64_t k) {
     }
 }
 
+static void iq3_ks_q8_k_no_avx2(int n, float * s, const void * vx, const void * vy) {
+    GGML_ASSERT(n%QK_K == 0);
+    const ggml_half * dptr = (const ggml_half *)vx;
+    const float d = GGML_FP16_TO_FP32(*dptr);
+    const block_iq3_ks * x = (const block_iq3_ks *)(dptr + 1);
+    const block_q8_K * y = (const block_q8_K *)vy;
+    float sum = 0;
+    for (int ibl = 0; ibl < n/QK_K; ++ibl) {
+        int ls[8];
+        for (int j = 0; j < 4; ++j) {
+            ls[j+0] = ((x[ibl].scales[j] & 0xf) | (((x[ibl].extra >> (j+0)) & 1) << 4)) - 16;
+            ls[j+4] = ((x[ibl].scales[j] >>  4) | (((x[ibl].extra >> (j+4)) & 1) << 4)) - 16;
+        }
+        const uint8_t * qs = x[ibl].qs;
+        const uint8_t * qh = x[ibl].qh;
+        const int8_t * q8 = y[ibl].qs;
+        int bsum = 0;
+        for (int i128 = 0; i128 < 2; ++i128, qs += 32) {
+            for (int ib = 0; ib < 4; ++ib, q8 += 32) {
+                const int k = 4*i128 + ib;
+                const int8_t * values = iq3nl_values + (((x[ibl].extra >> (8 + k)) & 1) << 3);
+                int isum = 0;
+#if defined __SSSE3__ || defined __AVX__
+                const __m128i lut = _mm_loadl_epi64((const __m128i *)values);
+                const __m128i shs = _mm_cvtsi32_si128(2*ib);
+                const __m128i shh = _mm_cvtsi32_si128(k);
+                __m128i acc = _mm_setzero_si128();
+                for (int h = 0; h < 32; h += 16) {
+                    __m128i lo = _mm_and_si128(_mm_srl_epi16(_mm_loadu_si128((const __m128i *)(qs + h)), shs), _mm_set1_epi8(3));
+                    __m128i hi = _mm_and_si128(_mm_srl_epi16(_mm_loadu_si128((const __m128i *)(qh + h)), shh), _mm_set1_epi8(1));
+                    __m128i v  = _mm_shuffle_epi8(lut, _mm_or_si128(lo, _mm_slli_epi16(hi, 2)));
+                    __m128i w  = _mm_loadu_si128((const __m128i *)(q8 + h));
+                    __m128i p  = _mm_maddubs_epi16(_mm_abs_epi8(v), _mm_sign_epi8(w, v));
+                    acc = _mm_add_epi32(acc, _mm_madd_epi16(p, _mm_set1_epi16(1)));
+                }
+                acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, _MM_SHUFFLE(1, 0, 3, 2)));
+                acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, _MM_SHUFFLE(2, 3, 0, 1)));
+                isum = _mm_cvtsi128_si32(acc);
+#else
+                for (int j = 0; j < 32; ++j) {
+                    isum += q8[j] * values[((qs[j] >> 2*ib) & 3) | (((qh[j] >> k) & 1) << 2)];
+                }
+#endif
+                bsum += isum * ls[k];
+            }
+        }
+        sum += y[ibl].d * bsum;
+    }
+    *s = d * sum;
+}
+
 void  vec_dot_iq3_ks_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
 #if GGML_USE_IQK_MULMAT
     if (iqk_mul_mat(1, 1, n, GGML_TYPE_IQ3_KS, vx, 0, GGML_TYPE_Q8_K, vy, 0, s, 0, 0, 1)) {
         return;
     }
 #endif
-    GGML_ASSERT(n%QK_K == 0);
     GGML_ASSERT(nrc == 1);
     GGML_UNUSED(bs);
     GGML_UNUSED(bx);
     GGML_UNUSED(by);
-    GGML_ABORT("Not implemented");
+    iq3_ks_q8_k_no_avx2(n, s, vx, vy);
 }
 
 //
@@ -8484,11 +8605,11 @@ static void repack_q8_KV(int nrows, int n_per_row, const char * cx, char * cy, [
             vst1q_s8_x2(qy + 64 + 128*ib, m2);
             vst1q_s8_x2(qy + 96 + 128*ib, m3);
 #else
-            // TODO
             for (int l = 0; l < 4; ++l) {
-                for (int k = 0; k < 8; ++k) for (int i = 0; i < 4; ++i) {
-                    y[ib].qs[32*l+4*k+i+  0] = x8[k][ib].qs[i+4*l+ 0];
-                    y[ib].qs[32*l+4*k+i+128] = x8[k][ib].qs[i+4*l+16];
+                for (int k = 0; k < 8; ++k) {
+                    for (int i = 0; i < 4; ++i) {
+                        qy[128*ib + 32*l + 4*k + i] = x8[k][16*ib + 4*l + i];
+                    }
                 }
             }
 #endif
@@ -12019,6 +12140,14 @@ void vec_dot_iq4_kt_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx
     if (iqk_mul_mat(1, 1, n, GGML_TYPE_IQ4_KT, vx, 0, GGML_TYPE_Q8_K, vy, 0, s, 0, 0, 1)) {
         return;
     }
+#endif
+#if !GGML_USE_IQK_MULMAT
+    std::vector<float> a(n);
+    dequantize_row_iq4_kt((const block_iq4_kt *)vx, a.data(), n);
+    const float * y = (const float *)vy;
+    float sum = 0;
+    for (int i = 0; i < n; ++i) sum += a[i] * y[i];
+    *s = sum;
 #endif
 
 }
