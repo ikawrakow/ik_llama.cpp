@@ -1595,7 +1595,14 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     {
         auto it = data.find("chat_format");
         if (it != data.end()) {
-            slot.params.chat_parser_params.format = static_cast<common_chat_format>(it->get<int>());
+            if (!it->is_number_integer()) {
+                throw std::runtime_error("Error: chat_format must be an integer");
+            }
+            const int64_t format = it->get<int64_t>();
+            if (format < 0 || format >= COMMON_CHAT_FORMAT_COUNT) {
+                throw std::runtime_error("Error: chat_format out of range: " + std::to_string(format));
+            }
+            slot.params.chat_parser_params.format = static_cast<common_chat_format>(format);
             LLAMA_LOG_DEBUG("Chat format: %s\n", common_chat_format_name(slot.params.chat_parser_params.format));
         }
         else {
@@ -2526,8 +2533,12 @@ bool server_context::system_prompt_update() {
     return true;
 }
 
-bool server_context::system_prompt_set(const std::string& sys_prompt) {
-    if (!sys_prompt.empty() && model != nullptr && llama_model_has_recurrent(model)) {
+bool server_context::system_prompt_supported(const std::string& sys_prompt) const {
+    return sys_prompt.empty() || model == nullptr || !llama_model_has_recurrent(model);
+}
+
+bool server_context::system_prompt_set(const std::string& sys_prompt, const server_slot * keep) {
+    if (!system_prompt_supported(sys_prompt)) {
         LOG_ERROR("server system prompts are unsupported for recurrent and hybrid models because their state cannot be rewound to the end of the system prompt", {});
         return false;
     }
@@ -2538,9 +2549,12 @@ bool server_context::system_prompt_set(const std::string& sys_prompt) {
         {"system_prompt",  system_prompt},
         });
 
-    // release all slots
+    // release all slots, except the one that has just been launched with the
+    // request that sets this system prompt (it has not processed anything yet)
     for (server_slot& slot : slots) {
-        slot.release();
+        if (&slot != keep) {
+            slot.release();
+        }
         slot.cache_tokens.clear();
         slot.n_past = 0;
         slot.n_past_prompt = 0;
@@ -2552,7 +2566,7 @@ bool server_context::system_prompt_set(const std::string& sys_prompt) {
         slot.do_checkpoint = false;
         slot.do_checkpoint_lcp = false;
         slot.do_rewind_chekpoint = false;
-        if (slot.ctx_sampling != nullptr) {
+        if (slot.ctx_sampling != nullptr && &slot != keep) {
             common_sampler_reset(slot.ctx_sampling);
         }
     }
@@ -3466,17 +3480,14 @@ void server_context::process_single_task(server_task&& task) {
             break;
         }
 
-        if (task.data.contains("system_prompt")) {
-            std::string sys_prompt = json_value(task.data, "system_prompt", std::string());
-            if (!system_prompt_set(sys_prompt)) {
-                send_error(task, "server system prompts are unsupported for recurrent and hybrid models", ERROR_TYPE_INVALID_REQUEST);
-                break;
-            }
-
-            for (server_slot& slot : slots) {
-                slot.n_past = 0;
-                slot.n_past_se = 0;
-            }
+        // a new system prompt clears every slot and the prompt cache: apply it
+        // only once the request has been accepted, so that a rejected request
+        // (bad field, invalid grammar, ...) leaves the server state untouched
+        const bool has_sys_prompt = task.data.contains("system_prompt");
+        const std::string sys_prompt = has_sys_prompt ? json_value(task.data, "system_prompt", std::string()) : std::string();
+        if (has_sys_prompt && !system_prompt_supported(sys_prompt)) {
+            send_error(task, "server system prompts are unsupported for recurrent and hybrid models", ERROR_TYPE_INVALID_REQUEST);
+            break;
         }
 
         slot->reset();
@@ -3486,13 +3497,44 @@ void server_context::process_single_task(server_task&& task) {
         slot->infill = task.infill;
         slot->embedding = task.embedding;
 
-        if (!launch_slot_with_task(*slot, task)) {
+        bool launched = false;
+        try {
+            launched = launch_slot_with_task(*slot, task);
+        } catch (const std::exception & e) {
+            // a malformed request field (wrong JSON type, out-of-range value, bad
+            // chat parser, ...) must fail this request only, not terminate the
+            // whole process: the slot has not been marked busy yet
+            // (command is still SLOT_COMMAND_NONE), so it stays available
+            send_error(task, e.what(), ERROR_TYPE_INVALID_REQUEST);
+        }
+        if (!launched) {
             LOG_ERROR("error while launching slot", {
                 {"id_slot", slot->id},
                 {"id_task", task.id},
                 });
             LOG_VERBOSE("error while launching slot", task.data);
             break;
+        }
+
+        if (has_sys_prompt) {
+            // the prompt-too-long check of update_slots() comes after the system
+            // prompt has been applied: do it here as well, before the state changes
+            if (!slot->embedding && !slot->infill && slot->ga_n == 1 && !params_base.ctx_shift &&
+                    (int) slot->prompt_tokens.size() >= slot->n_ctx) {
+                send_error(task,
+                        string_format("request (%d tokens) exceeds the available context size (%d tokens), try increasing it",
+                            (int) slot->prompt_tokens.size(), slot->n_ctx),
+                        ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                slot->release();
+                break;
+            }
+
+            system_prompt_set(sys_prompt, slot);
+
+            for (server_slot& slot : slots) {
+                slot.n_past = 0;
+                slot.n_past_se = 0;
+            }
         }
     } break;
     case SERVER_TASK_TYPE_CANCEL:

@@ -307,6 +307,12 @@ json oaicompat_chat_params_parse(
 // tokenizer and input processing utils
 //
 
+// Check types and ranges of the completion request fields that the slot
+// launch reads with a throwing accessor or uses without a range check.
+// Throws std::invalid_argument (HTTP 400) naming the field. An explicit null
+// counts as absent and is removed from data.
+void server_validate_completion_params(json & data);
+
 bool json_is_array_of_numbers(const json& data);
 
 // is array having BOTH numbers & strings?
