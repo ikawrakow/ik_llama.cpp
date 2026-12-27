@@ -222,6 +222,8 @@ struct llm_build_context {
 
     ggml_tensor * build_inp_KQ_mask(bool causal = true);
 
+    ggml_tensor * build_inp_KQ_mask_enc_fa();
+
     ggml_tensor * build_inp_KQ_mask_swa(bool causal = true);
 
     ggml_tensor * build_inp_KQ_mask_swa_win(int64_t n_kv_win, bool causal = true);

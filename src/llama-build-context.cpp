@@ -623,6 +623,16 @@ ggml_tensor * llm_build_context::build_inp_KQ_mask(bool causal) {
     return flash_attn ? ggml_cast(ctx0, lctx.inp_KQ_mask, GGML_TYPE_F16) : lctx.inp_KQ_mask;
 }
 
+// Non-causal mask for flash attention in encoders (BERT): F16, n_kv padded to a multiple of 32
+// so that the iqk FA kernels can be used. K/V must be padded to the same width; the padded
+// columns are filled with -INF when the mask is set.
+ggml_tensor * llm_build_context::build_inp_KQ_mask_enc_fa() {
+    lctx.inp_KQ_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, GGML_PAD(n_tokens, 32), GGML_PAD(n_tokens, GGML_KQ_MASK_PAD));
+    cb(lctx.inp_KQ_mask, "KQ_mask", -1);
+    ggml_set_input(lctx.inp_KQ_mask);
+    return lctx.inp_KQ_mask;
+}
+
 ggml_tensor * llm_build_context::build_inp_KQ_mask_swa(bool causal) {
     GGML_ASSERT(hparams.n_swa > 0);
     if (causal && flash_attn) {

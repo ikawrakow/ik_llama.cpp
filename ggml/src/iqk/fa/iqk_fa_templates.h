@@ -2663,6 +2663,7 @@ IQK_FA_CASE(iqk_fa_96_96);
 IQK_FA_CASE(iqk_fa_80_80);
 IQK_FA_CASE(iqk_fa_72_72);
 IQK_FA_CASE(iqk_fa_64_64);
+IQK_FA_CASE(iqk_fa_32_32);
 
 #endif
 

@@ -8010,6 +8010,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             } else {
 
+            // an F16 mask can be wider than n_tokens (padded K/V for non-causal flash attention)
+            const int64_t n_stride_f16 = data_f16 ? lctx.inp_KQ_mask->ne[0] : n_tokens;
             for (int h = 0; h < 1; ++h) {
                 for (int j = 0; j < n_tokens; ++j) {
                     const llama_seq_id seq_id = batch.seq_id[j][0];
@@ -8031,7 +8033,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                             data[h*(n_tokens*n_tokens) + j*n_stride + i] = f;
                         }
                         if (data_f16) {
-                            data_f16[h*(n_tokens*n_tokens) + j*n_tokens + i] = ggml_fp32_to_fp16(f);
+                            data_f16[j*n_stride_f16 + i] = ggml_fp32_to_fp16(f);
                         }
 
                         if (data_swa || data_swa_f16) {
@@ -8061,8 +8063,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     }
                     if (data_f16) {
                         auto h_inf = ggml_fp32_to_fp16(-INFINITY);
-                        for (int i = n_tokens; i < n_stride; ++i) {
-                            data_f16[h*(n_tokens*n_tokens) + j*n_stride + i] = h_inf;
+                        for (int i = n_tokens; i < n_stride_f16; ++i) {
+                            data_f16[j*n_stride_f16 + i] = h_inf;
                         }
                     }
                 }
