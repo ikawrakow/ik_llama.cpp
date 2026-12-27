@@ -1,7 +1,7 @@
 // --numa shard: graphs computed at the same time must not share the node-local barrier.
 // Each graph chains transposes, so a thread released early reads rows that other threads
 // have not written yet and the result is wrong; a mixed-up barrier can also hang (watchdog).
-// Needs two NUMA nodes; skips otherwise.
+// Needs two or more NUMA nodes; skips otherwise.
 
 #undef NDEBUG
 #include "ggml.h"
@@ -104,7 +104,7 @@ int main() {
     ggml_free(ggml_init({0, nullptr, false}));
     ggml_numa_init(GGML_NUMA_STRATEGY_SHARD);
     if (!ggml_numa_shard_active()) {
-        printf("test-numa-barrier: skipped, needs two NUMA nodes\n");
+        printf("test-numa-barrier: skipped, needs two or more NUMA nodes\n");
         return 77;
     }
 
@@ -121,8 +121,9 @@ int main() {
     });
 
     graph_case a, b;
-    build(a, 4);
-    build(b, 3); // odd team: uneven split across the nodes
+    const int n = ggml_numa_node_count();
+    build(a, 2*n);
+    build(b, 2*n - 1); // odd team: uneven split across the nodes
     assert(ggml_numa_shard_active());
 
     check_available();

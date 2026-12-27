@@ -198,24 +198,31 @@ int64_t ggml_numa_tensor_shard_unit(const struct ggml_tensor * t) {
     return 0;
 }
 
-// Row ownership: one boundary per weight, independent of the op and the thread count. B = rows/2 rounded down
-// to a multiple of 16 (fits 4-, 8- and 16-row interleaved layouts); node 0 owns rows [0, B), node 1 the rest.
-int64_t ggml_numa_owner_boundary(int64_t rows) {
-    return (rows / 2) / 16 * 16;
+// Row ownership: fixed per weight and node count, independent of the op and the thread count.
+void ggml_numa_owner_rows(int64_t rows, int node, int n_nodes, int64_t * r0, int64_t * r1) {
+    *r0 = node <= 0 ? 0 : (node * rows / n_nodes) / 16 * 16;
+    *r1 = node >= n_nodes - 1 ? rows : ((node + 1) * rows / n_nodes) / 16 * 16;
 }
 
-// large 2D weight with per-node copies
+int64_t ggml_numa_owner_boundary(int64_t rows) {
+    int64_t r0, r1;
+    ggml_numa_owner_rows(rows, 0, 2, &r0, &r1);
+    return r1;
+}
+
 static bool ggml_numa_owner_eligible(const struct ggml_tensor * w) {
     return ggml_n_dims(w) == 2 && w->ne[1] >= 768 && ggml_nbytes(w) >= (1u << 20) &&
-           ggml_numa_tensor_data(w, 0) != ggml_numa_tensor_data(w, 1);
+           ggml_numa_has_owners(w);
 }
 
-// Dense matmul: rows are split at B first, then among the threads of each node, so each node reads only its own
-// rows. Applies to every batch size and batch count (a 2D weight is broadcast over the batches). Returns false
-// when the split does not apply; else the thread's owned row range, its index and the thread count in its node.
+// Dense matmul: rows are split between the nodes first (ggml_numa_owner_rows), then among the threads of each
+// node, so each node reads only its own rows. Applies to every batch size and batch count (a 2D weight is
+// broadcast over the batches). Every node needs a thread: a team smaller than the node count does not split.
+// Returns false when the split does not apply; else the thread's owned row range, its index and the thread
+// count in its node.
 bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth,
                                   int64_t * row0, int64_t * row1, int * ith_n, int * nth_n) {
-    if (nth < 2 || !ggml_numa_shard_active()) return false;
+    if (!ggml_numa_shard_active() || nth < ggml_numa_node_count()) return false;
     if (!ggml_numa_owner_eligible(w) || w->ne[1] % 32 != 0) return false;
     const int node = ggml_numa_node_for_thread(ith, nth);
     int t0 = -1, t1 = 0;
@@ -223,38 +230,38 @@ bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth,
         if (ggml_numa_node_for_thread(t, nth) == node) { if (t0 < 0) t0 = t; t1 = t + 1; }
     }
     if (t0 < 0 || t1 - t0 == nth) return false;   // the whole team is on one node
-    const int64_t B = ggml_numa_owner_boundary(w->ne[1]);
-    *row0  = node == 0 ? 0 : B;
-    *row1  = node == 0 ? B : w->ne[1];
+    ggml_numa_owner_rows(w->ne[1], node, ggml_numa_node_count(), row0, row1);
     *ith_n = ith - t0;
     *nth_n = t1 - t0;
     return true;
 }
 
-// MoE experts: every expert's rows are split at B (per half for merged gate/up: the caller passes the half's
-// row count). Each node's threads take chunks of their node's rows of the active experts from a per-node
-// counter. Returns false when the split does not apply; else the thread's node, its index and the thread
-// count in its node, and the thread count of each node.
+// MoE experts: every expert's rows are split between the nodes (ggml_numa_owner_rows; per half for merged
+// gate/up: the caller passes the half's row count). Each node's threads take chunks of their node's rows of the
+// active experts from a per-node counter. Returns false when the split does not apply; else the thread's node,
+// its index and the thread count in its node, and the thread count of each node.
 bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth,
-                                    int * node, int * ith_n, int * nth_n, int nth_node[2]) {
-    if (nth < 2 || !ggml_numa_shard_active()) return false;
-    if (rows < 64 || rows % 32 != 0 || ggml_numa_tensor_data(w, 0) == ggml_numa_tensor_data(w, 1)) return false;
-    nth_node[0] = nth_node[1] = 0;
+                                    int * node, int * ith_n, int * nth_n, int nth_node[GGML_NUMA_MAX_NODES]) {
+    const int n = ggml_numa_node_count();
+    if (!ggml_numa_shard_active() || nth < n) return false;
+    if (rows < 64 || rows % 32 != 0 || !ggml_numa_has_owners(w)) return false;
+    for (int k = 0; k < n; ++k) nth_node[k] = 0;
     int t0 = -1;
     const int my = ggml_numa_node_for_thread(ith, nth);
     for (int t = 0; t < nth; ++t) {
         const int k = ggml_numa_node_for_thread(t, nth);
-        if (k < 0 || k > 1) return false;
+        if (k < 0 || k >= n) return false;
         nth_node[k]++;
         if (k == my && t0 < 0) t0 = t;
     }
-    if (!nth_node[0] || !nth_node[1]) return false;
+    for (int k = 0; k < n; ++k) {
+        if (!nth_node[k]) return false;
+    }
     *node = my; *ith_n = ith - t0; *nth_n = nth_node[my];
     return true;
 }
 
-// A sharded weight (or a view of one) must be read through an owned path whose ownership unit is the tensor's
-// own: anything else would read the holes of a node's copy. Stop with a message instead of a fault in a kernel.
+// The kernel and the loader must agree on the ownership unit, including through views.
 void ggml_numa_shard_require(const struct ggml_tensor * w, int64_t rows, bool owned, const char * op) {
     if (!w) return;
     const int64_t unit = ggml_numa_tensor_shard_unit(w);
@@ -264,10 +271,7 @@ void ggml_numa_shard_require(const struct ggml_tensor * w, int64_t rows, bool ow
                op, w->name, (long long) rows, (long long) unit, (int) owned);
 }
 
-// Called only after the IQK path is unavailable. Only sharded weights are unsafe in the generic kernels (their
-// released rows are PROT_NONE in the original); every other tensor's original is complete.
-// This checks storage safety only: a node-owned expert path must still abort on IQK failure, even for
-// complete weights, because other workers may already have returned and cannot join a team-wide fallback.
+// Workers may have already returned from an owned path and cannot join a team-wide fallback.
 void ggml_numa_no_fallback(const struct ggml_tensor * dst, const char * reason) {
     if (!ggml_numa_shard_active()) {
         return;
@@ -519,8 +523,56 @@ bool ggml_numa_any_sharded(struct ggml_tensor * const * tensors, int n) {
     return false;
 }
 
-// Sharded originals have inaccessible pages. Upload directly from the persistent node
-// copies, using the contiguous parent's ownership units even for strided gate/up views.
+// The expert kernels copy a full nb[2] per expert, including the last one.
+// Strided gate/up views and separate node copies need the clipped upload below.
+bool ggml_numa_can_copy_experts(const struct ggml_tensor * node, struct ggml_tensor * const * inputs,
+        struct ggml_tensor * const * copies, int n, ggml_backend_buffer_type_t host_type) {
+    if (!node || (node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_MOE_FUSED_UP_GATE)) return false;
+    const struct ggml_tensor * up = node->src[0];
+    const struct ggml_tensor * gate = node->op == GGML_OP_MOE_FUSED_UP_GATE ? node->src[1] : NULL;
+    if (!up || up == gate || (gate && gate->ne[2] != up->ne[2])) return false;
+
+    // CUDA decode clears 512 bytes after a selected expert, even the last one.
+    const size_t padding = node->ne[2] == 1 ? 512 : 0;
+    const int nodes = MAX(2, ggml_numa_node_count());
+    bool have_up = false, have_gate = !gate;
+    for (int j = 0; j < n; ++j) {
+        const struct ggml_tensor * src = inputs[j], * dst = copies[j];
+        if (!src || !dst) return false;
+        if (dst != up && dst != gate) {
+            if (ggml_numa_tensor_shard_unit(src)) return false;
+            continue;
+        }
+        if ((dst == up && have_up) || (dst == gate && have_gate)) return false;
+        if (!src->buffer || !dst->buffer || ggml_backend_buffer_get_type(src->buffer) != host_type ||
+                ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return false;
+        const struct ggml_numa_copies * owners = (const struct ggml_numa_copies *) src->data_numa;
+        if (!owners || !owners->shard_unit || !src->data || !dst->data || src->view_src || dst->view_src ||
+                src->view_offs || dst->view_offs || src->ne[2] <= 1 || src->ne[3] != 1 || !ggml_is_contiguous(src) ||
+                src->type != dst->type || !ggml_are_same_shape(src, dst) || !ggml_are_same_stride(src, dst)) return false;
+
+        const size_t bytes = ggml_nbytes(src);
+        if (!src->nb[2] || src->nb[2] > bytes/(size_t) src->ne[2] || bytes > SIZE_MAX - padding) return false;
+        if (padding && (dst->nb[2] < padding ||
+                ggml_backend_buffer_get_alloc_size(dst->buffer, dst) < bytes + padding)) return false;
+        const struct ggml_tensor * pair[] = { src, dst };
+        for (int i = 0; i < 2; ++i) {
+            const struct ggml_tensor * t = pair[i];
+            if (ggml_backend_buffer_is_multi_buffer(t->buffer)) return false;
+            const size_t offset = (uintptr_t) t->data - (uintptr_t) ggml_backend_buffer_get_base(t->buffer);
+            const size_t size = ggml_backend_buffer_get_size(t->buffer);
+            if (offset > size || bytes + (t == dst ? padding : 0) > size - offset) return false;
+        }
+        for (int k = 0; k < GGML_NUMA_MAX_NODES; ++k) {
+            if ((k < nodes || owners->data[k]) && owners->data[k] != src->data) return false;
+        }
+        have_up |= dst == up;
+        have_gate |= dst == gate;
+    }
+    return have_up && have_gate;
+}
+
+// Upload by owner, using the parent's ownership units even for strided gate/up views.
 bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor * dst,
         const struct ggml_tensor * src, size_t offset, size_t size) {
     const struct ggml_tensor * base = src;
@@ -533,17 +585,25 @@ bool ggml_numa_upload_sharded(struct ggml_backend * backend, struct ggml_tensor 
     if (!copies || !copies->shard_unit) {
         return false;
     }
-    GGML_ASSERT(copies->data[0] && copies->data[1]);
+    // the node copies are the leading non-null entries
+    int n = 0;
+    while (n < GGML_NUMA_MAX_NODES && copies->data[n]) ++n;
+    GGML_ASSERT(n >= 2);
     const size_t unit = (size_t) copies->shard_unit * base->nb[1];
-    const size_t boundary = (size_t) ggml_numa_owner_boundary(copies->shard_unit) * base->nb[1];
     // The final expert stride can extend beyond the end of a gate/up view.
     const size_t bytes = ggml_nbytes(src);
     GGML_ASSERT(offset <= bytes);
     size = MIN(size, bytes - offset);
     while (size) {
         const size_t pos = (view + offset) % unit;
-        const int node = pos < boundary ? 0 : 1;
-        const size_t chunk = MIN(size, (node == 0 ? boundary : unit) - pos);
+        // the owner of the row at pos, and the end of its rows
+        int node = 0;
+        int64_t r0 = 0, r1 = 0;
+        for (; node < n; ++node) {
+            ggml_numa_owner_rows(copies->shard_unit, node, n, &r0, &r1);
+            if (pos < (size_t) r1 * base->nb[1]) break;
+        }
+        const size_t chunk = MIN(size, (size_t) r1 * base->nb[1] - pos);
         const char * data = (const char *) copies->data[node] + view + offset;
         ggml_backend_tensor_set_async(backend, dst, data, offset, chunk);
         offset += chunk;
@@ -717,7 +777,7 @@ int ggml_numa_dense_up_gate(struct ggml_tensor * dst, enum ggml_type vec_dot_typ
     int64_t own_r0 = 0, own_r1 = ne01;
     int own_ith = ith, own_nth = nth;
     const bool own = ggml_numa_owner_range(src0_1, ith, nth, &own_r0, &own_r1, &own_ith, &own_nth) &&
-                     ggml_numa_tensor_data(src0_2, 0) != ggml_numa_tensor_data(src0_2, 1);
+                     ggml_numa_has_owners(src0_2);
     if (!own) { own_r0 = 0; own_r1 = ne01; own_ith = ith; own_nth = nth; }
     ggml_numa_shard_require(src0_1, ne01, own, "fused_up_gate");
     ggml_numa_shard_require(src0_2, ne01, own, "fused_up_gate");
