@@ -3458,7 +3458,11 @@ void server_context::process_single_task(server_task&& task) {
         slot->embedding = task.embedding;
 
         if (!launch_slot_with_task(*slot, task)) {
-            LOG_ERROR("error while launching slot", task.data);
+            LOG_ERROR("error while launching slot", {
+                {"id_slot", slot->id},
+                {"id_task", task.id},
+                });
+            LOG_VERBOSE("error while launching slot", task.data);
             break;
         }
     } break;
@@ -3971,6 +3975,9 @@ void server_context::on_finish_multitask(const server_task_multi& multitask) {
 }
 
 void server_context::print_tokens(const server_tokens& prompt, const server_tokens& cache, size_t start1, size_t start2, size_t length) {
+    if (!server_verbose) {
+        return;
+    }
     if (cache.size() > start2) {
         LLAMA_LOG_INFO("cache : %s\n", cache.detokenize(ctx, true, start2, length).c_str());
     }
