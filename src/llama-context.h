@@ -16,6 +16,7 @@ class llama_moe_cache;
 #include <map>
 #include <tuple>
 #include <set>
+#include <bit>
 #include <memory>
 
 struct llama_swa_window_view {
@@ -53,6 +54,37 @@ static inline llama_swa_window_view llama_swa_calc_window_view_compact(
     return result;
 }
 
+struct llama_seq_set {
+    static constexpr llama_seq_id max_seq = 64;
+
+    uint64_t bits = 0;
+
+    struct iterator {
+        uint64_t bits;
+        llama_seq_id operator*() const { return std::countr_zero(bits); }
+        iterator & operator++() { bits &= bits - 1; return *this; }
+        bool operator!=(const iterator & other) const { return bits != other.bits; }
+    };
+
+    iterator begin() const { return { bits }; }
+    iterator end()   const { return { 0 }; }
+
+    static uint64_t mask(llama_seq_id id) {
+        GGML_ASSERT(id >= 0 && id < max_seq);
+        return uint64_t(1) << id;
+    }
+
+    void insert(llama_seq_id id) { bits |=  mask(id); }
+    void erase (llama_seq_id id) { bits &= ~mask(id); }
+    void clear() { bits = 0; }
+
+    bool   contains(llama_seq_id id) const { return id >= 0 && id < max_seq && ((bits >> id) & 1); }
+    bool   empty() const { return bits == 0; }
+    size_t size()  const { return std::popcount(bits); }
+
+    bool operator==(const llama_seq_set & other) const { return bits == other.bits; }
+};
+
 struct llama_kv_cell {
     llama_pos pos   = -1;
     // the token stored in this cell; n-gram architectures (DeepSeek-V4.1 engram)
@@ -61,10 +93,10 @@ struct llama_kv_cell {
     llama_pos delta = 0;
     int32_t   src   = 0; // used by recurrent state models to copy states
 
-    std::set<llama_seq_id> seq_id;
+    llama_seq_set seq_id;
 
     bool has_seq_id(const llama_seq_id & id) const {
-        return seq_id.find(id) != seq_id.end();
+        return seq_id.contains(id);
     }
 
     bool is_empty() const {
