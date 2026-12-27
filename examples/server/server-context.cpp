@@ -2506,7 +2506,7 @@ bool server_context::system_prompt_update() {
         }
 
         // assign the system KV cache to all parallel sequences
-        for (int32_t i = 1; i <= params_base.n_parallel; ++i) {
+        for (int32_t i = 1; i < params_base.n_parallel; ++i) {
             llama_kv_cache_seq_cp(ctx, 0, i, -1, -1);
         }
         for (auto & slot : slots) {
