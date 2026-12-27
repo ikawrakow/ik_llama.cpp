@@ -567,7 +567,8 @@ static bool qwen4exp_qsa_gather(
     }
 
     // pad the indices to the FA granularity; extra entries hit cell 0 and get masked. No I32 PAD, but it only copies
-    ggml_tensor * idx = ggml_reshape_1d(ctx0, top_k, width);
+    ggml_tensor * idx0 = ggml_reshape_1d(ctx0, top_k, width);
+    auto idx = idx0;
     if (n_pad != width) {
         idx = ggml_reshape_4d_ext(ctx0, idx, GGML_TYPE_F32, width, 1, 1, 1);
         idx = ggml_pad(ctx0, idx, n_pad - width, 0, 0, 0);
@@ -588,22 +589,9 @@ static bool qwen4exp_qsa_gather(
     *v_out = ggml_view_3d(ctx0, v, n_embd_head_v, n_pad, n_head_kv, v->nb[2], v->nb[1], 0);
     cb(*v_out, "qsa_v_sel", il);
 
-    auto mask = ggml_compact_indexer_mask(ctx0, KQ_mask, idx, n_pad);
+    auto mask = ggml_compact_indexer_mask(ctx0, KQ_mask, idx0, n_pad);
     cb(mask, "qsa_mask_sel", il);
     *mask_out = mask;
-
-    //// gather the mask too: a selected cell can belong to another sequence or lie past its end
-    //ggml_tensor * m = ggml_view_2d(ctx0, KQ_mask, 1, bctx.n_kv, ggml_element_size(KQ_mask), 0);
-    //m = ggml_get_rows(ctx0, m, ggml_reshape_1d(ctx0, top_k, width));
-    //cb(m, "gather_m", il);
-    //ggml_tensor * tail = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pad*KQ_mask->ne[1] - width);
-    //tail = ggml_fill_inplace(ctx0, tail, -INFINITY);
-    //m = ggml_concat(ctx0, ggml_reshape_1d(ctx0, m, width), tail, 0);
-    //cb(m, "m_concat", il);
-    //m = ggml_cast(ctx0, m, GGML_TYPE_F16);
-    //cb(m, "m_cast", il);
-    //*mask_out = ggml_reshape_2d(ctx0, m, n_pad, KQ_mask->ne[1]);
-    //cb(*mask_out, "qsa_mask_sel", il);
 
     return true;
 }
