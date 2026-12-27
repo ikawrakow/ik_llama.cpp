@@ -2606,7 +2606,8 @@ bool ggml_cuda_flash_attn_ext_mma_new_sparse(ggml_backend_cuda_context & ctx, gg
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
-    if (!new_mma_available(cc) || Q->ne[1] < 8) {
+    // below 8 rows ggml_cuda_dsa_attn_ext takes one KV head, and the old MMA kernel reads a quantized K in place
+    if (!new_mma_available(cc) || (Q->ne[1] < 8 && (K->ne[2] == 1 || ggml_is_quantized(K->type)))) {
         return false;
     }
 
