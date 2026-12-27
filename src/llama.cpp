@@ -7020,6 +7020,83 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             std::fill(dst_w, dst_w + ggml_nelements(qsa.head_w), 1.0f);
         }
 
+        const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
+        const ggml_half h_inf   = ggml_fp32_to_fp16(-INFINITY);
+        const ggml_half h_zero  = ggml_fp32_to_fp16(0.0f);
+
+        if (cparams.n_seq_max == 1 && !lctx.kv_self.cells_disordered && !lctx.qsa_pooled_stale && n_tokens == 1) {
+            const llama_pos q = batch.pos[0];
+            auto blk_mask = qsa.blk_mask ? (uint32_t *)qsa.blk_mask->data : nullptr;
+            int nbmask = (n_blocks + 31)/32;
+            int nbstride = nbmask + r;
+            if (qsa.blk_mask) {
+                GGML_ASSERT(qsa.blk_mask->ne[0] == nbstride && qsa.blk_mask->ne[1] == n_tokens && qsa.blk_mask->type == GGML_TYPE_I32);
+                GGML_ASSERT(qsa.blk_mask->buffer && ggml_backend_buffer_is_host(qsa.blk_mask->buffer));
+                uint32_t u = 0, m = 1;
+                int jj = 0;
+                int nb = 0;
+                for (int b = 0; b < n_blocks; ++b) {
+                    int nvis = 0;
+                    for (int k = 0; k < r; ++k) {
+                        auto & cell = kv_self.cells[jj];
+                        bool is_vis = !cell.is_empty() && cell.pos >= 0 && cell.pos <= q;
+                        dst_bias[jj] = is_vis ? h_zero : h_inf;
+                        dst_cell_blk[jj++] = is_vis ? b : 0;
+                        if (is_vis) ++nvis;
+                    }
+                    if (nvis == 4) u |= m;
+                    m <<= 1;
+                    if (m == 0) {
+                        blk_mask[nb++] = u; u = 0; m = 1;
+                    }
+                }
+                if (nb < nbmask) blk_mask[nb] = u;
+            } else {
+                int jj = 0;
+                for (int b = 0; b < n_blocks; ++b) {
+                    for (int k = 0; k < r; ++k) {
+                        auto & cell = kv_self.cells[jj];
+                        bool is_vis = !cell.is_empty() && cell.pos >= 0 && cell.pos <= q;
+                        dst_bias[jj] = is_vis ? h_zero : h_inf;
+                        dst_cell_blk[jj++] = is_vis ? b : 0;
+                    }
+                }
+            }
+            int cur_block = (lctx.kv_self.head + 1)/r;
+            int nboost = 0;
+            for (int j = cur_block*r; j <= lctx.kv_self.head; ++j) {
+                if (blk_mask) {
+                    int b = j/r;
+                    blk_mask[b >> 5] &= ~(1u << (b & 31));
+                    blk_mask[nbmask++] = j;
+                }
+                dst_cell_blk[j] = 0;
+                dst_bias[j] = h_boost; ++nboost;
+            }
+            for (int k = 0; k < r-1 && nboost < r-1; ++k, ++nboost) {
+                dst_cell_blk[n_kv - 1 - k] = 0;
+                dst_bias[n_kv - 1 - k] = h_boost;
+                if (blk_mask) blk_mask[nbmask++] = n_kv - 1 - k;
+            }
+            //int jj = 0;
+            //for (int b = 0; b < n_blocks; ++b) {
+            //    for (int k = 0; k < r; ++k) {
+            //        dst_cell_blk[jj] = dst_bias[jj] == h_zero ? b : 0;
+            //        ++jj;
+            //    }
+            //}
+            ////for (int j = 0; j < n_kv; ++j) dst_cell_blk[j] = dst_bias[j] == h_zero ? j/r : 0;
+
+            int b_head = lctx.kv_self.head/r;
+            for (int w = 0; w < n_win; ++w) {
+                dst_win_blk[w] = b_head;
+                for (int j = 0; j < r; ++j) dst_win_cells[w*r + j] = b_head*r + j <= lctx.kv_self.head ? b_head*r + j : 0;
+            }
+            for (int j = 0; j < n_win*GGML_MROPE_SECTIONS; ++j) dst_win_pos[j] = b_head*r;
+
+            continue;
+        }
+
         // -1 where the block cannot be pooled. Block 0 stands in so the gather stays in range;
         // the bias below is what keeps those out of the ranking
         std::vector<int32_t> blk_of(n_kv, -1);
@@ -7099,9 +7176,6 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
 
         // the whole cut: -inf for a cell the query cannot see or an unpoolable block, a boost for the
         // incomplete block the query sits in and for the hidden cells that fill the top-k slots it leaves free
-        const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
-        const ggml_half h_inf   = ggml_fp32_to_fp16(-INFINITY);
-        const ggml_half h_zero  = ggml_fp32_to_fp16(0.0f);
         std::vector<ggml_half> base_bias(n_kv);
         for (int32_t j = 0; j < n_kv; ++j) {
             base_bias[j] = blk_of[j] < 0 ? h_inf : h_zero;
@@ -7203,6 +7277,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         // a reused graph was built with the narrow window, so clearing on `touched` alone would
         // leave the blocks it could not reach at zero
         lctx.qsa_pooled_stale = (int32_t) touched.size() > n_win;
+
     }
 
     if (batch.token && lctx.inp_tokens) {
