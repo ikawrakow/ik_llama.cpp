@@ -5151,7 +5151,9 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
         tot_cache += kv_size;
         result[il] += kv_size;
     }
-    int n_output = worst_case_tokens > 0 ? worst_case_tokens : n_ubatch;
+    const bool all_logits = llm_arch_requires_all_graph_output_rows(model.arch) ||
+        (model.mtp && (model.arch == LLM_ARCH_GLM4 || model.arch == LLM_ARCH_GLM4_MOE || model.arch == LLM_ARCH_OPENPANGU));
+    int n_output = worst_case_tokens > 0 && !all_logits ? worst_case_tokens : n_ubatch;
     size_t output_size = model.hparams.n_vocab * n_output * sizeof(float);
     if (output_size < max_compute) output_size = max_compute;
     output_size -= max_compute;
