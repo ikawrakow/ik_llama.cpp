@@ -644,6 +644,34 @@ float iqk_exp_with_thresh(int n, float * logits, float max, float min) {
     //return result[0] + result[1];
 }
 
+int iqk_argmax(int n, const float * x) {
+#ifdef __AVX2__
+    int i = 0, best = 0;
+    constexpr int k_block = 1024;
+    for (; i + k_block <= n; i += k_block) {
+        float max = x[best];
+        __m256 vm[4];
+        for (int k = 0; k < 4; ++k) vm[k] = _mm256_set1_ps(max);
+        for (int j = i; j < i + k_block; j += 32) {
+            // the running maximum is the second operand: max_ps returns it if the logit is NaN
+            for (int k = 0; k < 4; ++k) vm[k] = _mm256_max_ps(_mm256_loadu_ps(x + j + 8*k), vm[k]);
+        }
+        float tmp[8];
+        _mm256_storeu_ps(tmp, _mm256_max_ps(_mm256_max_ps(vm[0], vm[1]), _mm256_max_ps(vm[2], vm[3])));
+        for (int k = 0; k < 8; ++k) max = std::max(max, tmp[k]);
+        if (max > x[best]) {
+            for (best = i; x[best] != max; ++best);
+        }
+    }
+    for (; i < n; ++i) {
+        if (x[i] > x[best]) best = i;
+    }
+    return best;
+#else
+    return (int) (std::max_element(x, x + n) - x);
+#endif
+}
+
 bool iqk_ssm_conv4(int nr, int nc, int nt,
         uint64_t nb01, uint64_t nb10, uint64_t nb11, uint64_t nb21,
         const float * x0_in, const float * s0_in, const float * c_in,
