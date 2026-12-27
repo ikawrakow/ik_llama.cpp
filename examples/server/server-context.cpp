@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <optional>
+#include <filesystem>
 #include <regex>
 #include <exception>
 #include <unordered_map>
@@ -3224,6 +3226,9 @@ static size_t save_checkpoints_to_file(const std::string & filename, const std::
         return 0;
     }
     std::ofstream file(filename, std::ios::binary);
+    if (!file.is_open()) {
+        return 0;
+    }
     uint32_t magic = LLAMA_STATE_SEQ_MAGIC;
     file.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
     uint32_t version = LLAMA_STATE_SEQ_VERSION;
@@ -3241,9 +3246,9 @@ static size_t save_checkpoints_to_file(const std::string & filename, const std::
             file.write(reinterpret_cast<const char *>(checkpoint.data.data()), data_len * sizeof(uint8_t));
         }
     }
-    size_t pos = file.tellp();
+    auto pos = file.tellp();
     file.close();
-    return pos;
+    return file.fail() || pos <= 0 ? 0 : (size_t) pos;
 }
 
 static size_t load_checkpoints_from_file(const std::string & filename, std::list<server_prompt_checkpoint> & checkpoints) {
@@ -3345,46 +3350,60 @@ static bool load_spilled_checkpoint(server_prompt_checkpoint & ckpt) {
     return true;
 }
 
-static size_t save_server_tokens_to_file(const std::string & filename, const server_tokens & tokens, const std::vector<float> & lora) {
+static size_t save_server_tokens_to_file(const std::string & filename, const server_tokens & tokens, const std::vector<float> & lora,
+                                         const std::vector<llama_token> & system_tokens) {
     std::ofstream file(filename, std::ios::binary);
     json token_json = tokens.to_json();
     token_json["magic"] = LLAMA_SERVER_MAGIC;
     token_json["version"] = LLAMA_SERVER_VERSION;
     token_json["lora"] = lora;
-    size_t pos = 0;
-    if (file.is_open()) {
-        file << token_json;
-        pos = file.tellp();
-        file.close();
+    // the saved KV cache of the slot starts with the system prompt
+    token_json["system_tokens"] = system_tokens;
+    if (!file.is_open()) {
+        return 0;
     }
-    return pos;
+    file << token_json;
+    auto pos = file.tellp();
+    file.close();
+    return file.fail() || pos <= 0 ? 0 : (size_t) pos;
 }
 
-static size_t load_server_tokens_from_file(const std::string & filename,  server_tokens & tokens, std::vector<float> & lora) {
+// returns 0 if the file does not exist, -1 if it cannot be used, otherwise the number of bytes read;
+// system_tokens is set only if the file records the system prompt
+static int64_t load_server_tokens_from_file(const std::string & filename,  server_tokens & tokens, std::vector<float> & lora,
+                                            std::optional<std::vector<llama_token>> & system_tokens) {
     lora.clear();
+    system_tokens.reset();
     std::ifstream file(filename, std::ios::binary);
     if (!file.is_open()) {
         return 0;
     }
-    size_t pos = 0;
-    json token_json;
-    if (file.is_open()) {
+    try {
+        json token_json;
         file >> token_json;
-        pos = file.tellg();
+        const int64_t pos = file.tellg();
         file.close();
+        uint32_t magic = token_json.value<uint32_t>("magic", 0);
+        uint32_t version = token_json.value<uint32_t>("version", 0);
+        if (magic != LLAMA_SERVER_MAGIC || version != LLAMA_SERVER_VERSION) {
+            LLAMA_LOG_ERROR("%s: unknown (magic, version) for token file: %08x, %08x\n", __func__, magic, version);
+            return -1;
+        }
+        tokens.from_json(token_json);
+        if (token_json.contains("lora") && token_json.at("lora").is_array()) {
+            lora = token_json.at("lora").get<std::vector<float>>();
+        }
+        if (token_json.contains("system_tokens")) {
+            system_tokens = token_json.at("system_tokens").get<std::vector<llama_token>>();
+        }
+        return pos > 0 ? pos : 1;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: invalid token file %s: %s\n", __func__, filename.c_str(), e.what());
+        tokens.clear();
+        lora.clear();
+        system_tokens.reset();
+        return -1;
     }
-    uint32_t magic = token_json.value<uint32_t>("magic", 0);
-    uint32_t version = token_json.value<uint32_t>("version", 0);
-    if (magic != LLAMA_SERVER_MAGIC || version != LLAMA_SERVER_VERSION) {
-        LLAMA_LOG_ERROR("%s: unknown (magic, version) for token file: %08x, %08x\n", __func__, magic, version);
-        return 0;
-    }
-    tokens.from_json(token_json);
-    if (token_json.contains("lora") && token_json.at("lora").is_array()) {
-        lora = token_json.at("lora").get<std::vector<float>>();
-    }
-
-    return pos;
 }
 
 void server_context::process_single_task(server_task&& task) {
@@ -3591,11 +3610,46 @@ void server_context::process_single_task(server_task&& task) {
 
         std::string filename = task.data.at("filename");
         std::string filepath = task.data.at("filepath");
-        save_server_tokens_to_file(filepath+".tokens.json", slot->cache_tokens, slot->lora);
+        // write all files under temporary names first, so that a failed write leaves
+        // the previous save, if any, untouched and never mixes the KV cache of one save
+        // with the tokens of another
+        const std::string tmp = ".tmp";
+        const std::string files[] = { filepath + ".tokens.json", filepath + ".checkpoints", filepath };
         create_checkpoint(*slot);
-        size_t saved = save_checkpoints_to_file(filepath + ".checkpoints", slot->server_cached_prompt.checkpoints);
-
-        const size_t nwrite = llama_state_seq_save_file(ctx, filepath.c_str(), slot->id, slot->cache_tokens.data(), token_count);
+        const bool has_checkpoints = !slot->server_cached_prompt.checkpoints.empty();
+        size_t saved  = 0;
+        size_t nwrite = 0;
+        bool ok = save_server_tokens_to_file(files[0] + tmp, slot->cache_tokens, slot->lora, system_tokens) > 0;
+        if (ok && has_checkpoints) {
+            saved = save_checkpoints_to_file(files[1] + tmp, slot->server_cached_prompt.checkpoints);
+            ok = saved > 0;
+        }
+        if (ok) {
+            nwrite = llama_state_seq_save_file(ctx, (files[2] + tmp).c_str(), slot->id, slot->cache_tokens.data(), token_count);
+            ok = nwrite > 0;
+        }
+        std::error_code ec;
+        if (ok) {
+            for (const auto & f : files) {
+                if (&f == &files[1] && !has_checkpoints) {
+                    std::filesystem::remove(f, ec); // checkpoints of a previous save
+                    ec.clear();
+                    continue;
+                }
+                std::filesystem::rename(f + tmp, f, ec);
+                if (ec) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            for (const auto & f : files) {
+                std::filesystem::remove(f + tmp, ec);
+            }
+            send_error(task, "Unable to save slot, failed to write the slot files", ERROR_TYPE_SERVER);
+            break;
+        }
 
         const int64_t t_end = ggml_time_us();
         const double t_save_ms = (t_end - t_start) / 1000.0;
@@ -3639,23 +3693,61 @@ void server_context::process_single_task(server_task&& task) {
 
         server_tokens tokens;
         std::vector<float> lora;
-        const bool has_tokens = load_server_tokens_from_file(filepath+".tokens.json", tokens, lora) != 0;
-        // the saved KV includes the system prompt, which must match the default scales
+        std::optional<std::vector<llama_token>> saved_system_tokens;
+        const int64_t n_tokens_read = load_server_tokens_from_file(filepath+".tokens.json", tokens, lora, saved_system_tokens);
+        if (n_tokens_read < 0) {
+            send_error(task, "Unable to restore slot, invalid slot token file", ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
+        const bool has_tokens = n_tokens_read > 0;
+        // the saved KV includes the system prompt, which must match the current one;
+        // files without this record (saved by older versions) can only be used without a system prompt
+        if (saved_system_tokens.value_or(std::vector<llama_token>()) != system_tokens) {
+            send_error(task, saved_system_tokens
+                ? "Unable to restore slot, the file was saved with a different system prompt"
+                : "Unable to restore slot, the file does not record its system prompt; save it again with the current system prompt",
+                ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
+        // the system prompt KV must also have been computed with the default scales
         if (!system_prompt.empty() && lora != default_lora()) {
             send_error(task, "Unable to restore slot, the file was not saved with the LoRA scales of the current system prompt", ERROR_TYPE_INVALID_REQUEST);
             break;
         }
 
+        // keep the current slot state, so that a failed restore leaves the slot as it was
+        std::vector<uint8_t> state_backup(llama_state_seq_get_size(ctx, slot->id, 0));
+        state_backup.resize(llama_state_seq_get_data(ctx, state_backup.data(), state_backup.size(), slot->id, 0));
+        server_tokens tokens_backup = slot->cache_tokens.clone();
+        const auto restore_backup = [&]() {
+            llama_kv_cache_seq_rm(ctx, slot->id, -1, -1);
+            if (!state_backup.empty() && llama_state_seq_set_data(ctx, state_backup.data(), state_backup.size(), slot->id, 0) > 0) {
+                slot->cache_tokens = std::move(tokens_backup);
+            } else {
+                slot->cache_tokens.clear();
+            }
+        };
+
         slot->cache_tokens.resize(slot->n_ctx);
         size_t token_count = 0;
         size_t nread = llama_state_seq_load_file(ctx, filepath.c_str(), slot->id, slot->cache_tokens.data(), slot->cache_tokens.size(), &token_count);
         if (nread == 0) {
-            slot->cache_tokens.resize(0);
+            restore_backup();
             send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
             break;
         }
         if (has_tokens) {
             slot->cache_tokens = std::move(tokens);
+        } else {
+            slot->cache_tokens.resize(token_count);
+        }
+        // without a recorded system prompt (only allowed when there is none), check at least
+        // that the restored KV cache does not start with one
+        if (!saved_system_tokens &&
+            llama_kv_cache_seq_pos_max(ctx, slot->id) != (llama_pos) slot->cache_tokens.pos_next() - 1) {
+            restore_backup();
+            send_error(task, "Unable to restore slot, the file was saved with a system prompt; save it again with the current system prompt", ERROR_TYPE_INVALID_REQUEST);
+            break;
         }
         slot->lora = lora;
         size_t loaded = load_checkpoints_from_file(filepath + ".checkpoints", slot->server_cached_prompt.checkpoints);
