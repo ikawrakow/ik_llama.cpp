@@ -891,7 +891,15 @@ ggml_tensor * llm_build_context::build_per_layer_inputs(
 }
 
 ggml_tensor * llm_build_context::build_inp_mean() {
-    lctx.inp_mean = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_tokens, n_tokens);
+    // one row per sequence: the pooling matmul costs n_tokens*n_seq*n_embd, not n_tokens^2*n_embd
+    int64_t n_rows = std::max<int64_t>(1, std::min<int64_t>(n_tokens, cparams.n_seq_max));
+    if (batch.seq_id) {
+        // a batch may have more sequences than n_seq_max (llama-embedding with several prompts)
+        std::unordered_set<llama_seq_id> seqs;
+        for (int i = 0; i < n_tokens; ++i) seqs.insert(batch.seq_id[i][0]);
+        n_rows = std::max<int64_t>(n_rows, seqs.size());
+    }
+    lctx.inp_mean = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_tokens, n_rows);
     cb(lctx.inp_mean, "inp_mean", -1);
     ggml_set_input(lctx.inp_mean);
     return lctx.inp_mean;
