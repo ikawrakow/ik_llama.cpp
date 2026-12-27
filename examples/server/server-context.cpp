@@ -2510,7 +2510,7 @@ bool server_context::system_prompt_update() {
             }
         }
 
-        // assign the system KV cache to all parallel sequences
+        // assign the system KV cache to the sequences of the other slots (slot i uses sequence i)
         for (int32_t i = 1; i < params_base.n_parallel; ++i) {
             llama_kv_cache_seq_cp(ctx, 0, i, -1, -1);
         }
@@ -3690,9 +3690,9 @@ void server_context::process_single_task(server_task&& task) {
             queue_tasks.defer(std::move(task));
             break;
         }
-        // Erase token cache
+        // Erase token cache, keeping the system prompt
         const size_t n_erased = slot->cache_tokens.size();
-        llama_kv_cache_seq_rm(ctx, slot->id, -1, -1);
+        llama_kv_cache_seq_rm(ctx, slot->id, (llama_pos) system_tokens.size(), -1);
         slot->cache_tokens.keep_first(0);
         //slot->cache_tokens.clear();
         clear_checkpoints_and_spill(slot->server_cached_prompt.checkpoints);
@@ -5814,8 +5814,8 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                         // The failed ubatch was rolled back, but earlier ubatches of
                         // this prompt may still be in the KV cache. Drop the slot's
                         // KV cells and cached prompt so a retry of the same request
-                        // does not think the prompt is already cached.
-                        llama_kv_cache_seq_rm(slot.ctx, slot.id, 0, -1);
+                        // does not think the prompt is already cached. The system prompt is kept.
+                        llama_kv_cache_seq_rm(slot.ctx, slot.id, (llama_pos) system_tokens.size(), -1);
                         slot.cache_tokens.clear();
                         slot.n_past = 0;
                         slot.n_past_prompt = 0;
