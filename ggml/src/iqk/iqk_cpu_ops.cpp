@@ -1107,7 +1107,6 @@ void iqk_mask_topk(struct ggml_tensor * dst, int ith, int nth) {
     auto topk = dst->src[1];
     GGML_ASSERT(mask->ne[0] >= topk->ne[0]);
     GGML_ASSERT(mask->ne[1] >= topk->ne[1] && mask->ne[2] == topk->ne[2] && mask->ne[3] == topk->ne[3]);
-    GGML_ASSERT(ggml_are_same_shape(mask, dst));
     GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
     GGML_ASSERT(topk->type == GGML_TYPE_I32);
     GGML_ASSERT(mask->type == dst->type);
@@ -1125,6 +1124,7 @@ void iqk_mask_topk(struct ggml_tensor * dst, int ith, int nth) {
     int ne00 = mask->ne[0];
 
     if (dst->op_params[0] == 1) {
+        GGML_ASSERT(dst->ne[0] >= topk->ne[0] && dst->ne[1] == mask->ne[1] && dst->ne[2] == mask->ne[2] && dst->ne[3] == mask->ne[3]);
         for (int ir = first; ir < last; ++ir) {
             int i3 = ir/(dst->ne[1]*dst->ne[2]);
             int i2 = (ir - i3*dst->ne[1]*dst->ne[2])/dst->ne[1];
@@ -1158,6 +1158,8 @@ void iqk_mask_topk(struct ggml_tensor * dst, int ith, int nth) {
         }
         return;
     }
+
+    GGML_ASSERT(ggml_are_same_shape(mask, dst));
 
     for (int ir = first; ir < last; ++ir) {
         int i3 = ir/(dst->ne[1]*dst->ne[2]);
