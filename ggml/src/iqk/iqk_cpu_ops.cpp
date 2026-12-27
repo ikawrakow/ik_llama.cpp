@@ -645,8 +645,8 @@ float iqk_exp_with_thresh(int n, float * logits, float max, float min) {
 }
 
 int iqk_argmax(int n, const float * x) {
-    int i = 0, best = 0;
 #ifdef __AVX2__
+    int i = 0, best = 0;
     constexpr int k_block = 1024;
     for (; i + k_block <= n; i += k_block) {
         float max = x[best];
@@ -663,11 +663,13 @@ int iqk_argmax(int n, const float * x) {
             for (best = i; x[best] != max; ++best);
         }
     }
-#endif
     for (; i < n; ++i) {
         if (x[i] > x[best]) best = i;
     }
     return best;
+#else
+    return (int) (std::max_element(x, x + n) - x);
+#endif
 }
 
 bool iqk_ssm_conv4(int nr, int nc, int nt,
