@@ -2854,7 +2854,21 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
         auto sc_c = dsv4_build_score_chunk(c0, tc);
         llm.cb(sc_c, "lid_score_chunk", il);
         if (need_pool_scores) {
-            auto bs_c = ggml_pool_2d(ctx0, sc_c, GGML_OP_POOL_MAX, (int) cand_block, 1, (int) cand_block, 1, 0, 0);
+            ggml_tensor * pool_in = sc_c;
+            if (n_stream > 1) {
+                // ggml_pool_2d keeps only ne[0..2], so move the stream axis to dim 2
+                ggml_tensor * src = sc_c;
+                if (!ggml_is_contiguous(src)) {
+                    src = ggml_cont(ctx0, src);
+                }
+                pool_in = ggml_reshape_4d(ctx0, src,
+                        src->ne[0], src->ne[1], src->ne[3], 1);
+            }
+            auto bs_c = ggml_pool_2d(ctx0, pool_in, GGML_OP_POOL_MAX, (int) cand_block, 1, (int) cand_block, 1, 0, 0);
+            if (n_stream > 1) {
+                bs_c = ggml_reshape_4d(ctx0, bs_c,
+                        bs_c->ne[0], bs_c->ne[1], 1, bs_c->ne[2]);
+            }
             cand_block_score = cand_block_score == nullptr ? bs_c : ggml_concat(ctx0, cand_block_score, bs_c, 1);
         }
         auto tk_c = ggml_cont(ctx0, ggml_top_k(ctx0, sc_c, (int) n_top_k));
