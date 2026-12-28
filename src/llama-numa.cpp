@@ -125,6 +125,10 @@ llama_ckpt_numa_plan llama_per_step_numa_bind(llama_kv_cache::gpu_checkpoint & c
     } else if (num_v_heads % n_nodes != 0) {
         skip = "head count not divisible by the node count";
     }
+    // Match the single-sequence checkpoint writer selected in ggml and IQK.
+    // Query ggml since llama may be compiled with different CPU flags.
+    const bool split_rows = llm_arch_uses_gated_delta_net(model.arch) &&
+            (head_v_dim == 64 || head_v_dim == 128) && ggml_cpu_has_avx512() && ggml_cpu_has_avx2();
     for (int n = 0; n < n_nodes && !skip; ++n) {
         int first = -1, cnt = 0;
         for (int t = 0; t < n_threads; ++t) {
@@ -134,9 +138,16 @@ llama_ckpt_numa_plan llama_per_step_numa_bind(llama_kv_cache::gpu_checkpoint & c
             skip = "node has no writer threads";
             break;
         }
-        // Match the single-sequence whole-head split of every checkpoint writer:
-        // iqk_fused_delta_net and iqk_kda (NEON included) and their ggml fallbacks.
-        // The AVX2 row-split path runs only when no checkpoint steps are saved.
+        if (split_rows) {
+            // Proportional row blocks put each node boundary exactly between
+            // heads when both heads and workers divide evenly across nodes.
+            if (cnt * n_nodes != n_threads) {
+                skip = "unequal numbers of writer threads per node";
+            }
+            continue;
+        }
+        // KDA, other ISAs and the ggml fallbacks save whole heads. The AVX2
+        // row-split path runs only when no checkpoint steps are saved.
         const int heads_per_thread = (num_v_heads + n_threads - 1) / n_threads;
         const int h0 = std::min(first * heads_per_thread, num_v_heads);
         const int h1 = std::min((first + cnt) * heads_per_thread, num_v_heads);
@@ -223,7 +234,7 @@ static size_t llama_get_available_ram_bytes() { return 0; }
 static std::vector<int> llama_numa_node_cpus(int node) {
     std::vector<int> cpus;
 #if defined(__linux__)
-    std::ifstream f("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist");
+    std::ifstream f("/sys/devices/system/node/node" + std::to_string(ggml_numa_node_id(node)) + "/cpulist");
     std::string line;
     if (!std::getline(f, line)) {
         return cpus;
@@ -505,7 +516,7 @@ static size_t llama_count_maps() {
 // MemFree + reclaimable file pages of a node (host-wide sysfs view), 0 if unreadable
 static size_t llama_numa_node_available(int node) {
     char path[96];
-    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", node);
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", ggml_numa_node_id(node));
     FILE * f = fopen(path, "r");
     if (!f) return 0;
     size_t free_kb = 0, file_kb = 0, shmem_kb = 0;
@@ -536,6 +547,10 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
     if (ggml_numa_node_count() != 2) {
         LLAMA_LOG_ERROR("%s: --numa shard supports exactly 2 NUMA nodes\n", __func__);
         return false;
+    }
+    if (ggml_numa_node_id(0) != 0 || ggml_numa_node_id(1) != 1) {
+        LLAMA_LOG_INFO("%s: NUMA shard: shard nodes 0 and 1 are system nodes %d and %d\n", __func__,
+                ggml_numa_node_id(0), ggml_numa_node_id(1));
     }
     const size_t page = ggml_numa_page_size();
     const size_t huge = 2u << 20;
@@ -794,13 +809,14 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
                     if (ggml_numa_query_pages(a.data(), a.size(), st.data()) < 0) continue;   // stays unknown
                     for (size_t j = 0; j < a.size(); ++j) status[idx[j]] = st[j];
                 }
+                const int id0 = ggml_numa_node_id(0), id1 = ggml_numa_node_id(1);
                 for (size_t c = 0; c < n_chunks; ++c) {
                     int n0 = 0, n1 = 0, nv = 0;
                     for (int k = 0; k < k_samples; ++k) {
                         const size_t i = c * k_samples + k;
                         if (!addrs[i]) continue;
                         ++nv;
-                        if (status[i] == 0) ++n0; else if (status[i] == 1) ++n1;
+                        if (status[i] == id0) ++n0; else if (status[i] == id1) ++n1;
                     }
                     if (nv == 0) continue;
                     frac[c] = { (double) n0 / nv, (double) n1 / nv, (double) (nv - n0 - n1) / nv };
@@ -1178,9 +1194,9 @@ bool llama_numa_place_weights(const llama_model & model) {
 }
 
 // Recurrent state (the s_l tensors in the KV cache): each row is one slot,
-// [conv state | delta-net state, head-major (+ optional tail)]. The fused delta-net op splits whole heads over
-// threads in contiguous ranges and threads are split into contiguous blocks per node, so node k processes the
-// k-th 1/n_nodes range of heads of the active slot. Calls fn(a0, a1, k) with the whole pages of
+// [conv state | delta-net state, head-major (+ optional tail)]. Place equal head ranges on successive nodes.
+// AVX-512 delta-net can split a head between workers within a node. Actual writer ranges depend on the
+// kernel and worker count. Calls fn(a0, a1, k) with the whole pages of
 // node k's range in every slot row (a page shared by two nodes' ranges goes to the earlier node; pages before
 // the delta-net state or past its end are never included), for the tensors in `buf` (all host ones if null).
 // Returns the number of state tensors visited; *n_rows (if set) gets the number of slot rows.

@@ -203,6 +203,10 @@ int main(int argc, char ** argv) {
 
     // target model sampling context
     struct common_sampler * ctx_sampling = common_sampler_init(model_tgt, params.sparams);
+    if (!ctx_sampling) {
+        fprintf(stderr, "%s: failed to initialize sampling subsystem\n", __func__);
+        return 1;
+    }
 
     // draft sequence data
     std::vector<seq_draft> drafts(n_seq_dft);

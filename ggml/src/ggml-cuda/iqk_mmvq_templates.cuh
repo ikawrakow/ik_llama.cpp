@@ -339,7 +339,12 @@ static __device__ void iqk_fused_mul_mat_vec_q_kernel(
 template <ggml_type type, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_y, int n_interleaved = 1, vec_dot_q_tail_cuda_t vec_dot_tail = nullptr, bool short_rows = false>
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 // tell the compiler to use as many registers as it wants, see nwarps definition below
-__launch_bounds__((ncols_y <= 4 ? 4 : 2)*WARP_SIZE, 1)
+// 6 blocks per SM limit the 5 to 8 column kernels to 168 registers; IQ6_K is faster with more on Blackwell
+#if __CUDA_ARCH__ < 1000
+__launch_bounds__((ncols_y <= 4 ? 4 : 2)*WARP_SIZE, n_interleaved == 1 && ncols_y >= 5 && ncols_y <= 8 ? 6 : 1)
+#else
+__launch_bounds__((ncols_y <= 4 ? 4 : 2)*WARP_SIZE, n_interleaved == 1 && ncols_y >= 5 && ncols_y <= 8 && type != GGML_TYPE_IQ6_K ? 6 : 1)
+#endif
 #endif // !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 static __global__ void iqk_mul_mat_vec_q(
     const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,

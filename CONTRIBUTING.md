@@ -1,8 +1,6 @@
 # Pull requests (for contributors)
 
-- Test your changes:
-  - Using the commands in the [`tests`](tests) folder. For instance, running the `./tests/test-backend-ops` command tests different backend implementations of the GGML library
-  - Execute [the full CI locally on your machine](ci/README.md) before publishing
+- Test your changes, ideally with end-to-end testing (and add evidence that you have done so). Note that we do not actively maintain the test suite. You can add your unit test code there while developing, but please remove it from the final PR.
 - Please rate the complexity of your PR (i.e. `Review Complexity : Low`, `Review Complexity : Medium`, `Review Complexity : High`). This makes it easier for maintainers to triage the PRs.
   - The PR template has a series of review complexity checkboxes `[ ]` that [you can mark as](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/about-task-lists) `[X]` for your convenience
 - Consider allowing write access to your branch for faster review

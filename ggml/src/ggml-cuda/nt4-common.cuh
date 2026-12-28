@@ -1,7 +1,11 @@
 #pragma once
+#if defined(GGML_USE_HIPBLAS)
+#include "vendors/hip.h"
+#else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#endif
 #include <stdint.h>
 #include <type_traits>
 

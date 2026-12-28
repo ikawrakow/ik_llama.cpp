@@ -249,6 +249,12 @@ static bool lora_scale_valid(double scale) {
 bool server_context::load_model(const gpt_params& params_) {
     params_base = params_;
 
+    // without embeddings, only the last prompt token or the draft of a slot needs logits
+    if (params_base.worst_graph_tokens == 0 && !params_base.embedding && !params_base.logits_all) {
+        const int32_t n_draft = params_base.speculative.has_stage_chain() ? params_base.speculative.get_max_stage_n_max() : 0;
+        params_base.worst_graph_tokens = std::min(params_base.n_ubatch == 0 ? params_base.n_batch : params_base.n_ubatch, params_base.n_parallel*(1 + n_draft));
+    }
+
     llama_init_result llama_init = llama_init_from_gpt_params(params_base);
 
     model = llama_init.model;
@@ -660,8 +666,7 @@ void server_slot::reset() {
 }
 
 bool server_slot::need_embd() const {
-    // stateless MTP assistants only need the last prompt hidden row
-    return embedding || (uses_mtp() && common_speculative_needs_all_target_hidden(spec));
+    return embedding;
 }
 
 bool server_slot::uses_mtp() const {
@@ -2062,6 +2067,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
         {
             if (slot.ctx_sampling != nullptr) {
                 common_sampler_free(slot.ctx_sampling);
+                slot.ctx_sampling = nullptr;
             }
             slot.ctx_sampling = common_sampler_init(model, slot.sparams);
         }
@@ -2505,8 +2511,8 @@ bool server_context::system_prompt_update() {
             }
         }
 
-        // assign the system KV cache to all parallel sequences
-        for (int32_t i = 1; i <= params_base.n_parallel; ++i) {
+        // assign the system KV cache to the sequences of the other slots (slot i uses sequence i)
+        for (int32_t i = 1; i < params_base.n_parallel; ++i) {
             llama_kv_cache_seq_cp(ctx, 0, i, -1, -1);
         }
         for (auto & slot : slots) {
@@ -3458,7 +3464,11 @@ void server_context::process_single_task(server_task&& task) {
         slot->embedding = task.embedding;
 
         if (!launch_slot_with_task(*slot, task)) {
-            LOG_ERROR("error while launching slot", task.data);
+            LOG_ERROR("error while launching slot", {
+                {"id_slot", slot->id},
+                {"id_task", task.id},
+                });
+            LOG_VERBOSE("error while launching slot", task.data);
             break;
         }
     } break;
@@ -3681,9 +3691,9 @@ void server_context::process_single_task(server_task&& task) {
             queue_tasks.defer(std::move(task));
             break;
         }
-        // Erase token cache
+        // Erase token cache, keeping the system prompt
         const size_t n_erased = slot->cache_tokens.size();
-        llama_kv_cache_seq_rm(ctx, slot->id, -1, -1);
+        llama_kv_cache_seq_rm(ctx, slot->id, (llama_pos) system_tokens.size(), -1);
         slot->cache_tokens.keep_first(0);
         //slot->cache_tokens.clear();
         clear_checkpoints_and_spill(slot->server_cached_prompt.checkpoints);
@@ -3971,6 +3981,9 @@ void server_context::on_finish_multitask(const server_task_multi& multitask) {
 }
 
 void server_context::print_tokens(const server_tokens& prompt, const server_tokens& cache, size_t start1, size_t start2, size_t length) {
+    if (!server_verbose) {
+        return;
+    }
     if (cache.size() > start2) {
         LLAMA_LOG_INFO("cache : %s\n", cache.detokenize(ctx, true, start2, length).c_str());
     }
@@ -4825,6 +4838,15 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         {"prompt_tokens", prompt_tokens.detokenize(ctx, true)},
                         });
 
+                    if (params_base.verbose_prompt && !server_verbose) {
+                        LOG_INFO("prompt", {
+                            {"id_slot",         slot.id},
+                            {"id_task",         slot.id_task},
+                            {"n_prompt_tokens", slot.n_prompt_tokens},
+                            {"prompt_tokens", prompt_tokens.detokenize(ctx, true)},
+                            });
+                    }
+
                     // empty prompt passed -> release the slot and send empty response
                     if (prompt_tokens.empty()) {
                         LOG_INFO("empty prompt - releasing slot", {
@@ -5278,6 +5300,16 @@ void server_context::speculative_decoding_accept() {
             }
         }
 
+        // a restore after a rejected draft can decode again and replace the logits
+        std::vector<completion_token_output> results(ids.size());
+        for (int i = 0; i < (int) ids.size(); ++i) {
+            results[i].tok = ids[i];
+            results[i].prob = 1.0f;
+            if (slot.sparams.n_probs > 0) {
+                populate_token_probs(slot, results[i], slot.params.post_sampling_probs, params_base.special, slot.i_batch_dft[i]);
+            }
+        }
+
         slot.i_batch_dft.clear();
         slot.drafted.clear();
         slot.draft_proposal_dists.clear();
@@ -5324,22 +5356,18 @@ void server_context::speculative_decoding_accept() {
         slot.spec_target_only = false;
 
         bool rewind_failed = false;
-        for (size_t i = 0; i < ids.size(); ++i) {
-            completion_token_output result;
+        size_t i = 0;
+        for (; i < ids.size(); ++i) {
+            completion_token_output & result = results[i];
 
             slot.n_decoded += 1;
 
-            result.tok = ids[i];
             result.text_to_send = common_token_to_piece(ctx, result.tok, accept_special_token(slot, result.tok));
-            result.prob = 1.0f; // set later
             if (i > 0) {
                 // buffer_and_check_string_ban needs to have cache_tokens and n_past updated as more token is processed
                 // does not work if they are added all at once
                 slot.cache_tokens.push_back(ids[i - 1]);
                 slot.n_past++;
-            }
-            if (slot.sparams.n_probs > 0) {
-                populate_token_probs(slot, result, slot.params.post_sampling_probs, params_base.special, i);
             }
 
             slot.ctx_sampling->n_rewind = 0;
@@ -5373,6 +5401,13 @@ void server_context::speculative_decoding_accept() {
         }
         if (rewind_failed) {
             continue;
+        }
+        if (slot.task == nullptr) {
+            // the state already holds every accepted token
+            for (++i; i < ids.size(); ++i) {
+                slot.cache_tokens.push_back(ids[i - 1]);
+                slot.n_past++;
+            }
         }
         SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int)ids.size() - 1, (int)slot.drafted.size(), slot.n_past);
         LOG_VERBOSE("speculative decoding result", {
@@ -5780,8 +5815,8 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                         // The failed ubatch was rolled back, but earlier ubatches of
                         // this prompt may still be in the KV cache. Drop the slot's
                         // KV cells and cached prompt so a retry of the same request
-                        // does not think the prompt is already cached.
-                        llama_kv_cache_seq_rm(slot.ctx, slot.id, 0, -1);
+                        // does not think the prompt is already cached. The system prompt is kept.
+                        llama_kv_cache_seq_rm(slot.ctx, slot.id, (llama_pos) system_tokens.size(), -1);
                         slot.cache_tokens.clear();
                         slot.n_past = 0;
                         slot.n_past_prompt = 0;
@@ -5901,11 +5936,11 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             }
 
             completion_token_output result;
-            // logits/sampling use a token index; hidden capture uses an output-row index
+            // a head that needs all hidden rows gets one per token, else one per output
             const int tok_idx = slot.i_batch - i;
 
             if (slot.uses_mtp() && slot.n_decoded == 0) {
-                const int out_idx = batch_out_index(slot.i_batch);
+                const int out_idx = common_speculative_needs_all_target_hidden(slot.spec) ? tok_idx : batch_out_index(slot.i_batch);
                 (void) common_speculative_capture_output_hidden(slot.spec, ctx, out_idx, slot.id, slot.n_past);
             }
 

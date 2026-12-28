@@ -7,23 +7,23 @@
 static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {
     const int64_t row = blockIdx.x;
 
-    float maxval = -FLT_MAX;
+    float maxval = -INFINITY;
     int   argmax = -1;
     const float * rowx = x + row * ncols;
 
     for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
         const float val = rowx[col];
-        if (val > maxval) {
+        if (val >= maxval) {
             maxval = val;
             argmax = col;
         }
     }
 
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
         const float val = __shfl_xor_sync(0xFFFFFFFF, maxval, offset, WARP_SIZE);
         const int   col = __shfl_xor_sync(0xFFFFFFFF, argmax, offset, WARP_SIZE);
-        if (val > maxval) {
+        if (val > maxval || (val == maxval && col > argmax)) {
             maxval = val;
             argmax = col;
         }
@@ -47,12 +47,15 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
             if (lane_id < n_warps) {
                 maxval = shared_maxval[lane_id];
                 argmax = shared_argmax[lane_id];
+            } else {
+                maxval = -INFINITY;
+                argmax = -1;
             }
 #pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
+            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
                 const float val = __shfl_xor_sync(0xFFFFFFFF, maxval, offset, WARP_SIZE);
                 const int   col = __shfl_xor_sync(0xFFFFFFFF, argmax, offset, WARP_SIZE);
-                if (val > maxval) {
+                if (val > maxval || (val == maxval && col > argmax)) {
                     maxval = val;
                     argmax = col;
                 }

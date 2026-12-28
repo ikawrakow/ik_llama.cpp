@@ -378,7 +378,7 @@ static ggml_cgraph * build_gemma4_graph_parallel(llm_build_context & llm, llama_
             cur = ggml_flash_attn_ext(ctx0, q, k, v, KQ_mask_l, hparams.f_attention_scale, hparams.f_max_alibi_bias,
                     hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
             cb(cur, "fa", il_cb);
-            cur->op_params[4] = kv_self.cells_disordered ? 0 : n_swa;
+            cur->op_params[4] = !kv_self.cells_disordered && cparams.n_seq_max == 1 ? n_swa : 0;
             if (cparams.v_cache_hadamard) {
                 if (int block_size = lctx.model.hadamard_size_v(il); block_size > 0) {
                     cur = ggml_hadamard(ctx0, cur, block_size);
@@ -722,7 +722,7 @@ ggml_cgraph * llm_build_context::build_gemma4_mtp() {
                     ggml_row_size(split_vl->splits[id]->type, n_embd_head),
                     kv_view_offset*ggml_row_size(split_vl->splits[id]->type, n_embd_head)*n_head_kv);
                 cur = ggml_flash_attn_ext(ctx0, q, k, v, KQ_mask_l, hparams.f_attention_scale, 0.0f, 0.0f);
-                cur->op_params[4] = target_kv.cells_disordered ? 0 : n_swa;
+                cur->op_params[4] = !target_kv.cells_disordered && target_cparams.n_seq_max == 1 ? n_swa : 0;
                 cb(cur, "fa", il_cb);
                 cur = ggml_reshape_2d(ctx0, cur, split_ol->splits[id]->ne[0], ggml_nelements(cur)/split_ol->splits[id]->ne[0]);
                 cur = llm_build_lora_mm(lctx, ctx0, split_ol->splits[id], cur);
@@ -977,7 +977,7 @@ ggml_cgraph * llm_build_context::build_gemma4() {
     const int  n_layer_kv_from_start = hparams.n_layer_kv_from_start;
     const bool prune_shared = inp_out_ids && n_outputs < n_tokens &&
                               n_layer_kv_from_start > 0 && n_layer_kv_from_start < n_layer &&
-                              cparams.n_seq_max == 1 && !cparams.embeddings;
+                              !cparams.embeddings;
     int  n_rows = n_tokens;
     bool pruned = false;
 

@@ -123,6 +123,54 @@ static __global__ void fma_kernel3(const int ne0, T * __restrict__ dst,
     }
 }
 
+template <typename TS>
+static __global__ void fma_scaled_kernel(int ne0, char * dst, const char * c, const char * a, const char * b, const char * s, bool b_is_const, int ne2,
+                                  size_t bd1, size_t bd2, size_t bd3, size_t bc1, size_t bc2, size_t bc3,
+                                  size_t ba1, size_t ba2, size_t ba3, size_t bb1, size_t bb2, size_t bb3,
+                                  size_t bs1, size_t bs2, size_t bs3) {
+    const int i0 = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i0 >= ne0) {
+        return;
+    }
+    const int i1 = blockIdx.y;
+    const int i3 = blockIdx.z / ne2;
+    const int i2 = blockIdx.z - i3*ne2;
+
+    auto dc = (const float *)(c + i1*bc1 + i2*bc2 + i3*bc3);
+    auto da = (const float *)(a + i1*ba1 + i2*ba2 + i3*ba3);
+    auto db = (const float *)(b + i1*bb1 + i2*bb2 + i3*bb3);
+    auto ds = (const TS    *)(s + i1*bs1 + i2*bs2 + i3*bs3);
+    auto dr = (float *)(dst + i1*bd1 + i2*bd2 + i3*bd3);
+
+    dr[i0] = fmaf(da[i0], db[b_is_const ? 0 : i0], dc[i0] * ggml_cuda_cast<float>(ds[0]));
+}
+
+template <typename TS>
+static void launch_fma_scaled(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    constexpr int k_block_size = 256;
+
+    auto c = dst->src[0];
+    auto a = dst->src[1];
+    auto b = dst->src[2];
+    auto s = dst->src[3];
+
+    GGML_ASSERT(c->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(c->nb[0] == sizeof(float) && a->nb[0] == sizeof(float) && b->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_are_same_shape(c, dst) && a->ne[0] == c->ne[0]);
+
+    auto stride = [c] (const ggml_tensor * t, int i) -> size_t {
+        GGML_ASSERT(t->ne[i] == c->ne[i] || t->ne[i] == 1);
+        return t->ne[i] == 1 ? 0 : t->nb[i];
+    };
+
+    const dim3 grid((c->ne[0] + k_block_size - 1)/k_block_size, c->ne[1], c->ne[2]*c->ne[3]);
+    fma_scaled_kernel<TS><<<grid, k_block_size, 0, ctx.stream()>>>(c->ne[0], (char *)dst->data,
+            (const char *)c->data, (const char *)a->data, (const char *)b->data, (const char *)s->data, b->ne[0] == 1, c->ne[2],
+            dst->nb[1], dst->nb[2], dst->nb[3], c->nb[1], c->nb[2], c->nb[3],
+            stride(a, 1), stride(a, 2), stride(a, 3), stride(b, 1), stride(b, 2), stride(b, 3),
+            stride(s, 1), stride(s, 2), stride(s, 3));
+}
+
 void ggml_cuda_op_fma(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     constexpr int k_block_size = 256;
@@ -130,6 +178,16 @@ void ggml_cuda_op_fma(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     auto c = dst->src[0];
     auto a = dst->src[1];
     auto b = dst->src[2];
+
+    if (auto s = dst->src[3]; s) {
+        switch (s->type) {
+            case GGML_TYPE_F32:  launch_fma_scaled<float>(ctx, dst); break;
+            case GGML_TYPE_F16:  launch_fma_scaled<half>(ctx, dst); break;
+            case GGML_TYPE_BF16: launch_fma_scaled<nv_bfloat16>(ctx, dst); break;
+            default: GGML_ABORT("fatal error");
+        }
+        return;
+    }
 
     GGML_ASSERT(c->type == a->type && c->type == b->type && c->type == dst->type);
     GGML_ASSERT(c->type == GGML_TYPE_F32 || c->type == GGML_TYPE_F16 || c->type == GGML_TYPE_BF16);
@@ -276,7 +334,7 @@ bool ggml_cuda_op_fma_sus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     auto a = dst->src[1];
     auto b = dst->src[2];
 
-    if (c->ne[3] != 1 || ggml_nrows(c) >= 32) return false;
+    if (dst->src[3] || c->ne[3] != 1 || ggml_nrows(c) >= 32) return false;
 
     GGML_ASSERT(ggml_are_same_shape(c, dst));
     GGML_ASSERT(c->ne[0] == a->ne[0]);

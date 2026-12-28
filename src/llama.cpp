@@ -224,6 +224,7 @@ enum llm_chat_template {
     LLM_CHAT_TEMPLATE_MISTRAL_V3_TEKKEN,
     LLM_CHAT_TEMPLATE_MISTRAL_V7,
     LLM_CHAT_TEMPLATE_PHI_3,
+    LLM_CHAT_TEMPLATE_PHI_4,
     LLM_CHAT_TEMPLATE_FALCON_3,
     LLM_CHAT_TEMPLATE_FALCON_E,
     LLM_CHAT_TEMPLATE_ZEPHYR,
@@ -247,6 +248,7 @@ enum llm_chat_template {
     LLM_CHAT_TEMPLATE_GRANITE,
     LLM_CHAT_TEMPLATE_GIGACHAT,
     LLM_CHAT_TEMPLATE_MEGREZ,
+    LLM_CHAT_TEMPLATE_YANDEX,
     LLM_CHAT_TEMPLATE_LLAMA4,
     LLM_CHAT_TEMPLATE_BITNET,
     LLM_CHAT_TEMPLATE_DOTS1,
@@ -272,6 +274,7 @@ static const std::map<std::string, llm_chat_template> LLM_CHAT_TEMPLATES = {
     { "mistral-v3-tekken", LLM_CHAT_TEMPLATE_MISTRAL_V3_TEKKEN },
     { "mistral-v7",        LLM_CHAT_TEMPLATE_MISTRAL_V7        },
     { "phi3",              LLM_CHAT_TEMPLATE_PHI_3             },
+    { "phi4",              LLM_CHAT_TEMPLATE_PHI_4             },
     { "falcon3",           LLM_CHAT_TEMPLATE_FALCON_3          },
     { "falcon_e",          LLM_CHAT_TEMPLATE_FALCON_E          },
     { "zephyr",            LLM_CHAT_TEMPLATE_ZEPHYR            },
@@ -296,6 +299,7 @@ static const std::map<std::string, llm_chat_template> LLM_CHAT_TEMPLATES = {
     { "granite",           LLM_CHAT_TEMPLATE_GRANITE           },
     { "gigachat",          LLM_CHAT_TEMPLATE_GIGACHAT          },
     { "megrez",            LLM_CHAT_TEMPLATE_MEGREZ            },
+    { "yandex",            LLM_CHAT_TEMPLATE_YANDEX            },
     { "llama4",            LLM_CHAT_TEMPLATE_LLAMA4            },
     { "hunyuan-moe",       LLM_CHAT_TEMPLATE_HUNYUAN_MOE       },
     { "kimi-k2",           LLM_CHAT_TEMPLATE_KIMI_K2           },
@@ -1278,6 +1282,8 @@ static llama_pos llama_kv_openpangu_state_pos(const llama_kv_cache & cache, llam
 static constexpr uint32_t LLAMA_OPENPANGU_PARTIAL_LAYOUT_MAGIC = 0x50414732u; // "PAG2"
 static constexpr uint32_t LLAMA_OPENPANGU_PARTIAL_STATE_MAGIC  = 0x50414731u; // "PAG1"
 static constexpr uint32_t LLAMA_SWA_COMPACT_LAYOUT_MAGIC       = 0x53574143u; // "SWAC"
+static constexpr uint32_t LLAMA_STATE_PLE_MAGIC         = 0x504C4531u; // "PLE1"
+static constexpr uint32_t LLAMA_STATE_PLE_VERSION       = 1u;
 
 static inline bool llama_kv_qnext_seq_id_in_range(const llama_kv_cache & cache, llama_seq_id seq_id) {
     const uint32_t n_slots = llama_kv_qnext_state_slots(cache);
@@ -2629,7 +2635,7 @@ bool  llama_kv_cache::llama_ckpt_mode_equal(llama_ckpt_data ckpt_type, int mode)
     return ckpt.selected_spec_mode == mode;
 }
 
-bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, int n_threads) {
+bool llama_kv_cache::per_step_alloc(const llama_model & model, ggml_backend_sched_t sched, int max_tokens, int n_threads) {
     GGML_UNUSED(n_threads); // used only by --numa shard placement
     if (ckpt.per_step_max_allocated >= max_tokens) {
 #ifdef GGML_NUMA_SHARD
@@ -2695,6 +2701,16 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, i
             }
         } else {
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(s_l[il]->buffer);
+            // with -nkvo the state is in RAM, but the snapshots are written on the GPU and the scheduler does not copy a source back
+            auto norm = model.layers[il].ssm_norm;
+            if (norm && ggml_backend_buffer_is_host(s_l[il]->buffer) && !ggml_backend_buffer_is_host(norm->buffer)) {
+                ggml_tensor op = {};
+                op.op = GGML_OP_DELTA_NET;
+                auto backend = ggml_backend_sched_get_backend_from_buffer(sched, norm->buffer);
+                if (backend && ggml_backend_supports_op(backend, &op)) {
+                    buft = ggml_backend_buffer_get_type(norm->buffer);
+                }
+            }
             buft_layers[buft].push_back({{il, -1}, buft});
         }
     }
@@ -2831,6 +2847,14 @@ static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backen
                                  (const char *) per_step_ssm->data + (size_t) step * ssm_bytes, ssm_bytes });
         host_copies->push_back({ (char *) s_l->data + slot_off,
                                  (const char *) per_step_conv->data + (size_t) step * conv_bytes, conv_bytes });
+        return;
+    }
+    if (ggml_backend_buffer_is_host(s_l->buffer)) {
+        auto backend = ggml_backend_sched_get_backend_from_buffer(sched, per_step_ssm->buffer);
+        auto state = (char *)s_l->data + slot * s_l->nb[1];
+        ggml_backend_tensor_get_async(backend, per_step_conv, state, step * conv_bytes, conv_bytes);
+        ggml_backend_tensor_get_async(backend, per_step_ssm, state + conv_bytes, step * ssm_bytes, ssm_bytes);
+        backends_to_sync.insert(backend);
         return;
     }
     auto dst_backend = ggml_backend_sched_get_tensor_backend(sched, s_l);
@@ -5132,7 +5156,9 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
         tot_cache += kv_size;
         result[il] += kv_size;
     }
-    int n_output = worst_case_tokens > 0 ? worst_case_tokens : n_ubatch;
+    const bool all_logits = llm_arch_requires_all_graph_output_rows(model.arch) ||
+        (model.mtp && (model.arch == LLM_ARCH_GLM4 || model.arch == LLM_ARCH_GLM4_MOE || model.arch == LLM_ARCH_OPENPANGU));
+    int n_output = worst_case_tokens > 0 && !all_logits ? worst_case_tokens : n_ubatch;
     size_t output_size = model.hparams.n_vocab * n_output * sizeof(float);
     if (output_size < max_compute) output_size = max_compute;
     output_size -= max_compute;
@@ -7001,6 +7027,83 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             std::fill(dst_w, dst_w + ggml_nelements(qsa.head_w), 1.0f);
         }
 
+        const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
+        const ggml_half h_inf   = ggml_fp32_to_fp16(-INFINITY);
+        const ggml_half h_zero  = ggml_fp32_to_fp16(0.0f);
+
+        if (cparams.n_seq_max == 1 && !lctx.kv_self.cells_disordered && !lctx.qsa_pooled_stale && n_tokens == 1) {
+            const llama_pos q = batch.pos[0];
+            auto blk_mask = qsa.blk_mask ? (uint32_t *)qsa.blk_mask->data : nullptr;
+            int nbmask = (n_blocks + 31)/32;
+            int nbstride = nbmask + r;
+            if (qsa.blk_mask) {
+                GGML_ASSERT(qsa.blk_mask->ne[0] == nbstride && qsa.blk_mask->ne[1] == n_tokens && qsa.blk_mask->type == GGML_TYPE_I32);
+                GGML_ASSERT(qsa.blk_mask->buffer && ggml_backend_buffer_is_host(qsa.blk_mask->buffer));
+                uint32_t u = 0, m = 1;
+                int jj = 0;
+                int nb = 0;
+                for (int b = 0; b < n_blocks; ++b) {
+                    int nvis = 0;
+                    for (int k = 0; k < r; ++k) {
+                        auto & cell = kv_self.cells[jj];
+                        bool is_vis = !cell.is_empty() && cell.pos >= 0 && cell.pos <= q;
+                        dst_bias[jj] = is_vis ? h_zero : h_inf;
+                        dst_cell_blk[jj++] = is_vis ? b : 0;
+                        if (is_vis) ++nvis;
+                    }
+                    if (nvis == 4) u |= m;
+                    m <<= 1;
+                    if (m == 0) {
+                        blk_mask[nb++] = u; u = 0; m = 1;
+                    }
+                }
+                if (nb < nbmask) blk_mask[nb] = u;
+            } else {
+                int jj = 0;
+                for (int b = 0; b < n_blocks; ++b) {
+                    for (int k = 0; k < r; ++k) {
+                        auto & cell = kv_self.cells[jj];
+                        bool is_vis = !cell.is_empty() && cell.pos >= 0 && cell.pos <= q;
+                        dst_bias[jj] = is_vis ? h_zero : h_inf;
+                        dst_cell_blk[jj++] = is_vis ? b : 0;
+                    }
+                }
+            }
+            int cur_block = (lctx.kv_self.head + 1)/r;
+            int nboost = 0;
+            for (int j = cur_block*r; j <= lctx.kv_self.head; ++j) {
+                if (blk_mask) {
+                    int b = j/r;
+                    blk_mask[b >> 5] &= ~(1u << (b & 31));
+                    blk_mask[nbmask++] = j;
+                }
+                dst_cell_blk[j] = 0;
+                dst_bias[j] = h_boost; ++nboost;
+            }
+            for (int k = 0; k < r-1 && nboost < r-1; ++k, ++nboost) {
+                dst_cell_blk[n_kv - 1 - k] = 0;
+                dst_bias[n_kv - 1 - k] = h_boost;
+                if (blk_mask) blk_mask[nbmask++] = n_kv - 1 - k;
+            }
+            //int jj = 0;
+            //for (int b = 0; b < n_blocks; ++b) {
+            //    for (int k = 0; k < r; ++k) {
+            //        dst_cell_blk[jj] = dst_bias[jj] == h_zero ? b : 0;
+            //        ++jj;
+            //    }
+            //}
+            ////for (int j = 0; j < n_kv; ++j) dst_cell_blk[j] = dst_bias[j] == h_zero ? j/r : 0;
+
+            int b_head = lctx.kv_self.head/r;
+            for (int w = 0; w < n_win; ++w) {
+                dst_win_blk[w] = b_head;
+                for (int j = 0; j < r; ++j) dst_win_cells[w*r + j] = b_head*r + j <= lctx.kv_self.head ? b_head*r + j : 0;
+            }
+            for (int j = 0; j < n_win*GGML_MROPE_SECTIONS; ++j) dst_win_pos[j] = b_head*r;
+
+            continue;
+        }
+
         // -1 where the block cannot be pooled. Block 0 stands in so the gather stays in range;
         // the bias below is what keeps those out of the ranking
         std::vector<int32_t> blk_of(n_kv, -1);
@@ -7080,9 +7183,6 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
 
         // the whole cut: -inf for a cell the query cannot see or an unpoolable block, a boost for the
         // incomplete block the query sits in and for the hidden cells that fill the top-k slots it leaves free
-        const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
-        const ggml_half h_inf   = ggml_fp32_to_fp16(-INFINITY);
-        const ggml_half h_zero  = ggml_fp32_to_fp16(0.0f);
         std::vector<ggml_half> base_bias(n_kv);
         for (int32_t j = 0; j < n_kv; ++j) {
             base_bias[j] = blk_of[j] < 0 ? h_inf : h_zero;
@@ -7184,6 +7284,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         // a reused graph was built with the narrow window, so clearing on `touched` alone would
         // leave the blocks it could not reach at zero
         lctx.qsa_pooled_stale = (int32_t) touched.size() > n_win;
+
     }
 
     if (batch.token && lctx.inp_tokens) {
@@ -7545,11 +7646,16 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             }
 
-            auto noalibi_f16 = [&mask_kv_self, &hparams, n_kv, n_swa_eff, data_f16, data_swa_f16] (int j, llama_pos pos, llama_seq_id seq_id, int first, int last) {
+            auto noalibi_f16 = [&mask_kv_self, &hparams, n_kv, n_swa_eff, data_f16, data_swa_f16]<bool is_single_sequence = false> (int j, llama_pos pos, llama_seq_id seq_id, int first, int last) {
                 ggml_half h_inf  = ggml_fp32_to_fp16(-INFINITY);
                 ggml_half h_zero = ggml_fp32_to_fp16(0.f);
                 for (int i = first; i < last; ++i) {
-                    ggml_half h = !mask_kv_self.cells[i].has_seq_id(seq_id) || mask_kv_self.cells[i].pos > pos ? h_inf : h_zero;
+                    ggml_half h;
+                    if constexpr (is_single_sequence) {
+                        h = mask_kv_self.cells[i].pos < 0 || mask_kv_self.cells[i].pos > pos ? h_inf : h_zero;
+                    } else {
+                        h = !mask_kv_self.cells[i].has_seq_id(seq_id) || mask_kv_self.cells[i].pos > pos ? h_inf : h_zero;
+                    }
                     if (data_f16) data_f16[j*n_kv + i] = h;
                     if (data_swa_f16) {
                         if (h != h_inf) {
@@ -7569,9 +7675,10 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             };
 
-            if (n_kv >= 1024 && n_tokens >= 32) {
+            const bool need_full_mask = data || data_f16 || data_swa || data_swa_f16;
+            if (need_full_mask && n_kv >= 1024 && n_tokens >= 32) {
                 int n_thread = std::max(1, int(std::thread::hardware_concurrency()/2));
-                int npt = (n_kv + n_thread - 1)/n_thread;
+                int npt = 256*((n_kv/256 + n_thread - 1)/n_thread);
                 auto compute = [&batch, &mask_kv_self, &hparams, &cparams, &noalibi_f16, n_tokens, n_kv, n_swa_eff, npt, data, data_swa, data_f16, data_swa_f16] (int ith) {
                     int first = ith * npt;
                     int last  = std::min(int(n_kv), first + npt);
@@ -7581,7 +7688,11 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                         const llama_seq_id seq_id = batch.seq_id[j][0];
 
                         if (!hparams.use_alibi && cparams.flash_attn) {
-                            noalibi_f16(j, pos, seq_id, first, last);
+                            if (cparams.n_seq_max == 1) {
+                                noalibi_f16.template operator()<true>(j, pos, seq_id, first, last);
+                            } else {
+                                noalibi_f16(j, pos, seq_id, first, last);
+                            }
                             continue;
                         }
 
@@ -7696,7 +7807,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     }
                 }
             }
-            else {
+            else if (need_full_mask) {
 
             // For causal attention, use only the previous KV cells
             // of the correct sequence for each token of the batch.
@@ -7707,7 +7818,11 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     const llama_seq_id seq_id = batch.seq_id[j][0];
 
                     if (!hparams.use_alibi && cparams.flash_attn) {
-                        noalibi_f16(j, pos, seq_id, 0, n_kv);
+                        if (cparams.n_seq_max == 1) {
+                            noalibi_f16.template operator()<true>(j, pos, seq_id, 0, n_kv);
+                        } else {
+                            noalibi_f16(j, pos, seq_id, 0, n_kv);
+                        }
                         continue;
                     }
 
@@ -10740,6 +10855,11 @@ struct llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    if (params.n_seq_max > (uint32_t) llama_seq_set::max_seq) {
+        LLAMA_LOG_ERROR("%s: n_seq_max = %u exceeds the maximum of %d sequences\n", __func__, params.n_seq_max, llama_seq_set::max_seq);
+        return nullptr;
+    }
+
     if (model->arch == LLM_ARCH_OPENPANGU) {
         std::string error_msg;
         if (!llama_openpangu_validate_latent_cache_types(params.type_k, params.type_v, &error_msg)) {
@@ -12407,7 +12527,7 @@ static bool alloc_conv_windows(llama_kv_cache & kv, int history, int max_tokens)
     return true;
 }
 
-static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, llama_ckpt_data ckpt_type, int max_tokens, int n_threads) {
+static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, ggml_backend_sched_t sched, llama_ckpt_data ckpt_type, int max_tokens, int n_threads) {
     if (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_LFM2) {
         return ckpt_type.type == LLAMA_CHECKPOINT_SPEC && kv.checkpoint_alloc_shadows(ckpt_type) &&
             alloc_conv_windows(kv, model.hparams.n_shortconv_l_cache - 1, max_tokens);
@@ -12453,7 +12573,7 @@ static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & mode
     }
 
 
-    if (!kv.per_step_alloc(model, max_tokens, n_threads)) {
+    if (!kv.per_step_alloc(model, sched, max_tokens, n_threads)) {
         kv.save_per_step_ssm = false;
         return false;
     }
@@ -12577,7 +12697,7 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
     const auto prepare_per_step = [&]() {
         return is_dsv4
             ? llama_dsv4_spec_ckpt_prepare(ctx, ckpt_type, LLAMA_SPEC_CKPT_PER_STEP, max_tokens)
-            : spec_ckpt_try_per_step(kv, ctx->model, ckpt_type, max_tokens, (int) ctx->cparams.n_threads_batch);
+            : spec_ckpt_try_per_step(kv, ctx->model, ctx->sched, ckpt_type, max_tokens, (int) ctx->cparams.n_threads_batch);
     };
     const auto prepare_gpu_fallback = [&]() {
         // the standard Mamba-2 layout keeps the conv window in k_l; checkpoint_alloc_shadows
@@ -13567,6 +13687,34 @@ struct llama_data_write {
                     for (uint32_t i = range.first; i < range.second; ++i) {
                         write(&kv_self.cells[i].tok, sizeof(llama_token));
                     }
+                }
+            }
+        }
+
+        // PLE token history: per-sequence, needed for the n-gram rows of the next tokens.
+        if (hparams.ple_ngram_size > 0) {
+            const uint32_t n_entries = seq_id == -1 ? (uint32_t) ctx->ple_hist.size() : 1u;
+            write(&LLAMA_STATE_PLE_MAGIC,   sizeof(uint32_t));
+            write(&LLAMA_STATE_PLE_VERSION, sizeof(uint32_t));
+            write(&n_entries, sizeof(n_entries));
+            if (seq_id == -1) {
+                for (const auto & kv : ctx->ple_hist) {
+                    const llama_seq_id hist_seq = kv.first;
+                    const uint32_t n_hist = (uint32_t) kv.second.size();
+                    write(&hist_seq, sizeof(hist_seq));
+                    write(&n_hist, sizeof(n_hist));
+                    if (n_hist > 0) {
+                        write(kv.second.data(), sizeof(llama_token) * n_hist);
+                    }
+                }
+            } else {
+                auto it = ctx->ple_hist.find(seq_id);
+                const uint32_t n_hist = it == ctx->ple_hist.end() ? 0u : (uint32_t) it->second.size();
+                const llama_seq_id hist_seq = seq_id;
+                write(&hist_seq, sizeof(hist_seq));
+                write(&n_hist, sizeof(n_hist));
+                if (n_hist > 0) {
+                    write(it->second.data(), sizeof(llama_token) * n_hist);
                 }
             }
         }
@@ -14661,6 +14809,49 @@ struct llama_data_read {
                 }
             }
         }
+        // PLE token history. A PLE model without this section is an incompatible state: refuse it
+        // instead of computing the n-gram rows with eos placeholders.
+        if (hparams.ple_ngram_size > 0) {
+            uint32_t ple_magic = 0;
+            uint32_t ple_version = 0;
+            uint32_t n_entries = 0;
+            read_to(&ple_magic,   sizeof(ple_magic));
+            read_to(&ple_version, sizeof(ple_version));
+            if (ple_magic != LLAMA_STATE_PLE_MAGIC || ple_version != LLAMA_STATE_PLE_VERSION) {
+                LLAMA_LOG_ERROR("%s: sequence state has no PLE token history section (legacy state?)\n", __func__);
+                return false;
+            }
+            read_to(&n_entries, sizeof(n_entries));
+            if (seq_id >= 0 && n_entries != 1) {
+                LLAMA_LOG_ERROR("%s: invalid PLE history entry count %u for single-sequence restore\n", __func__, n_entries);
+                return false;
+            }
+            std::vector<std::pair<llama_seq_id, std::vector<llama_token>>> ple_entries;
+            ple_entries.reserve(n_entries);
+            for (uint32_t e = 0; e < n_entries; ++e) {
+                llama_seq_id hist_seq = -1;
+                uint32_t n_hist = 0;
+                read_to(&hist_seq, sizeof(hist_seq));
+                read_to(&n_hist, sizeof(n_hist));
+                std::vector<llama_token> hist(n_hist);
+                if (n_hist > 0) {
+                    read_to(hist.data(), sizeof(llama_token) * n_hist);
+                }
+                // a single-sequence state is seq-id agnostic: re-home the history to the destination seq
+                ple_entries.emplace_back(seq_id >= 0 ? seq_id : hist_seq, std::move(hist));
+            }
+            if (seq_id == -1) {
+                ctx->ple_hist.clear();
+            }
+            for (auto & entry : ple_entries) {
+                if (entry.second.empty()) {
+                    ctx->ple_hist.erase(entry.first);
+                } else {
+                    ctx->ple_hist[entry.first] = std::move(entry.second);
+                }
+            }
+        }
+
 #ifdef GGML_NUMA_SHARD
         // the restore wrote node 0's KV copy directly: update the other nodes' copies
         llama_numa_resync_kv(kv_self, true);
@@ -15795,7 +15986,7 @@ static llm_chat_template llama_chat_detect_template(const std::string & tmpl) {
         return tmpl.find(haystack) != std::string::npos;
     };
     if (tmpl_contains("<|im_start|>")) {
-        return LLM_CHAT_TEMPLATE_CHATML;
+        return tmpl_contains("<|im_sep|>") ? LLM_CHAT_TEMPLATE_PHI_4 : LLM_CHAT_TEMPLATE_CHATML;
     } else if (tmpl.find("mistral") == 0 || tmpl_contains("[INST]")) {
         if (tmpl_contains("[SYSTEM_PROMPT]")) {
             return LLM_CHAT_TEMPLATE_MISTRAL_V7;
@@ -15888,6 +16079,8 @@ static llm_chat_template llama_chat_detect_template(const std::string & tmpl) {
         return LLM_CHAT_TEMPLATE_GIGACHAT;
     } else if (tmpl_contains("<|role_start|>")) {
         return LLM_CHAT_TEMPLATE_MEGREZ;
+    } else if (tmpl_contains(" Ассистент:")) {
+        return LLM_CHAT_TEMPLATE_YANDEX;
     } else if (tmpl_contains("<role>ASSISTANT</role>") && tmpl_contains("'HUMAN'")) {
         return LLM_CHAT_TEMPLATE_BAILING;
     } else if (tmpl_contains("<role>ASSISTANT</role>") && tmpl_contains("\"HUMAN\"") && tmpl_contains("<think>")) {
@@ -16011,6 +16204,14 @@ static int32_t llama_chat_apply_template_internal(
         }
         if (add_ass) {
             ss << "<|assistant|>\n";
+        }
+    } else if (tmpl == LLM_CHAT_TEMPLATE_PHI_4) {
+        // Phi 4: like chatml, but with <|im_sep|> after the role and no newlines
+        for (auto message : chat) {
+            ss << "<|im_start|>" << message->role << "<|im_sep|>" << message->content << "<|im_end|>";
+        }
+        if (add_ass) {
+            ss << "<|im_start|>assistant<|im_sep|>";
         }
     } else if (tmpl == LLM_CHAT_TEMPLATE_FALCON_3) {
         // Falcon 3
@@ -16309,6 +16510,19 @@ static int32_t llama_chat_apply_template_internal(
 
         if (add_ass) {
             ss << "<|role_start|>assistant<|role_end|>";
+        }
+    } else if (tmpl == LLM_CHAT_TEMPLATE_YANDEX) {
+        // Yandex template ("\n\n" is defined as EOT token)
+        for (auto message : chat) {
+            std::string role(message->role);
+            if (role == "user") {
+                ss << " Пользователь: " << message->content << "\n\n";
+            } else if (role == "assistant") {
+                ss << " Ассистент: " << message->content << "\n\n";
+            }
+        }
+        if (add_ass) {
+            ss << " Ассистент:[SEP]";
         }
     }  else if (tmpl == LLM_CHAT_TEMPLATE_BAILING || tmpl == LLM_CHAT_TEMPLATE_BAILING_THINK) {
         // Bailing (Ling/Ring) template

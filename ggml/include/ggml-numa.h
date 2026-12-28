@@ -18,9 +18,13 @@
 extern "C" {
 #endif
 
-// NUMA shard (GGML_NUMA_STRATEGY_SHARD, Linux, two nodes): large weights are split by rows between the nodes
-GGML_API int      ggml_numa_node_count(void);                  // number of NUMA nodes detected (>= 1)
-GGML_API bool     ggml_numa_shard_active(void);                // strategy SHARD on two nodes
+// NUMA shard (GGML_NUMA_STRATEGY_SHARD, Linux, two nodes): large weights are split by rows between the nodes.
+// Shard nodes are the nodes this process may both run on (CPU affinity; under OpenMP binding, the CPUs of all
+// OpenMP places) and allocate from (cpuset memory nodes). Each worker runs on the node whose rows it computes.
+// Node arguments and per-node arrays use shard node indices; ggml_numa_node_id() maps one to its system node id.
+GGML_API int      ggml_numa_node_count(void);                  // SHARD: shard nodes; other strategies: nodes detected (>= 1)
+GGML_API bool     ggml_numa_shard_active(void);                // strategy SHARD on two shard nodes
+GGML_API int      ggml_numa_node_id(int node);                 // system node id of a shard node (identity outside SHARD)
 GGML_API int      ggml_numa_node_for_thread(int ith, int nth); // block split of threads across nodes
 
 // memory bound to a NUMA node (mmap + mbind)
@@ -35,7 +39,7 @@ GGML_API bool     ggml_numa_bind(void * ptr, size_t size, int node);
 // false (errno set) if the policy or migration cannot be established. Does not fault absent pages in.
 GGML_API bool     ggml_numa_bind_load(void * ptr, size_t size, int node);
 GGML_API size_t   ggml_numa_page_size(void);                   // base page size (4096 if unknown)
-// node of each page: status[i] = node, or -errno (-ENOENT: not present, -EFAULT: not mapped or not accessible).
+// node of each page: status[i] = system node id, or -errno (-ENOENT: not present, -EFAULT: not mapped or not accessible).
 // Returns 0 when answered by move_pages, which never faults pages in. Where move_pages is refused (EPERM, e.g.
 // Docker's default seccomp profile; ENOSYS), falls back to mincore and get_mempolicy for resident pages and
 // returns 1 (best effort: a page reclaimed between the two calls is faulted back in). -1 (errno set) on failure.

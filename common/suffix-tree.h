@@ -50,12 +50,14 @@ public:
 
     int  max_depth()   const { return _max_depth; }
     int  token_count() const { return (int)_tokens.size(); }
+    size_t node_count() const { return _n_nodes; }
 
 private:
     int _max_depth;
     std::unique_ptr<common_suffix_node> _root;
     std::vector<llama_token> _tokens;
     int _n_inserted = 0;
+    size_t _n_nodes = 0;
 
     void _insert_suffix(int start_pos);
     void _extend_suffix(int start_pos, int old_len, int new_len);

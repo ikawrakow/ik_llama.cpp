@@ -43,7 +43,8 @@ ggml_cgraph * llm_build_context::build_llama() {
         bool use_rope = model.arch == LLM_ARCH_LLAMA4 ? (il + 1) % hparams.n_no_rope_layer_step != 0 : true;
         auto this_KQ_mask = hparams.n_swa > 0 && hparams.n_swa_pattern > 0 && il % hparams.n_swa_pattern < (hparams.n_swa_pattern - 1) ?
             KQ_mask_swa : KQ_mask;
-        int this_n_swa = this_KQ_mask == KQ_mask_swa ? hparams.n_swa : 0;
+        // With chunked attention (Llama 4) n_swa = 1 only marks the mask, it is not a window size.
+        int this_n_swa = this_KQ_mask == KQ_mask_swa && hparams.n_attn_chunk == 0 ? hparams.n_swa : 0;
 
         // rope freq factors for llama3; may return nullptr for llama2 and other models
         auto rope_factors = build_rope_factors(il);
@@ -171,20 +172,19 @@ ggml_cgraph * llm_build_context::build_llama() {
             cb(cur, "ffn_moe_out_merged", il);
 
         } else {
-            // MoE branch
-            cur = llm_build_norm(ctx0, ffn_inp, hparams, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, cb, il);
-            cb(cur, "ffn_norm", il);
 
-            cur = llm_build_moe_ffn(ctx0, lctx, cur,
-                    model.layers[il].ffn_gate_inp,
-                    model.layers[il].ffn_up_exps,
-                    model.layers[il].ffn_gate_exps,
-                    model.layers[il].ffn_down_exps,
+            cur = llm_build_std_moe_ffn(ctx0, lctx, model.layers[il].ffn_norm, ffn_inp,
+                    model.layers[il].ffn_gate_inp,  nullptr,
+                    model.layers[il].ffn_up_exps,   nullptr,
+                    model.layers[il].ffn_gate_exps, nullptr,
+                    model.layers[il].ffn_down_exps, nullptr,
                     nullptr,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                     n_expert, n_expert_used,
                     LLM_FFN_SILU, true,
-                    false, 0.0,
+                    false, 0.0f,
                     LLM_EXPERT_GATING_FUNC_SOFTMAX,
+                    LLM_FFN_SILU,
                     cb, il, gf, !hparams.f_residual_scale);
             cb(cur, "ffn_moe_out", il);
         }
@@ -196,9 +196,6 @@ ggml_cgraph * llm_build_context::build_llama() {
             cur = ggml_add(ctx0, cur, ffn_inp);
             cb(cur, "ffn_out", il);
         }
-
-        //cur = ggml_add(ctx0, cur, ffn_inp);
-        //cb(cur, "ffn_out", il);
 
         cur = lctx.cvec.apply_to(ctx0, cur, il);
         cb(cur, "l_out", il);

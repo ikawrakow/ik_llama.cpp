@@ -401,6 +401,11 @@ static __device__ __forceinline__ uint32_t topk_float_to_key(float x) {
     return b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
 }
 
+struct topk_unique_key {
+    const float * x;
+    __device__ uint64_t operator()(int i) const { return (uint64_t(topk_float_to_key(x[i])) << 32) | uint32_t(~i); }
+};
+
 template <int block_size>
 static __device__ __forceinline__ int topk_block_exclusive_sum(int v, int * scratch, int & total) {
     const int lane = threadIdx.x % WARP_SIZE;
@@ -560,14 +565,23 @@ static void cub_topk_select(ggml_backend_cuda_context & ctx, int ncols, int k, c
     auto env   = cuda::std::execution::env{s_env, req};
 
     auto indexes_in = cuda::make_counting_iterator(0);
+    auto keys_in    = cuda::make_transform_iterator(indexes_in, topk_unique_key{src});
 
     size_t storage_bytes = 0;
-    CUDA_CHECK(DeviceTopK::MaxPairs(nullptr, storage_bytes, src, cuda::discard_iterator(), indexes_in, dst, ncols, k, env));
+    CUDA_CHECK(DeviceTopK::MaxPairs(nullptr, storage_bytes, keys_in, cuda::discard_iterator(), indexes_in, dst, ncols, k, env));
 
     ggml_cuda_pool_alloc<uint8_t> temp_storage_alloc(ctx.pool(), storage_bytes);
     auto temp_storage = temp_storage_alloc.get();
 
-    CUDA_CHECK(DeviceTopK::MaxPairs(temp_storage, storage_bytes, src, cuda::discard_iterator(), indexes_in, dst, ncols, k, env));
+    ggml_cuda_pool_alloc<int> selected(ctx.pool(), k);
+    CUDA_CHECK(DeviceTopK::MaxPairs(temp_storage, storage_bytes, keys_in, cuda::discard_iterator(), indexes_in, selected.get(), ncols, k, env));
+
+    int end_bit = 1;
+    while ((1 << end_bit) < ncols) ++end_bit;
+    size_t sort_bytes = 0;
+    CUDA_CHECK(DeviceRadixSort::SortKeys(nullptr, sort_bytes, selected.get(), dst, k, 0, end_bit, ctx.stream()));
+    ggml_cuda_pool_alloc<uint8_t> sort_storage(ctx.pool(), sort_bytes);
+    CUDA_CHECK(DeviceRadixSort::SortKeys(sort_storage.get(), sort_bytes, selected.get(), dst, k, 0, end_bit, ctx.stream()));
 }
 #endif  // CCCL >= 3.4.3
 #endif  // GGML_CUDA_USE_CUB
@@ -674,7 +688,7 @@ static __global__ void k_indexer_partial_blocks(const float * score, const int *
         uint64_t best = pass == 0 ? ~uint64_t(0) : 0;
         for (int i = tid; i < (pass == 0 ? nneed : n_blocks); i += block_size) {
             const int b = pass == 0 ? selected[i] : i;
-            const uint64_t key = (uint64_t(topk_float_to_key(score[b])) << 32) | uint32_t(~b);
+            const uint64_t key = topk_unique_key{score}(b);
             if (pass == 0 ? key < best : key < cutoff && key > best) best = key;
         }
         keys[tid] = best;
@@ -855,7 +869,7 @@ void ggml_cuda_op_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         GGML_ASSERT(k->ne[1] > n_top_k);
         GGML_ASSERT(k->ne[1] == n_kv);
     }
-    GGML_ASSERT(q->ne[2] == m->ne[1]);
+    GGML_ASSERT(q->ne[2] <= m->ne[1]);
     GGML_ASSERT(q->ne[1] == w->ne[0]);
     GGML_ASSERT(q->ne[2] == w->ne[1]);
     GGML_ASSERT(q->type == GGML_TYPE_F32);
@@ -1153,6 +1167,39 @@ static __global__ void k_visible_mask(int ne0, const int * n_visible, mask_t * d
     for (int j = threadIdx.x; j < ne0; j += blockDim.x) dst[j] = j < n ? 0.0f : -INFINITY;
 }
 
+template <typename mask_t>
+static __global__ void k_compact_indexer_mask(int ne0, int ne1, int ne2, int nmask, int ntopk, int ne11,
+        size_t nb01, size_t nb02, size_t nb03,
+        size_t nb11, size_t nb12, size_t nb13,
+        size_t nb1,  size_t nb2,  size_t nb3,
+        const mask_t * mask, const int * idx, mask_t * dst) {
+    int i1 = blockIdx.x;
+    int i3 = i1 / (ne1*ne2); i1 -= i3*ne1*ne2;
+    int i2 = i1 / (ne1);     i1 -= i2*ne1;
+
+    auto m = (const mask_t *)((const char *)mask + i1*nb01 + i2*nb02 + i3*nb03);
+    auto i = (const int *)((const char *)idx + i1*nb11 + i2*nb12 + i3*nb13);
+    auto d = (mask_t *)((char *)dst + i1*nb1 + i2*nb2 + i3*nb3);
+
+    mask_t inf, zero;
+    if constexpr (std::is_same_v<mask_t, half>) {
+        inf  = __float2half(-INFINITY);
+        zero = __float2half(0.0f);
+    } else {
+        inf  = -INFINITY;
+        zero = 0.0f;
+    }
+
+    if (i1 < ne11) {
+        for (int j = threadIdx.x; j < ne0; j += blockDim.x) {
+            int idx = j < ntopk ? i[j] : -1;
+            d[j] = idx >= 0 && idx < nmask ? m[idx] : inf;
+        }
+    } else {
+        for (int j = threadIdx.x; j < ne0; j += blockDim.x) d[j] = inf;
+    }
+}
+
 void ggml_cuda_op_indexer_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     auto mask = dst->src[0];
     auto topk = dst->src[1];
@@ -1166,12 +1213,32 @@ void ggml_cuda_op_indexer_mask(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     }
     GGML_ASSERT(mask->ne[0] >= topk->ne[0]);
     GGML_ASSERT(mask->ne[1] >= topk->ne[1] && mask->ne[2] == topk->ne[2] && mask->ne[3] == topk->ne[3]);
-    GGML_ASSERT(ggml_are_same_shape(mask, dst));
     GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
     GGML_ASSERT(topk->type == GGML_TYPE_I32);
     GGML_ASSERT(mask->type == dst->type);
+    GGML_ASSERT(dst->ne[1] == mask->ne[1] && dst->ne[2] == mask->ne[2] && dst->ne[3] == mask->ne[3]);
 
     int nrows = ggml_nrows(dst);
+
+    if (dst->op_params[0] == 1) {
+        GGML_ASSERT(dst->ne[0] >= topk->ne[0] && dst->ne[0] <= mask->ne[0]);
+        if (dst->type == GGML_TYPE_F16) {
+            k_compact_indexer_mask<<<nrows, 256, 0, ctx.stream()>>>(dst->ne[0], dst->ne[1], dst->ne[2], mask->ne[0], topk->ne[0], topk->ne[1],
+                    mask->nb[1], mask->nb[2], mask->nb[3],
+                    topk->nb[1], topk->nb[2], topk->nb[3],
+                    dst->nb[1],  dst->nb[2],  dst->nb[3],
+                    (const half *)mask->data, (const int *)topk->data, (half *)dst->data);
+        } else {
+            k_compact_indexer_mask<<<nrows, 256, 0, ctx.stream()>>>(dst->ne[0], dst->ne[1], dst->ne[2], mask->ne[0], topk->ne[0], topk->ne[1],
+                    mask->nb[1], mask->nb[2], mask->nb[3],
+                    topk->nb[1], topk->nb[2], topk->nb[3],
+                    dst->nb[1],  dst->nb[2],  dst->nb[3],
+                    (const float *)mask->data, (const int *)topk->data, (float *)dst->data);
+        }
+        return;
+    }
+
+    GGML_ASSERT(ggml_are_same_shape(mask, dst));
 
     if (dst->type == GGML_TYPE_F16) {
         k_indexer_mask<<<nrows, 256, 0, ctx.stream()>>>(dst->ne[0], dst->ne[1], dst->ne[2], topk->ne[0], topk->ne[1],

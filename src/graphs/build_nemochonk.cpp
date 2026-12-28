@@ -48,16 +48,19 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
             llm_build_kv_store(lctx, ctx0, hparams, cparams, kv_self, gf, key, value, n_tokens, head, cb, il);
             return nullptr;
         }
-        int thresh = n_tokens == 1 ? 4*top_k : 2*top_k;
-        bool can_use_causal = ids && cparams.flash_attn && n_kv >= thresh;
         auto mask = causal;
-        if (ids && !can_use_causal) {
+        ggml_tensor * kv_idx = nullptr;
+        if (ids && cparams.flash_attn && n_kv >= 4*top_k) {
+            kv_idx = ggml_indexer_mask_to_index(ctx0, causal, ids, top_k);
+            cb(kv_idx, "dsa_kv_idx", il);
+            mask = nullptr;
+        } else if (ids) {
             mask = cparams.flash_attn ? ggml_indexer_mask(ctx0, causal, ids) : build_deepseek2_dsa_sparse_mask(ids, causal, top_k);
             cb(mask, "dsa_sparse_mask", il);
         }
         return build_std_attention(gf, nullptr, x, nullptr, nullptr, nullptr, mask, nullptr, nullptr,
                 1.0f / sqrtf(float(hparams.n_embd_head_k(il))), 0.0f, 0, il, false, false, false, false, false, nullptr, -1, 0.0f,
-                nullptr, nullptr, nullptr, n_kv >= thresh ? ids : nullptr);
+                nullptr, nullptr, nullptr, kv_idx);
     };
 
     auto routed_moe = [&](ggml_tensor * input, int il) {
@@ -160,9 +163,8 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
             mix = ggml_cast(ctx0, mix, GGML_TYPE_F32);
         }
         auto keep = ggml_view_2d(ctx0, mix, 1, streams, mix->nb[0] + mix->nb[1], 0);
-        auto retained = ggml_mul(ctx0, residual, keep);
         auto u = ggml_reshape_3d(ctx0, update, n_embd, 1, residual->ne[2]);
-        residual = ggml_fma(ctx0, retained, u, ggml_reshape_2d(ctx0, gain, 1, streams));
+        residual = ggml_fma_scaled(ctx0, residual, keep, u, ggml_reshape_2d(ctx0, gain, 1, streams));
     };
 
     for (int il = 0; il < blocks; ++il) {

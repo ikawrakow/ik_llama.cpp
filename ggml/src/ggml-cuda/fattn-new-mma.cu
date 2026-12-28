@@ -748,8 +748,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 fill_bias();
             }
             if constexpr (nstages == 1 && type_KV != GGML_TYPE_F16) {
-                flash_attn_ext_f16_load_inplace<2*nbatch_K2, type_KV, c::nbatch_fa/nwarps, stride_tile_K, DKQ>
-                    (K_h2, kv_row, stride_K, tile_K, 2*k0_start);
+                flash_attn_ext_f16_load_inplace<2*nbatch_K2, type_KV, c::nbatch_fa/nwarps, stride_tile_K, DKQ, use_sparse>
+                    (K_h2, kv_row, stride_K, tile_K, 2*k0_start, kv_idx);
             } else {
                 constexpr bool use_cp_async = nstages == 1;
                 flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, c::nbatch_fa, use_cp_async, use_sparse>
@@ -1039,8 +1039,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
         if (nstages <= 1 && i0_start < reusable_cutoff) {
             if constexpr (nstages == 1 && type_KV != GGML_TYPE_F16) {
-                flash_attn_ext_f16_load_inplace<2*nbatch_V2, type_KV, c::nbatch_fa/nwarps, stride_tile_V, mla ? DKQ : DV>
-                    (V_h2, kv_row, stride_V, tile_V, i0_start);
+                flash_attn_ext_f16_load_inplace<2*nbatch_V2, type_KV, c::nbatch_fa/nwarps, stride_tile_V, mla ? DKQ : DV, use_sparse>
+                    (V_h2, kv_row, stride_V, tile_V, i0_start, kv_idx);
             } else {
                 constexpr bool use_cp_async = nstages == 1;
                 flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, c::nbatch_fa, use_cp_async, use_sparse>
@@ -2337,17 +2337,17 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ct
         return;
     }
 
-    if constexpr (!use_sparse &&
+    if constexpr ((use_sparse && DKQ == 256 && DV == 256) || (!use_sparse &&
             ((ncols1 == 1 && DKQ == 256 && DV == 256 && ncols2 == 8 && !is_mla) ||
              (ncols1 == 1 && DKQ == 128 && DV == 128 && ncols2 == 16) ||
              (DKQ == 512 && DV == 512 && !is_mla && ((ncols1*ncols2 == 16 && ncols2 >= 4) || (ncols1*ncols2 == 32 && ncols2 >= 8))) ||
-             (ncols1 == 1 && DKQ == 576 && DV == 512 && ncols2 == 16 && is_mla))) {
+             (ncols1 == 1 && DKQ == 576 && DV == 512 && ncols2 == 16 && is_mla)))) {
         const ggml_tensor * K = dst->src[1];
-        if (dst->src[0]->ne[1] <= (is_mla ? 1 : 32) && fattn_mma_inplace_ok(dst, is_mla)) {
+        if ((use_sparse || dst->src[0]->ne[1] <= (is_mla ? 1 : 32)) && fattn_mma_inplace_ok(dst, is_mla)) {
             if (K->type == GGML_TYPE_Q8_0) {
-                launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, false, is_mla, false, GGML_TYPE_Q8_0>(ctx, dst);
+                launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q8_0>(ctx, dst);
             } else {
-                launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, false, is_mla, false, GGML_TYPE_Q4_0>(ctx, dst);
+                launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_0>(ctx, dst);
             }
             return;
         }
@@ -2606,7 +2606,8 @@ bool ggml_cuda_flash_attn_ext_mma_new_sparse(ggml_backend_cuda_context & ctx, gg
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
-    if (!new_mma_available(cc) || Q->ne[1] < 8) {
+    // below 8 rows ggml_cuda_dsa_attn_ext takes one KV head
+    if (!new_mma_available(cc) || (Q->ne[1] < 8 && K->ne[2] == 1)) {
         return false;
     }
 

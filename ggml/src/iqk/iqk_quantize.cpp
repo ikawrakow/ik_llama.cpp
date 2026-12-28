@@ -6852,7 +6852,7 @@ void vec_dot_iq4_ks_r4_q8_k(int n, float * s, size_t bs, const void * vx, size_t
 //
 
 void quantize_row_iq4_ks_r16_ref(const float * x, block_iq4_ks_r16 * y, int64_t k) {
-    quantize_iq4_ks_r16(x, (void *)y, 4, k/4, nullptr, nullptr);
+    quantize_iq4_ks_r16(x, (void *)y, 16, k/16, nullptr, nullptr);
 }
 
 void quantize_row_iq4_ks_r16(const float * x, void * y, int64_t k) {
@@ -6992,7 +6992,7 @@ void vec_dot_iq4_ks_r16_q8_0(int n, float * s, size_t bs, const void * vx, size_
 //
 
 void quantize_row_iq5_ks_r16_ref(const float * x, block_iq5_ks_r16 * y, int64_t k) {
-    quantize_iq5_ks_r16(x, (void *)y, 4, k/4, nullptr, nullptr);
+    quantize_iq5_ks_r16(x, (void *)y, 16, k/16, nullptr, nullptr);
 }
 
 void quantize_row_iq5_ks_r16(const float * x, void * y, int64_t k) {
@@ -9751,8 +9751,10 @@ const Repack * get_repack_info(ggml_type type) {
         { GGML_TYPE_Q1_0_G128, { GGML_TYPE_Q1_0_G128_R8, QK1_0_G128_R8_ROWS, (Repack::repack_func)repack_q1_0_g128_r8} },
         { GGML_TYPE_PQ2_0,     { GGML_TYPE_PQ2_0_R8,     QK_PQ2_0_R8_ROWS,     (Repack::repack_func)repack_pq2_0_r8} },
         { GGML_TYPE_PTQ1_0,    { GGML_TYPE_PTQ1_0_R8,    QK_PTQ1_0_R8_ROWS,    (Repack::repack_func)repack_ptq1_0_r8} },
-#ifdef __AVX512BF16__
+#ifdef __AVX512F__
         { GGML_TYPE_BF16,   { GGML_TYPE_BF16_R16, 16,  (Repack::repack_func)repack_bf16<ggml_bf16_t>}},
+#endif
+#ifdef __AVX512BF16__
         { GGML_TYPE_F16,    { GGML_TYPE_BF16_R16, 16,  (Repack::repack_func)repack_bf16<ggml_half>}  },
 #endif
     };
@@ -9765,6 +9767,7 @@ int iqk_repacked_type(const struct ggml_tensor * tensor) {
     if (!ggml_is_contiguous(tensor)) return (int)tensor->type;
     if (is_forbidden_tensor(tensor->name)) return (int)tensor->type;
     auto rptr = get_repack_info(tensor->type);
+    if (rptr && rptr->new_type == GGML_TYPE_BF16_R16 && tensor->ne[0] % 16) return (int)tensor->type;
     return rptr && tensor->ne[1] % rptr->num_rows == 0 ? (int)rptr->new_type : (int)tensor->type;
 }
 
@@ -9778,6 +9781,7 @@ void iqk_repack_tensor(struct ggml_tensor * tensor) {
     auto rptr = get_repack_info(tensor->type);
     if (!rptr) return;
     if (tensor->ne[1] % rptr->num_rows) return;
+    if (rptr->new_type == GGML_TYPE_BF16_R16 && tensor->ne[0] % 16) return;
 
     auto& r = *rptr;
 

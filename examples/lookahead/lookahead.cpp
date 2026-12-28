@@ -119,6 +119,10 @@ int main(int argc, char ** argv) {
 
     // target model sampling context
     struct common_sampler * ctx_sampling = common_sampler_init(model, params.sparams);
+    if (!ctx_sampling) {
+        fprintf(stderr, "%s: failed to initialize sampling subsystem\n", __func__);
+        return 1;
+    }
 
     // verification n-grams
     std::vector<ngram_data> ngrams_cur(G);

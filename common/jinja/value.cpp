@@ -593,6 +593,18 @@ const func_builtins & value_int_t::get_builtins() const {
 }
 
 
+// write a float so that it reads back as the same value, like Python's repr() and json.dumps()
+static std::string float_repr(double val) {
+    if (!std::isfinite(val)) {
+        return std::isnan(val) ? "nan" : val < 0 ? "-inf" : "inf";
+    }
+    return nlohmann::json(val).dump(); // shortest round-trip digits, always has ".0" or an exponent
+}
+
+string value_float_t::as_string() const {
+    return float_repr(val_flt);
+}
+
 const func_builtins & value_float_t::get_builtins() const {
     static const func_builtins builtins = {
         {"default", default_value},
@@ -1497,7 +1509,7 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
     } else if (is_val<value_int>(val)) {
         oss << val->as_int();
     } else if (is_val<value_float>(val)) {
-        oss << val->as_float();
+        oss << float_repr(val->as_float());
     } else if (is_val<value_string>(val)) {
         oss << "\"";
         for (char c : val->as_string().str()) {

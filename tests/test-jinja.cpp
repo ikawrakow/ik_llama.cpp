@@ -988,6 +988,18 @@ static void test_literals(testing & t) {
         "3"
     );
 
+    test_template(t, "float tojson keeps all digits",
+        "{{ args|tojson }}",
+        {{"args", {{"lat", 48.858844}, {"lon", -122.419416}, {"amount", 12345678.9}, {"tol", 1e-07}, {"ratio", 1.0}}}},
+        R"({"lat": 48.858844, "lon": -122.419416, "amount": 12345678.9, "tol": 1e-07, "ratio": 1.0})"
+    );
+
+    test_template(t, "float output keeps all digits",
+        "{{ a }} {{ b|string }} {{ c }}",
+        {{"a", 1e-07}, {"b", 48.858844123}, {"c", 1.0}},
+        "1e-07 48.858844123 1.0"
+    );
+
     test_template(t, "float|tojson",
         "{{ 3.14 | tojson }}",
         json::object(),

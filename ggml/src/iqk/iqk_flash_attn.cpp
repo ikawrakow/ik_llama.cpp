@@ -429,7 +429,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                             ne2,  ne1,  nb1,
                             int_type_k_in, int_type_v, Dk, Dv,
                             neq1, nkv, stride_q, row_size_k, row_size_v, nkv*sizeof(uint16_t),
-                            q, work_k, work_v, work_m, sinks, scale, softcap, qkv,
+                            q, work_k, k == v ? work_k : work_v, work_m, sinks, scale, softcap, qkv,
                             work_m0 + nkv*nth, barrier, barrier_data, ith, nth, 0, nullptr);
             }
             auto work_k = (char *)work_buffer_in + ith*work_size;
