@@ -2050,6 +2050,11 @@ int main(int argc, char ** argv) {
             }
 
             if (fs::remove(file_to_delete)) {
+                // the slot token and checkpoint files belong to the slot save file
+                for (const char * suffix : { ".tokens.json", ".checkpoints" }) {
+                    std::error_code ec;
+                    fs::remove(fs::path(file_to_delete.string() + suffix), ec);
+                }
                 response = {
                     {"status", "deleted"},
                     {"filename", filename_str}
@@ -2098,7 +2103,13 @@ int main(int argc, char ** argv) {
                 return;
             }
 
-            if (fs::exists(new_path)) {
+            // the slot token and checkpoint files are renamed with the slot save file
+            const char * suffixes[] = { ".tokens.json", ".checkpoints" };
+            bool dest_exists = fs::exists(new_path);
+            for (const char * suffix : suffixes) {
+                dest_exists = dest_exists || fs::exists(fs::path(new_path.string() + suffix));
+            }
+            if (dest_exists) {
                 res.status = 409;
                 response = {{"error", "Destination filename already exists."}};
                 res.set_content(response.dump(), "application/json; charset=utf-8");
@@ -2107,6 +2118,12 @@ int main(int argc, char ** argv) {
 
             std::error_code ec;
             fs::rename(old_path, new_path, ec);
+            for (const char * suffix : suffixes) {
+                const fs::path old_side = fs::path(old_path.string() + suffix);
+                if (!ec && fs::exists(old_side)) {
+                    fs::rename(old_side, fs::path(new_path.string() + suffix), ec);
+                }
+            }
 
             if (ec) {
                 res.status = 500;
