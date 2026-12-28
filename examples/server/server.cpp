@@ -604,7 +604,22 @@ int main(int argc, char ** argv) {
         }
 
         json formatted_error = format_error_response(message, ERROR_TYPE_SERVER);
-        LOG_ERROR("Got exception", formatted_error);
+        if (server_verbose) {
+            LOG_ERROR("Got exception", formatted_error);
+        } else {
+            // the text can quote the request: log it up to the first character that can start a quotation
+            size_t n = 0;
+            while (n < message.size() && n < 80) {
+                const unsigned char c = message[n];
+                if (c < 0x20 || c > 0x7e || c == ':' || c == '\'' || c == '"' || c == '`' || c == '<' || c == '{') {
+                    break;
+                }
+                n++;
+            }
+            json logged_error = formatted_error;
+            logged_error["message"] = message.substr(0, n) + " (" + std::to_string(message.size()) + " characters, in full with -v)";
+            LOG_ERROR("Got exception", logged_error);
+        }
         res_err(res, formatted_error);
     });
 
