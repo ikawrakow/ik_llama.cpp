@@ -2,6 +2,7 @@
 #include "../llama-context.h"
 #include "../llama-build-context.h"
 #include "../llama-dsv4.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +10,35 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+
+static ggml_backend_t dsv4_tensor_owner_backend(llama_context & lctx, ggml_tensor * tensor) {
+    if (tensor == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (buf == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_t backend = ggml_backend_sched_get_backend_from_buffer(lctx.sched, buf);
+    if (backend == nullptr) {
+        backend = ggml_backend_sched_get_tensor_backend(lctx.sched, tensor);
+    }
+    return backend;
+}
+
+// Shared-stream caches live on the device of the layer that owns them, while layers that read
+// them may run on another GPU. Pin the cache-reading gather and the indexer top-k to the cache
+// owner so the scheduler copies only their small result instead of the whole max-context cache.
+static void dsv4_pin_to_owner(llama_context & lctx, ggml_tensor * node, ggml_tensor * owner_tensor) {
+    if (node == nullptr || owner_tensor == nullptr) {
+        return;
+    }
+    ggml_backend_t backend = dsv4_tensor_owner_backend(lctx, owner_tensor);
+    if (backend != nullptr) {
+        ggml_backend_sched_set_tensor_backend(lctx.sched, node, backend);
+    }
+}
 
 struct dsv4_mask_view {
     ggml_tensor * mask;
@@ -993,6 +1023,10 @@ static ggml_tensor * dsv4_build_lid_top_k(
                     indexer_k, indexer_q, indexer_weights, lid_visible, mask_views, (int) n_top_k, cb)) {
             if (selected) {
                 ggml_build_forward_expand(gf, selected);
+                dsv4_pin_to_owner(llm.lctx, selected, lid_cache);
+                if (selected->src[0] != nullptr) {
+                    dsv4_pin_to_owner(llm.lctx, selected->src[0], lid_cache);
+                }
                 llm.cb(selected, "lid_top_k", il);
                 return selected;
             }
@@ -1017,6 +1051,10 @@ static ggml_tensor * dsv4_build_lid_top_k(
     ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
     llm.cb(top_k, "lid_top_k", il);
 
+    dsv4_pin_to_owner(llm.lctx, top_k, lid_cache);
+    if (top_k != nullptr && top_k->src[0] != nullptr) {
+        dsv4_pin_to_owner(llm.lctx, top_k->src[0], lid_cache);
+    }
     return top_k;
 }
 
@@ -1506,7 +1544,9 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
         if (shared_top_k) {
             if (have_new_top_k || hparams.dsv41_kv_source[il] != hparams.dsv41_kv_source[hparams.dsv41_topk_source[il]]) {
                 if (n_tokens == 1) {
+                    ggml_tensor * comp_kv_cache = slot_k;
                     comp_kv = ggml_get_rows_ext(ctx0, comp_kv, shared_top_k, true, false);
+                    dsv4_pin_to_owner(lctx, comp_kv, comp_kv_cache);
                     comp_kv = ggml_reshape_3d(ctx0, comp_kv, comp_kv->ne[0], 1, comp_kv->ne[1]);
                     cb(comp_kv, "comp_kv_getrows", il);
                     comp_mask = ggml_get_rows_ext(ctx0, comp_mask, shared_top_k, true, true);
@@ -1547,7 +1587,9 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
                 // When we are dealing with a single token, we can just use ggml_get_rows_ext to get the
                 // selected rows from the CSA cache and setup the corresponding mask. This makes the
                 // raw_kv and csa_kv concetenation much less expensive for long context.
+                ggml_tensor * csa_kv_cache = csa_kv;
                 csa_kv = ggml_get_rows_ext(ctx0, csa_kv, top_k, true, false);
+                dsv4_pin_to_owner(lctx, csa_kv, csa_kv_cache);
                 csa_kv = ggml_reshape_3d(ctx0, csa_kv, csa_kv->ne[0], 1, csa_kv->ne[1]);
                 cb(csa_kv, "csa_kv_getrows", il);
                 csa_mask = ggml_get_rows_ext(ctx0, csa_mask, top_k, true, true);
@@ -2467,7 +2509,9 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
                 csa_kv   = *comp_kv_ptr;
                 csa_mask = *comp_mask_ptr;
             } else if (n_tokens == 1) {
+                ggml_tensor * csa_kv_cache = csa_kv;
                 csa_kv = ggml_get_rows_ext(ctx0, csa_kv, top_k, true, false);
+                dsv4_pin_to_owner(llm.lctx, csa_kv, csa_kv_cache);
                 csa_kv = ggml_reshape_3d(ctx0, csa_kv, csa_kv->ne[0], 1, csa_kv->ne[1]);
                 cb(csa_kv, "csa_kv_getrows", il);
                 csa_mask = ggml_get_rows_ext(ctx0, csa_mask, top_k, true, true);
@@ -2510,7 +2554,9 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
                 hca_kv   = *comp_kv_ptr;
                 hca_mask = *comp_mask_ptr;
             } else if (n_tokens == 1) {
+                ggml_tensor * hca_kv_cache = hca_kv;
                 hca_kv = ggml_get_rows_ext(ctx0, hca_kv, top_k, true, false);
+                dsv4_pin_to_owner(llm.lctx, hca_kv, hca_kv_cache);
                 hca_kv = ggml_reshape_3d(ctx0, hca_kv, hca_kv->ne[0], 1, hca_kv->ne[1]);
                 cb(hca_kv, "hca_kv_getrows", il);
                 hca_mask = ggml_get_rows_ext(ctx0, hca_mask, top_k, true, true);
@@ -2758,6 +2804,10 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
                     blk_keep, blk_keep ? (int) hparams.dsv4_candidate_block_size : 0)) {
             if (selected) {
                 ggml_build_forward_expand(gf, selected);
+                dsv4_pin_to_owner(llm.lctx, selected, lid_cache);
+                if (selected->src[0] != nullptr) {
+                    dsv4_pin_to_owner(llm.lctx, selected->src[0], lid_cache);
+                }
                 llm.cb(selected, "lid_top_k", il);
                 return selected;
             }
@@ -2822,6 +2872,10 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
 
     llm.cb(top_k, "lid_top_k", il);
 
+    dsv4_pin_to_owner(llm.lctx, top_k, lid_cache);
+    if (top_k != nullptr && top_k->src[0] != nullptr) {
+        dsv4_pin_to_owner(llm.lctx, top_k->src[0], lid_cache);
+    }
     return top_k;
 }
 
