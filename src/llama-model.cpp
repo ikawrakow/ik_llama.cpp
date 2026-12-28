@@ -3478,6 +3478,10 @@ size_t llama_model::cache_size(int il, ggml_type type_k, ggml_type type_v, ggml_
                                bool swa_compress, uint32_t n_ubatch) const {
     if (il < 0 || il >= (int) hparams.n_layer) return 0;
     if (arch == LLM_ARCH_NEMOCHONK && !hparams.has_kv(il)) return 0;
+
+    // --swa-compress is disabled for multi-sequence contexts in llama_kv_cache_init();
+    // size full rows so fit estimates match the actual allocation.
+    swa_compress = swa_compress && n_seq_max <= 1;
     if (hparams.recurrent_layer_arr[il]) {
         auto state_sots = std::min<uint32_t>(std::max<uint32_t>(1, n_seq_max), kv_size);
         const size_t state_width = hparams.use_qnext_state_layout
