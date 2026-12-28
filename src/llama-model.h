@@ -660,6 +660,8 @@ struct llama_model {
     struct ggml_tensor * output_res_query = nullptr;
     struct ggml_tensor * loop_res_query = nullptr;
     struct ggml_tensor * loop_kv_res_query = nullptr;
+    std::vector<struct ggml_tensor *> loop_gate_w;
+    std::vector<struct ggml_tensor *> loop_gate_b;
     struct ggml_tensor * output_norm_enc;
     struct ggml_tensor * output_mtp = nullptr;
     struct ggml_tensor * hc_head_base = nullptr;
@@ -818,6 +820,7 @@ struct llama_model {
         switch (arch) {
             case LLM_ARCH_DEEPSEEK2:
             case LLM_ARCH_GLM_DSA:
+            case LLM_ARCH_GLM_LOOP:
             case LLM_ARCH_MISTRAL4:
             case LLM_ARCH_BAILINGMOE3:
             case LLM_ARCH_GLM5NEXT:

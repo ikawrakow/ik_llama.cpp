@@ -169,6 +169,8 @@ class Model:
         self.fp8_dequant = fp8_dequant
         self._fp8_types: set[gguf.GGMLQuantizationType] = set()
         self._fp8_input_scales: dict[str, Tensor] = {}
+        self._fp8_ue8m0 = False
+        self._fp8_block_size: Sequence[int] | None = None
 
         # Apply heuristics to figure out typical tensor encoding based on first layer tensor encoding type
         if self.ftype == gguf.LlamaFileType.GUESSED:
@@ -274,10 +276,39 @@ class Model:
             scales = scales.repeat_interleave(block_cols, dim=-1)[..., :weight.shape[-1]]
         return weight.float() * scales
 
+    @staticmethod
+    def _ue8m0_to_float(scale: Tensor) -> Tensor:
+        return torch.pow(2.0, scale.to(torch.float32) - 127.0)
+
     def _convert_fp8(self, name: str, weight: Tensor, scale: Tensor, block_size: Sequence[int] | None,
                      transforms_done: bool = False):
         if len(weight.shape) < 2:
             return weight.float() * scale.float()
+        if self._fp8_ue8m0 and scale.dtype == torch.uint8:
+            if block_size is None or tuple(block_size) != (1, 32):
+                raise ValueError(f"MXFP8 requires weight_block_size (1, 32), got {block_size}")
+            rows, cols = weight.shape[-2:]
+            if cols % 32:
+                raise ValueError(f"MXFP8 row length {cols} is not a multiple of 32")
+            scale_u8 = scale.contiguous().view(torch.uint8)
+            expected = (*weight.shape[:-2], rows, cols // 32)
+            if tuple(scale_u8.shape) != expected:
+                raise ValueError(f"MXFP8 scale shape {tuple(scale_u8.shape)} does not match {expected}")
+            reason = None
+            if not transforms_done and type(self).modify_tensors not in (Model.modify_tensors, LlamaModel.modify_tensors,
+                                               Qwen2MoeModel.modify_tensors, DeepseekV2Model.modify_tensors,
+                                               LFM2MoeModel.modify_tensors, GlmLoopModel.modify_tensors):
+                reason = f"{type(self).__name__} tensor transforms require dequantization"
+            if name.endswith("kv_b_proj.weight"):
+                reason = "kv_b_proj column transpose requires dequantization"
+            if self.fp8_dequant or reason is not None:
+                logger.info("%s: dequantizing MXFP8 (%s)", name, "--fp8-dequant" if self.fp8_dequant else reason)
+                scale_f = self._ue8m0_to_float(scale_u8).repeat_interleave(32, dim=-1)[..., :cols]
+                return weight.float() * scale_f
+            codes = weight.view(torch.uint8).reshape(*weight.shape[:-1], -1, 32)
+            packed = torch.cat((scale_u8.unsqueeze(-1), codes), dim=-1)
+            packed = packed.reshape(*weight.shape[:-1], -1)
+            return FP8Tensor(packed, gguf.GGMLQuantizationType.F8_E4M3_B32)
         scales, block_cols = self._fp8_scale_rows(weight, scale, block_size)
         qtype = gguf.GGMLQuantizationType.F8_E4M3_KS
         reason = None
@@ -311,10 +342,12 @@ class Model:
             (group.get("weights") or {}).get("type") == "float" and (group.get("weights") or {}).get("num_bits") == 8
             for group in (quant.get("config_groups") or {}).values()
         )
-        enabled = quant.get("quant_method") == "fp8" or quant.get("quant_algo") == "FP8" or compressed_fp8
+        enabled = quant.get("quant_method") in ("fp8", "mxfp8") or quant.get("quant_algo") == "FP8" or compressed_fp8
         if not enabled or self.keep_source_dtypes or self.mtp_only:
             yield from self.get_tensors()
             return
+        self._fp8_ue8m0 = quant.get("scale_fmt") == "ue8m0"
+        self._fp8_block_size = quant.get("weight_block_size")
         weights: dict[str, Tensor] = {}
         scales: dict[str, Tensor] = {}
         for name, data in self.get_tensors():
@@ -467,7 +500,7 @@ class Model:
                         self.gguf_writer.add_tensor(new_name.removesuffix(".weight") + ".input_scale", input_scale.float().reshape(1).numpy())
                     logger.info("%s, %s --> %s, shape = %s", new_name, old_dtype, d.qtype.name, d.shape[::-1])
                     continue
-                data = (d if self.mtp_only and self.model_arch in (gguf.MODEL_ARCH.DEEPSEEK4, gguf.MODEL_ARCH.DEEPSEEK41) and new_name == "output_hc_scale.weight" else d.squeeze()).numpy()
+                data = (d if self.mtp_only and self.model_arch in (gguf.MODEL_ARCH.DEEPSEEK4, gguf.MODEL_ARCH.DEEPSEEK41) and new_name == "output_hc_scale.weight" else (d.squeeze() if d.ndim > 1 else d)).numpy()
                 data: np.ndarray  # type hint
                 n_dims = len(data.shape)
                 data_qtype: gguf.GGMLQuantizationType | bool = self.tensor_force_quant(name, new_name, bid, n_dims)
@@ -570,7 +603,8 @@ class Model:
 
     def prepare_metadata(self, vocab_only: bool):
         if self._fp8_types:
-            self.ftype = (gguf.LlamaFileType.MOSTLY_F8_E4M3_B128 if gguf.GGMLQuantizationType.F8_E4M3_B128 in self._fp8_types
+            self.ftype = (gguf.LlamaFileType.MOSTLY_F8_E4M3_B32 if gguf.GGMLQuantizationType.F8_E4M3_B32 in self._fp8_types
+                          else gguf.LlamaFileType.MOSTLY_F8_E4M3_B128 if gguf.GGMLQuantizationType.F8_E4M3_B128 in self._fp8_types
                           else gguf.LlamaFileType.MOSTLY_F8_E4M3_KS)
             self._add_fp8_activations()
 
@@ -960,6 +994,8 @@ class Model:
         if chkhsh == "0e9433cbbb161f89e264eb32e8e64bfe69e834973ffca5d41d3948a604a3e2a3":
             # ref: https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16
             res = "pixtral"
+        if chkhsh == "cdf5f35325780597efd76153d4d1c16778f766173908894c04afc20108536267":
+            res = "glm4"
         if res is None:
             logger.warning("\n")
             logger.warning("**************************************************************************************")
@@ -7959,6 +7995,80 @@ class Glm4MoeModel(Model):
             experts = [k for d in self._experts for k in d.keys()]
             if len(experts) > 0:
                 raise ValueError(f"Unprocessed experts: {experts}")
+
+
+@Model.register("GlmLoopForConditionalGeneration")
+@Model.register("GlmLoopForCausalLM")
+class GlmLoopModel(DeepseekV2Model):
+    model_arch = gguf.MODEL_ARCH.GLM_LOOP
+
+    @staticmethod
+    def load_hparams(dir_model):
+        return Model.load_text_hparams(dir_model)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.block_count = self.hparams["num_hidden_layers"]
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    def set_vocab(self):
+        self._set_vocab_gpt2()
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hp = self.hparams
+        start = hp["loop_prelude_layers"]
+        end = start + hp["loop_layers"]
+        if end + hp["loop_coda_layers"] != self.block_count:
+            raise ValueError("Inconsistent GLM loop layer counts")
+        self.gguf_writer.add_loop_start(start)
+        self.gguf_writer.add_loop_end(end)
+        self.gguf_writer.add_loop_count(hp["loop_cycles"])
+        self.gguf_writer.add_sliding_window(hp["loop_swa_window"])
+        self.gguf_writer.add_attention_indexer_head_count(hp["index_n_heads"])
+        self.gguf_writer.add_attention_indexer_key_length(hp["index_head_dim"])
+        self.gguf_writer.add_attention_indexer_top_k(hp["index_topk"])
+        indexer_types = hp.get("indexer_types")
+        if indexer_types is not None:
+            if any(t not in ("full", "shared") for t in indexer_types):
+                raise ValueError("Unsupported GLM loop indexer type")
+            self.gguf_writer.add_attention_indexer_types([t == "full" for t in indexer_types])
+        rope_parameters = hp.get("rope_parameters", {})
+        sections = rope_parameters.get("mrope_section", [8, 12, 12])
+        self.gguf_writer.add_rope_dimension_sections(list(sections) + [0] * (4 - len(sections)))
+        self.gguf_writer.add_rope_freq_base(rope_parameters.get("rope_theta", 10000000.0))
+        self.gguf_writer.add_key_length(hp["kv_lora_rank"] + hp["qk_rope_head_dim"])
+        self.gguf_writer.add_value_length(hp["kv_lora_rank"])
+        self.gguf_writer.add_key_length_mla(hp["qk_nope_head_dim"] + hp["qk_rope_head_dim"])
+        self.gguf_writer.add_value_length_mla(hp["v_head_dim"])
+        self.gguf_writer.add_rope_dimension_count(hp["qk_rope_head_dim"])
+
+    def modify_tensors(self, data_torch, name, bid):
+        if name.startswith("model.visual."):
+            return []
+        if name.startswith("model.language_model."):
+            name = name.replace("language_model.", "", 1)
+        m = re.match(r"model\.layers\.(\d+)\.", name)
+        if m and int(m.group(1)) >= self.hparams["num_hidden_layers"]:
+            return []
+        m = re.match(r"loop_region_gate_1_(\d+)\.(weight|bias)$", name)
+        if m:
+            return [(f"loop_gate_{m.group(1)}.{m.group(2)}", data_torch)]
+        m = re.match(r"model\.loop_damp_gates\.(\d+)\.(weight|bias)$", name)
+        if m:
+            return [(f"loop_gate_{m.group(1)}.{m.group(2)}", data_torch)]
+        if name.endswith("kv_b_proj.weight"):
+            n_head_kv = self.hparams["num_key_value_heads"]
+            v_head_dim = self.hparams["v_head_dim"]
+            qk_nope_head_dim = self.hparams["qk_nope_head_dim"]
+            kv_b = data_torch.view(n_head_kv, v_head_dim + qk_nope_head_dim, data_torch.shape[-1])
+            k_b, v_b = torch.split(kv_b, [qk_nope_head_dim, v_head_dim], dim=1)
+            k_b = k_b.transpose(1, 2)
+            return [
+                (self.map_tensor_name(name.replace("kv_b_proj", "k_b_proj")), k_b),
+                (self.map_tensor_name(name.replace("kv_b_proj", "v_b_proj")), v_b),
+            ]
+        return super().modify_tensors(data_torch, name, bid)
 
 
 @Model.register("ChatGLMModel", "ChatGLMForConditionalGeneration")

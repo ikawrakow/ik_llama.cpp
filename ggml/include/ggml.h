@@ -479,6 +479,7 @@ extern "C" {
         GGML_TYPE_F8_E4M3_B128 = 170,
         GGML_TYPE_IQ4_NT     = 171,
         GGML_TYPE_IQ3_NT     = 172,
+        GGML_TYPE_F8_E4M3_B32 = 173,
 
         GGML_TYPE_Q4_0_R8    = 202,
         GGML_TYPE_Q5_0_R4    = 206,

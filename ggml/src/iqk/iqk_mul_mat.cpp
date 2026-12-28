@@ -261,6 +261,7 @@ struct MulMat {
     static bool prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny);
     static inline ggml_type is_dequant_better(ggml_type type, int nrc_y) {
         if (type == GGML_TYPE_F8_E4M3_KS) return nrc_y >= 32 ? GGML_TYPE_BF16 : type;
+        if (type == GGML_TYPE_F8_E4M3_B32) return GGML_TYPE_F32;
 #if defined __AVX2__ && !defined __AVX512F__
         if (type == GGML_TYPE_F8_E4M3_B128) return nrc_y >= 32 ? GGML_TYPE_F32 : type;
 #endif
@@ -530,6 +531,14 @@ static work_buffer_t & thread_local_work_buffer() {
 bool iqk_convert_repack(int typeA, int n, const void * vx, size_t bx, void * vy, size_t stride_y, int nrc_x) {
     if (typeA == GGML_TYPE_F8_E4M3_KS || typeA == GGML_TYPE_F8_E4M3_B128) {
         return iqk_convert_f8(typeA, n, vx, bx, vy, stride_y, nrc_x);
+    }
+    if (typeA == GGML_TYPE_F8_E4M3_B32) {
+        auto to_float = ggml_internal_get_type_traits(GGML_TYPE_F8_E4M3_B32).to_float;
+        if (!to_float) return false;
+        for (int row = 0; row < nrc_x; ++row) {
+            to_float((const char *)vx + row*bx, (float *)vy + row*stride_y, n);
+        }
+        return true;
     }
 
 

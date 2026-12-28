@@ -2806,6 +2806,54 @@ void llm_load_hparams(
                 hparams.dflash_dsv4 = false;
                 model.type = e_model::MODEL_UNKNOWN;
             } break;
+        case LLM_ARCH_GLM_LOOP:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                hparams.f_norm_eps = 1e-6f;
+                ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK, hparams.n_lora_q);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA, hparams.n_embd_head_k_mla_impl, false);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.n_embd_head_v_mla_impl, false);
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT, hparams.n_expert_shared);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K, hparams.indexer_top_k);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM, hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT, hparams.n_layer_dense_lead, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func, false);
+                if (hparams.expert_gating_func == LLM_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SIGMOID;
+                }
+                ml.get_key(LLM_KV_LOOP_DOT_START, hparams.loop_start);
+                ml.get_key(LLM_KV_LOOP_DOT_END, hparams.loop_end);
+                ml.get_key(LLM_KV_LOOP_COUNT, hparams.n_loops);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.indexer_is_full[i] = (i < 3) || (i % 4 == 2);
+                }
+                ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.indexer_is_full, hparams.n_layer, false);
+                if (hparams.n_layer == 0 || hparams.loop_start >= hparams.loop_end ||
+                        hparams.loop_end > hparams.n_layer || hparams.n_loops < 2) {
+                    throw std::runtime_error("invalid GLM loop configuration");
+                }
+                const uint32_t n_phys = hparams.n_layer;
+                const uint32_t n_all = n_phys + (hparams.n_loops - 1) * (hparams.loop_end - hparams.loop_start);
+                if (n_all > LLAMA_MAX_LAYERS) {
+                    throw std::runtime_error("GLM loop layer count exceeds LLAMA_MAX_LAYERS");
+                }
+                hparams.n_layer_phys = n_phys;
+                hparams.n_layer_all = n_all;
+                hparams.skip_loop_final_norm = true;
+                hparams.n_layer_kv_from_start = n_all;
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+                if (hparams.nextn_predict_layers > 0) {
+                    hparams.nextn_predict_layers = 0;
+                }
+                model.type = e_model::MODEL_UNKNOWN;
+            } break;
         case LLM_ARCH_DFLASH:
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:

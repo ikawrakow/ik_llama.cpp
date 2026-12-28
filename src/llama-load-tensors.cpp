@@ -167,6 +167,7 @@ struct create_tensors_helper : public create_tensors_helper_interface {
     bool create_openpangu_tensors(const LLM_TN & tn);
 
     bool create_glm_dsa_tensors(const LLM_TN & tn);
+    bool create_glm_loop_tensors(const LLM_TN & tn);
 
     bool create_glm4_tensors(const LLM_TN & tn);
 
@@ -811,6 +812,7 @@ static void expand_looped_layers(llama_model & model) {
             hparams.recurrent_layer_arr[il]      = hparams.recurrent_layer_arr[ip];
             hparams.rope_dim_per_layer[il]       = hparams.rope_dim_per_layer[ip];
             hparams.rope_freq_base_per_layer[il] = hparams.rope_freq_base_per_layer[ip];
+            hparams.indexer_is_full[il]          = hparams.indexer_is_full[ip];
         }
     }
 
@@ -4543,7 +4545,9 @@ bool create_tensors_helper::create_glm_dsa_tensors(const LLM_TN & tn) {
     LOADING_PRELUDE
 
     const int64_t n_embd_head_qk_rope = hparams.n_rot;
-    const int64_t n_embd_head_qk_nope = hparams.n_embd_head_k(0) - hparams.n_rot;
+    const int64_t n_embd_head_k_mla   = hparams.n_embd_head_k_mla_impl ? hparams.n_embd_head_k_mla() : hparams.n_embd_head_k(0);
+    const int64_t n_embd_head_v_mla   = hparams.n_embd_head_v_mla_impl ? hparams.n_embd_head_v_mla() : hparams.n_embd_head_v(0);
+    const int64_t n_embd_head_qk_nope = n_embd_head_k_mla - hparams.n_rot;
 
     const int64_t q_lora_rank  = hparams.n_lora_q;
     const int64_t kv_lora_rank = hparams.n_lora_kv;
@@ -4611,16 +4615,15 @@ bool create_tensors_helper::create_glm_dsa_tensors(const LLM_TN & tn) {
         if (!merged) {
             layer.wq_a = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_Q_A, "weight", i), {n_embd, q_lora_rank}, flags);
         }
-        layer.wq_b = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_Q_B, "weight", i), {q_lora_rank, n_head * n_embd_head_k}, flags);
+        layer.wq_b = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_Q_B, "weight", i), {q_lora_rank, n_head * n_embd_head_k_mla}, flags);
 
         if (!merged) {
             layer.wkv_a_mqa = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_KV_A_MQA, "weight", i),{n_embd, kv_lora_rank + (n_embd_head_qk_rope)}, flags);
         }
 
-            // Incompatible mainline model. Let's see if we can still load it
         layer.wk_b = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_K_B, "weight", i), {n_embd_head_qk_nope, kv_lora_rank, n_head}, 0);
-        layer.wv_b = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_V_B, "weight", i), {kv_lora_rank, n_embd_head_v, n_head}, 0);
-        layer.wo   = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_head * n_embd_head_v, n_embd}, flags);
+        layer.wv_b = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_V_B, "weight", i), {kv_lora_rank, n_embd_head_v_mla, n_head}, 0);
+        layer.wo   = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_head * n_embd_head_v_mla, n_embd}, flags);
 
                        // DSA indexer
         // DSA indexer tensors. GLM-5.2's reference marks "shared" layers indexer=None, but the GGUFs
@@ -4676,6 +4679,22 @@ bool create_tensors_helper::create_glm_dsa_tensors(const LLM_TN & tn) {
             layer.nextn.shared_head_norm = create_tensor(ctx_split, tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), { n_embd }, flags);
         }
     }
+    return use_mmap_buffer;
+}
+
+bool create_tensors_helper::create_glm_loop_tensors(const LLM_TN & tn) {
+    bool use_mmap_buffer = create_glm_dsa_tensors(tn);
+    const auto & hparams = model.hparams;
+    const int64_t n_embd = hparams.n_embd;
+    ggml_context * ctx_output = ctx_map.at(model.buft_output.buft);
+    const uint32_t n_loops = hparams.n_loops;
+    model.loop_gate_w.resize(n_loops);
+    model.loop_gate_b.resize(n_loops);
+    for (uint32_t i = 0; i < n_loops; ++i) {
+        model.loop_gate_w[i] = create_tensor(ctx_output, tn(LLM_TENSOR_LOOP_GATE, "weight", i), {n_embd}, 0);
+        model.loop_gate_b[i] = create_tensor(ctx_output, tn(LLM_TENSOR_LOOP_GATE, "bias",   i), {1}, 0);
+    }
+    expand_looped_layers(model);
     return use_mmap_buffer;
 }
 
@@ -7589,6 +7608,8 @@ bool create_tensors_helper::create_tensors() {
             use_mmap_buffer = create_maple_tensors(tn); break;
         case LLM_ARCH_GLM_DSA:
             use_mmap_buffer = create_glm_dsa_tensors(tn); break;
+        case LLM_ARCH_GLM_LOOP:
+            use_mmap_buffer = create_glm_loop_tensors(tn); break;
         case LLM_ARCH_OPENPANGU:
             use_mmap_buffer = create_openpangu_tensors(tn); break;
         case LLM_ARCH_GLM4_MOE:

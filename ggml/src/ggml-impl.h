@@ -70,6 +70,35 @@ static inline uint8_t ggml_fp32_to_ue4m3(float x) {
     return (uint8_t)(((helper.u + 0x7ffff + ((helper.u >> 20) & 1)) >> 20) - 960);
 }
 
+static inline uint8_t ggml_fp32_to_fp8_e4m3(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    const uint8_t sign = (uint8_t)((u >> 24) & 0x80);
+    const uint32_t ax = u & 0x7fffffff;
+    if (ax > 0x7f800000) {
+        return sign | 0x7f;
+    }
+    if (ax >= 0x43e00000) {
+        return sign | 0x7e;
+    }
+    if (ax < 0x3c800000) {
+        return sign | (uint8_t)nearbyintf(fabsf(x)*512.0f);
+    }
+    const uint32_t mant = ax & 0x7fffff;
+    uint32_t e = (ax >> 23) - 120;
+    uint32_t m3 = mant >> 20;
+    if ((mant & 0x80000) && ((mant & 0x7ffff) || (m3 & 1))) {
+        if (++m3 == 8) {
+            m3 = 0;
+            ++e;
+        }
+    }
+    if (e > 15 || (e == 15 && m3 > 6)) {
+        return sign | 0x7e;
+    }
+    return sign | (uint8_t)((e << 3) | m3);
+}
+
 /**
  * Converts brain16 to float32.
  *

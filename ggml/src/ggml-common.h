@@ -216,6 +216,13 @@ typedef struct {
 } block_mxfp4_r8;
 static_assert(sizeof(block_mxfp4_r8) == 8*sizeof(block_mxfp4), "wrong mxfp4_r8 block size/padding");
 
+#define QK_F8_E4M3_B32 32
+typedef struct {
+    uint8_t e;
+    uint8_t qs[QK_F8_E4M3_B32];
+} block_f8_e4m3_b32;
+static_assert(sizeof(block_f8_e4m3_b32) == sizeof(uint8_t) + QK_F8_E4M3_B32, "wrong f8_e4m3_b32 block size/padding");
+
 #define QK_NVFP4 64
 typedef struct {
     uint8_t d[QK_NVFP4/16];

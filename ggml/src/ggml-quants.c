@@ -15940,6 +15940,23 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                     q += ggml_type_size(type);
                 }
             } break;
+        case GGML_TYPE_F8_E4M3_B32:
+            {
+                const uint8_t * q = (const uint8_t *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (q[0] == 0xff) {
+                        fprintf(stderr, "ggml_validate_row_data: found nan scale at block %zu\n", i);
+                        return false;
+                    }
+                    for (int j = 0; j < 32; ++j) {
+                        if ((q[1 + j] & 0x7f) == 0x7f) {
+                            fprintf(stderr, "ggml_validate_row_data: found nan value at block %zu\n", i);
+                            return false;
+                        }
+                    }
+                    q += ggml_type_size(type);
+                }
+            } break;
         case GGML_TYPE_Q2_0: break;
         case GGML_TYPE_Q6_0: break;
         case GGML_TYPE_IQ2_K: break;

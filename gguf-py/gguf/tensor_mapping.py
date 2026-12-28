@@ -928,6 +928,20 @@ class TensorNameMap:
                 "model.layers.{bid}.post_attention_layernorm",
             ),
         },
+        MODEL_ARCH.GLM_LOOP: {
+            MODEL_TENSOR.INDEXER_K_NORM: (
+                "model.layers.{bid}.self_attn.indexer.k_norm",
+            ),
+            MODEL_TENSOR.INDEXER_PROJ: (
+                "model.layers.{bid}.self_attn.indexer.weights_proj",
+            ),
+            MODEL_TENSOR.INDEXER_ATTN_K: (
+                "model.layers.{bid}.self_attn.indexer.wk",
+            ),
+            MODEL_TENSOR.INDEXER_ATTN_Q_B: (
+                "model.layers.{bid}.self_attn.indexer.wq_b",
+            ),
+        },
         # openPangu-2.0: disambiguate the sandwich norms (post_attention/pre_mlp/post_mlp)
         # from the generic collisions, and pin all Pangu-only block tensors.
         MODEL_ARCH.OPENPANGU: {
@@ -1004,6 +1018,15 @@ class TensorNameMap:
         },
     }
 
+    arch_tensor_names: dict[MODEL_ARCH, dict[MODEL_TENSOR, str]] = {
+        MODEL_ARCH.GLM_LOOP: {
+            MODEL_TENSOR.INDEXER_K_NORM:   "blk.{bid}.indexer.k_norm",
+            MODEL_TENSOR.INDEXER_PROJ:     "blk.{bid}.indexer.proj",
+            MODEL_TENSOR.INDEXER_ATTN_K:   "blk.{bid}.indexer.attn_k",
+            MODEL_TENSOR.INDEXER_ATTN_Q_B: "blk.{bid}.indexer.attn_q_b",
+        },
+    }
+
     inkling2_loop_mappings = {
         MODEL_TENSOR.TOKEN_EMBD: "embed",
         MODEL_TENSOR.TOKEN_EMBD_NORM: "embed_norm",
@@ -1053,10 +1076,11 @@ class TensorNameMap:
 
     def __init__(self, arch: MODEL_ARCH, n_blocks: int):
         self.mapping = {}
+        overrides = self.arch_tensor_names.get(arch, {})
         for tensor, keys in self.mappings_cfg.items():
             if tensor not in MODEL_TENSORS[arch]:
                 continue
-            tensor_name = TENSOR_NAMES[tensor]
+            tensor_name = overrides.get(tensor, TENSOR_NAMES[tensor])
             self.mapping[tensor_name] = (tensor, tensor_name)
             for key in keys:
                 self.mapping[key] = (tensor, tensor_name)
@@ -1067,7 +1091,7 @@ class TensorNameMap:
                 if tensor not in MODEL_TENSORS[arch]:
                     continue
 
-                tensor_name = TENSOR_NAMES[tensor].format(bid = bid)
+                tensor_name = overrides.get(tensor, TENSOR_NAMES[tensor]).format(bid = bid)
                 self.mapping[tensor_name] = (tensor, tensor_name)
                 for key in keys:
                     key = key.format(bid = bid)

@@ -678,6 +678,37 @@ static void ggml_fp8_e4m3_b128_to_fp32_row(const void * vx, float * y, int64_t n
     }
 }
 
+static void ggml_fp8_e4m3_b32_to_fp32_row(const void * vx, float * y, int64_t n) {
+    const char * x = vx;
+    assert(n % 32 == 0);
+    for (int64_t i = 0; i < n; i += 32) {
+        const float scale = ggml_e8m0_to_fp32((uint8_t) x[0]);
+        ggml_fp8_e4m3_to_fp32_row(x + 1, y + i, 32);
+        for (int j = 0; j < 32; ++j) y[i + j] *= scale;
+        x += 33;
+    }
+}
+
+static void ggml_vec_dot_f8_e4m3_b32(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
+    GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by);
+    assert(nrc == 1);
+    assert(n % 32 == 0);
+    const uint8_t * x = vx;
+    const float * y = vy;
+    float sum = 0.0f;
+    for (int i = 0; i < n; i += 32) {
+        const float scale = ggml_e8m0_to_fp32(x[0]);
+        x += 1;
+        float partial = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            partial += ggml_table_f8_e4m3[x[j]] * y[i + j];
+        }
+        sum += partial * scale;
+        x += 32;
+    }
+    *s = sum;
+}
+
 static void ggml_vec_dot_f8_e4m3_b128(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
     GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by); GGML_UNUSED(nrc);
     assert(nrc == 1);
@@ -1692,6 +1723,18 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
 #else
         .vec_dot                  = ggml_vec_dot_f8_e4m3_b128,
 #endif
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_F8_E4M3_B32] = {
+        .type_name                = "f8_e4m3_b32",
+        .blck_size                = 32,
+        .type_size                = 33,
+        .is_quantized             = true,
+        .to_float                 = ggml_fp8_e4m3_b32_to_fp32_row,
+        .from_float               = quantize_row_f8_e4m3_b32,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_f8_e4m3_b32_ref,
+        .vec_dot                  = ggml_vec_dot_f8_e4m3_b32,
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
@@ -20813,13 +20856,15 @@ static void ggml_compute_forward_mul_mat_up_gate(
     const int64_t ir10 = dr1*ith;
     const int64_t ir11 = MIN(ir10 + dr1, nr1);
 
-    for (int64_t ir1 = ir10; ir1 < ir11; ++ir1) {
-        const int64_t i13 = ir1/(ne11*ne12);
-        const int64_t i12 = (ir1 - i13*ne11*ne12)/ne11;
-        const int64_t i11 = ir1 - i13*ne11*ne12 - i12*ne11;
-        from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                   (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                   ne10);
+    if (src1->type != vec_dot_type) {
+        for (int64_t ir1 = ir10; ir1 < ir11; ++ir1) {
+            const int64_t i13 = ir1/(ne11*ne12);
+            const int64_t i12 = (ir1 - i13*ne11*ne12)/ne11;
+            const int64_t i11 = ir1 - i13*ne11*ne12 - i12*ne11;
+            from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
+                       (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
+                       ne10);
+        }
     }
 
     ggml_barrier(params->shared);
@@ -20830,10 +20875,12 @@ static void ggml_compute_forward_mul_mat_up_gate(
 
     const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
-    const int numa_result = ggml_numa_dense_up_gate(dst, vec_dot_type, wdata, ith, nth);
+    const char * wdata_ug = src1->type == vec_dot_type ? (const char *) src1->data : (const char *) wdata;
+
+    const int numa_result = ggml_numa_dense_up_gate(dst, vec_dot_type, wdata_ug, ith, nth);
     if (!(numa_result >= 0 ? numa_result : iqk_moe_fused_up_gate(ne01, ne11, ne00, ne11, dst->op_params[0],
                          type, src0_1->data, src0_2->data, nb01,
-                         vec_dot_type, (const char *)wdata, row_size,
+                         vec_dot_type, wdata_ug, row_size,
                          NULL, NULL,
                          (float *)dst->data, nb1, nb2,
                          NULL, limit, situ_beta, situ_beta_linear, ith, nth, NULL, NULL))) {
@@ -21991,6 +22038,7 @@ static void ggml_compute_forward_get_rows(
 
     switch (src0->type) {
         case GGML_TYPE_F8_E4M3_B128:
+        case GGML_TYPE_F8_E4M3_B32:
         case GGML_TYPE_F8_E4M3_KS:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -34433,6 +34481,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_MXFP4:   result = quantize_mxfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_MXFP4_R8:result = quantize_mxfp4_r8(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_NVFP4_KS:result = quantize_nvfp4_ks(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
+        case GGML_TYPE_F8_E4M3_B32: result = quantize_f8_e4m3_b32(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ4_XS:  result = quantize_iq4_xs (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ4_KS:  result = quantize_iq4_ks (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ4_KS_R4:result = quantize_iq4_ks_r4(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
