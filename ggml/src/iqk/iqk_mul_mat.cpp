@@ -284,7 +284,11 @@ struct MulMat {
             case GGML_TYPE_IQ4_XS : return nrc_y >= k_min_nrc_y ? q8_k_type : type;
             case GGML_TYPE_IQ4_XS_R8: return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ3_S  : return nrc_y >= 32 ? q8_k_type : type;
+#ifdef HAVE_FANCY_SIMD
+            case GGML_TYPE_IQ3_S_R4: return nrc_y > 64 ? q8_k_type : nrc_y >= 8 ? GGML_TYPE_Q8_B32_R16 : type;
+#else
             case GGML_TYPE_IQ3_S_R4: return nrc_y >= 32 ? q8_k_type : type;
+#endif
             case GGML_TYPE_IQ1_S  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ1_M  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_Q2_K   : return nrc_y >= 32 ? q8_k_type : type;
@@ -449,6 +453,7 @@ struct MulMat {
             case GGML_TYPE_Q8_0_R16:
             case GGML_TYPE_Q8_K_R16:
             case GGML_TYPE_Q8_K128_R16:
+            case GGML_TYPE_Q8_B32_R16:
             case GGML_TYPE_MXFP4_R8:
             case GGML_TYPE_IQ4_KS_R16:
             case GGML_TYPE_IQ5_KS_R16:
@@ -500,6 +505,7 @@ struct MulMat {
             case GGML_TYPE_IQ5_KS_R16:
             case GGML_TYPE_IQ3_KS_R16:
             case GGML_TYPE_Q8_K128_R16:
+            case GGML_TYPE_Q8_B32_R16:
             case GGML_TYPE_BF16_R16: return 16;
             default: return 1;
         }
@@ -635,6 +641,19 @@ bool iqk_convert_repack(int typeA, int n, const void * vx, size_t bx, void * vy,
     return false;
 }
 
+static bool iqk_convert_dequant(ggml_type dequant_type, int typeA, int n, const void * vx, size_t bx, void * vy, size_t stride_y, int nrc_x) {
+#ifdef HAVE_FANCY_SIMD
+    if (dequant_type == GGML_TYPE_Q8_B32_R16) {
+        GGML_ASSERT(typeA == GGML_TYPE_IQ3_S_R4);
+        iqk_convert_iq3_s_r4_q8_b32_r16(n, vx, bx, vy, nrc_x);
+        return true;
+    }
+#else
+    GGML_UNUSED(dequant_type);
+#endif
+    return iqk_convert_repack(typeA, n, vx, bx, vy, stride_y, nrc_x);
+}
+
 }
 
 extern "C" IQK_API int iqk_dequant_type(int type, int Ny) {
@@ -736,7 +755,7 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
                 int nrc_y = std::min<int>(k_y_step, Ny - iy);
                 if (ix != converted_ix) {
                     if (f.size() < row_size_dq*nrc_x) f.resize(row_size_dq*nrc_x);
-                    if (!iqk_convert_repack(typeA, ne00, (const char *)A + ix*strideA, strideA, f.data(), ne00, nrc_x)) {
+                    if (!iqk_convert_dequant(dequant_type, typeA, ne00, (const char *)A + ix*strideA, strideA, f.data(), ne00, nrc_x)) {
                         GGML_ABORT("Fatal error");
                     }
                     converted_ix = ix;
@@ -819,7 +838,7 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
             if (f.size() < row_size_qx*nrc_x) f.resize(row_size_qx*nrc_x);
             if (f8_q80) {
                 convert_f8_q80(dequant_type, typeA, ne00, (const char *)A + ix*strideA, strideA, f.data(), nrc_x);
-            } else if (!iqk_convert_repack(typeA, ne00, (const char *)A + ix*strideA, strideA, f.data(), ne00, nrc_x)) {
+            } else if (!iqk_convert_dequant(dequant_type, typeA, ne00, (const char *)A + ix*strideA, strideA, f.data(), ne00, nrc_x)) {
                 GGML_ABORT("Fatal error");
             }
             DataInfo info = with_aec(DataInfo{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, first_y, 1, nullptr, 0}, ix, 0);
@@ -1025,7 +1044,7 @@ extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
             if (f.size() < row_size_qx*this_nrc_x) f.resize(row_size_qx*this_nrc_x);
             if (f8_q80) {
                 convert_f8_q80(dequant_type, typeA, ne00, (const char *)A + (first_x + ix)*strideA, strideA, f.data(), this_nrc_x);
-            } else if (!iqk_convert_repack(typeA, ne00, (const char *)A + (first_x + ix)*strideA, strideA, f.data(), ne00, this_nrc_x)) {
+            } else if (!iqk_convert_dequant(dequant_type, typeA, ne00, (const char *)A + (first_x + ix)*strideA, strideA, f.data(), ne00, this_nrc_x)) {
                 GGML_ABORT("Fatal error");
             }
             if (typeA == GGML_TYPE_F8_E4M3_KS && !f8_q80) {
@@ -1097,10 +1116,10 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
                     convert_f8_q80(dequant_type, typeA, ne00, (const char *)Aup   + ix*strideA, strideA, Xu, nrc_x);
                     convert_f8_q80(dequant_type, typeA, ne00, (const char *)Agate + ix*strideA, strideA, Xg, nrc_x);
                 } else {
-                    if (!iqk_convert_repack(typeA, ne00, (const char *)Aup   + ix*strideA, strideA, Xu, ne00, nrc_x)) {
+                    if (!iqk_convert_dequant(dequant_type, typeA, ne00, (const char *)Aup   + ix*strideA, strideA, Xu, ne00, nrc_x)) {
                         GGML_ABORT("Fatal error");
                     }
-                    if (!iqk_convert_repack(typeA, ne00, (const char *)Agate + ix*strideA, strideA, Xg, ne00, nrc_x)) {
+                    if (!iqk_convert_dequant(dequant_type, typeA, ne00, (const char *)Agate + ix*strideA, strideA, Xg, ne00, nrc_x)) {
                         GGML_ABORT("Fatal error");
                     }
                 }
@@ -1179,6 +1198,7 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
         case GGML_TYPE_IQ2_S_R4:
         case GGML_TYPE_IQ3_XXS_R4:
         case GGML_TYPE_IQ3_S_R4:
+        case GGML_TYPE_Q8_B32_R16:
             return iqk_set_kernels_iquants(ne00, typeA, typeB, mm.funcs, mm.func16);
         case GGML_TYPE_IQ2_KS:
         case GGML_TYPE_IQ2_K:
