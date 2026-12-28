@@ -350,6 +350,10 @@ int main(int argc, char ** argv) {
     std::vector<llama_token> embd;
 
     struct common_sampler * ctx_sampling = common_sampler_init(model, sparams);
+    if (!ctx_sampling) {
+        fprintf(stderr, "%s: failed to initialize sampling subsystem\n", __func__);
+        return 1;
+    }
 
     while (n_remain != 0 || params.interactive) {
         // predict

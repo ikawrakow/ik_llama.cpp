@@ -2067,6 +2067,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
         {
             if (slot.ctx_sampling != nullptr) {
                 common_sampler_free(slot.ctx_sampling);
+                slot.ctx_sampling = nullptr;
             }
             slot.ctx_sampling = common_sampler_init(model, slot.sparams);
         }
