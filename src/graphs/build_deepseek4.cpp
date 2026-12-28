@@ -1514,6 +1514,10 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
         // the index source of this stream picks the rows; the layers after it reuse that pick
         ggml_tensor *& shared_top_k = is_a ? lctx.dsv4.top_k_a : lctx.dsv4.top_k_b;
         auto comp_mask = slot_in.kq_mask;
+        if (num_streams(slot_ctx) > 1) {
+            comp_mask = dsv4_build_raw_mask_view(llm, mask_views, slot_in.kq_mask, nullptr,
+                    slot_plan.n_kv, n_tokens, num_streams(slot_ctx), cb, il);
+        }
         auto comp_kv   = slot_k;
         bool have_new_top_k = false;
         if (hparams.dsv41_is_index_source(il) && lctx.dsv4.cache.lid_k[il] != nullptr &&
@@ -1533,8 +1537,7 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
                     *comp_kv_ptr = comp_kv;
                     *comp_mask_ptr = comp_mask;
                 } else {
-                    comp_mask = build_top_k_mask(ctx0, dsv4_build_raw_mask_view(llm, mask_views, slot_in.kq_mask, nullptr,
-                                slot_plan.n_kv, n_tokens, num_streams(slot_ctx), cb, il), shared_top_k);
+                    comp_mask = build_top_k_mask(ctx0, comp_mask, shared_top_k);
                     *comp_mask_ptr = comp_mask;
                     cb(comp_mask, "comp_mask", il);
                 }
@@ -1559,6 +1562,10 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
             lctx.dsv4.lid_plan.n_kv > 0 &&
             !cparams.k_cache_hadamard) {
         auto csa_mask = lctx.dsv4.inputs.csa.kq_mask;
+        if (num_streams(lctx.dsv4.csa_ctx) > 1) {
+            csa_mask = dsv4_build_raw_mask_view(llm, mask_views, lctx.dsv4.inputs.csa.kq_mask, nullptr,
+                    lctx.dsv4.csa_plan.n_kv, n_tokens, num_streams(lctx.dsv4.csa_ctx), cb, il);
+        }
         auto csa_kv   = lctx.dsv4.cache.csa_k[il];
         ggml_tensor * top_k = nullptr;
         if (hparams.indexer_top_k < lctx.dsv4.inputs.csa.kq_mask->ne[0]) {
@@ -1572,8 +1579,7 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
                 cb(csa_kv, "csa_kv_getrows", il);
                 csa_mask = ggml_get_rows_ext(ctx0, csa_mask, top_k, true, true);
             } else {
-                csa_mask = build_top_k_mask(ctx0, dsv4_build_raw_mask_view(llm, mask_views, lctx.dsv4.inputs.csa.kq_mask, nullptr,
-                            lctx.dsv4.csa_plan.n_kv, n_tokens, num_streams(lctx.dsv4.csa_ctx), cb, il), top_k);
+                csa_mask = build_top_k_mask(ctx0, csa_mask, top_k);
                 cb(csa_mask, "csa_mask", il);
             }
         }
