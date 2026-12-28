@@ -1282,6 +1282,8 @@ static llama_pos llama_kv_openpangu_state_pos(const llama_kv_cache & cache, llam
 static constexpr uint32_t LLAMA_OPENPANGU_PARTIAL_LAYOUT_MAGIC = 0x50414732u; // "PAG2"
 static constexpr uint32_t LLAMA_OPENPANGU_PARTIAL_STATE_MAGIC  = 0x50414731u; // "PAG1"
 static constexpr uint32_t LLAMA_SWA_COMPACT_LAYOUT_MAGIC       = 0x53574143u; // "SWAC"
+static constexpr uint32_t LLAMA_STATE_PLE_MAGIC         = 0x504C4531u; // "PLE1"
+static constexpr uint32_t LLAMA_STATE_PLE_VERSION       = 1u;
 
 static inline bool llama_kv_qnext_seq_id_in_range(const llama_kv_cache & cache, llama_seq_id seq_id) {
     const uint32_t n_slots = llama_kv_qnext_state_slots(cache);
@@ -13626,6 +13628,34 @@ struct llama_data_write {
                 }
             }
         }
+
+        // PLE token history: per-sequence, needed for the n-gram rows of the next tokens.
+        if (hparams.ple_ngram_size > 0) {
+            const uint32_t n_entries = seq_id == -1 ? (uint32_t) ctx->ple_hist.size() : 1u;
+            write(&LLAMA_STATE_PLE_MAGIC,   sizeof(uint32_t));
+            write(&LLAMA_STATE_PLE_VERSION, sizeof(uint32_t));
+            write(&n_entries, sizeof(n_entries));
+            if (seq_id == -1) {
+                for (const auto & kv : ctx->ple_hist) {
+                    const llama_seq_id hist_seq = kv.first;
+                    const uint32_t n_hist = (uint32_t) kv.second.size();
+                    write(&hist_seq, sizeof(hist_seq));
+                    write(&n_hist, sizeof(n_hist));
+                    if (n_hist > 0) {
+                        write(kv.second.data(), sizeof(llama_token) * n_hist);
+                    }
+                }
+            } else {
+                auto it = ctx->ple_hist.find(seq_id);
+                const uint32_t n_hist = it == ctx->ple_hist.end() ? 0u : (uint32_t) it->second.size();
+                const llama_seq_id hist_seq = seq_id;
+                write(&hist_seq, sizeof(hist_seq));
+                write(&n_hist, sizeof(n_hist));
+                if (n_hist > 0) {
+                    write(it->second.data(), sizeof(llama_token) * n_hist);
+                }
+            }
+        }
     }
 
     void write_dsv4_cache(const struct llama_context * ctx, int il, int32_t stream_idx,
@@ -14717,6 +14747,49 @@ struct llama_data_read {
                 }
             }
         }
+        // PLE token history. A PLE model without this section is an incompatible state: refuse it
+        // instead of computing the n-gram rows with eos placeholders.
+        if (hparams.ple_ngram_size > 0) {
+            uint32_t ple_magic = 0;
+            uint32_t ple_version = 0;
+            uint32_t n_entries = 0;
+            read_to(&ple_magic,   sizeof(ple_magic));
+            read_to(&ple_version, sizeof(ple_version));
+            if (ple_magic != LLAMA_STATE_PLE_MAGIC || ple_version != LLAMA_STATE_PLE_VERSION) {
+                LLAMA_LOG_ERROR("%s: sequence state has no PLE token history section (legacy state?)\n", __func__);
+                return false;
+            }
+            read_to(&n_entries, sizeof(n_entries));
+            if (seq_id >= 0 && n_entries != 1) {
+                LLAMA_LOG_ERROR("%s: invalid PLE history entry count %u for single-sequence restore\n", __func__, n_entries);
+                return false;
+            }
+            std::vector<std::pair<llama_seq_id, std::vector<llama_token>>> ple_entries;
+            ple_entries.reserve(n_entries);
+            for (uint32_t e = 0; e < n_entries; ++e) {
+                llama_seq_id hist_seq = -1;
+                uint32_t n_hist = 0;
+                read_to(&hist_seq, sizeof(hist_seq));
+                read_to(&n_hist, sizeof(n_hist));
+                std::vector<llama_token> hist(n_hist);
+                if (n_hist > 0) {
+                    read_to(hist.data(), sizeof(llama_token) * n_hist);
+                }
+                // a single-sequence state is seq-id agnostic: re-home the history to the destination seq
+                ple_entries.emplace_back(seq_id >= 0 ? seq_id : hist_seq, std::move(hist));
+            }
+            if (seq_id == -1) {
+                ctx->ple_hist.clear();
+            }
+            for (auto & entry : ple_entries) {
+                if (entry.second.empty()) {
+                    ctx->ple_hist.erase(entry.first);
+                } else {
+                    ctx->ple_hist[entry.first] = std::move(entry.second);
+                }
+            }
+        }
+
 #ifdef GGML_NUMA_SHARD
         // the restore wrote node 0's KV copy directly: update the other nodes' copies
         llama_numa_resync_kv(kv_self, true);
