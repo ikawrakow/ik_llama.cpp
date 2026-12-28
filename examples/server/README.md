@@ -994,6 +994,34 @@ Available metrics:
 
 The `memory_*` metrics carry a `device` label and report the same figures as `GET /memory`. They do not need `--memory`.
 
+### GET `/metrics.json`: The same metrics as JSON if `--metrics` is enabled:
+
+`counters` and `gauges` use the metric names of `/metrics` without the `llamacpp:` prefix. `memory` has the same rows as the `data` field of `GET /memory`. A value that is not finite is `null`.
+
+Reading this endpoint never restarts the averaging window of `prompt_tokens_seconds` and `predicted_tokens_seconds`.
+
+```json
+{
+    "counters": {
+        "prompt_tokens_total": 1024,
+        "prompt_seconds_total": 2.5,
+        "tokens_predicted_total": 256,
+        "tokens_predicted_seconds_total": 8.0
+    },
+    "gauges": {
+        "prompt_tokens_seconds": 409.6,
+        "predicted_tokens_seconds": 32.0,
+        "kv_cache_usage_ratio": 0.3125,
+        "kv_cache_tokens": 1280,
+        "requests_processing": 0,
+        "requests_deferred": 0
+    },
+    "memory": [
+        { "name": "Host", "model": 1117320576, "context": 117440512, "compute": 76546048 }
+    ]
+}
+```
+
 ### GET `/memory`: Get the memory use of each device as JSON if `--memory` is enabled:
 
 The server sums the size of the buffers that hold the model weights, the KV cache, the compute buffers and the multimodal projector. It groups the sizes by device.

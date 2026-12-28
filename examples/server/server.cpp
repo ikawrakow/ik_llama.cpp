@@ -890,7 +890,7 @@ int main(int argc, char ** argv) {
         res.status = 200; // HTTP OK
     };
 
-    const auto handle_metrics = [&](const httplib::Request &, httplib::Response & res) {
+    const auto handle_metrics = [&](const httplib::Request & req, httplib::Response & res) {
         if (!params.endpoint_metrics) {
             res_err(res, format_error_response("This server does not support metrics endpoint.", ERROR_TYPE_NOT_SUPPORTED));
             return;
@@ -903,7 +903,11 @@ int main(int argc, char ** argv) {
         task.id_target = -1;
         task.type = SERVER_TASK_TYPE_METRICS;
         task.metrics_memory = true;
-        task.data.push_back({{"reset_bucket", true}});
+
+        const bool as_json = req.path == "/metrics.json";
+        if (!as_json) {
+            task.data.push_back({{"reset_bucket", true}});
+        }
 
         ctx_server.queue_results.add_waiting_task_id(task.id);
         ctx_server.queue_tasks.post(std::move(task));
@@ -967,6 +971,18 @@ int main(int argc, char ** argv) {
                     {"value",  (uint64_t) data.at("deferred")}
             }}}
         };
+
+        if (as_json) {
+            json metrics;
+            for (const auto & el : all_metrics_def.items()) {
+                for (const auto & metric_def : el.value()) {
+                    metrics[el.key() + "s"][metric_def.at("name").get<std::string>()] = metric_def.at("value");
+                }
+            }
+            metrics["memory"] = data.at("memory");
+            res_ok(res, metrics);
+            return;
+        }
 
         std::stringstream prometheus;
 
@@ -2332,6 +2348,7 @@ int main(int argc, char ** argv) {
     // register API routes
     svr->Get ("/health",              handle_health);
     svr->Get ("/metrics",             handle_metrics);
+    svr->Get ("/metrics.json",        handle_metrics);
     svr->Get ("/memory",              handle_memory);
     svr->Get ("/props",               handle_props);
     svr->Get("/v1/props",             handle_props_simple);
