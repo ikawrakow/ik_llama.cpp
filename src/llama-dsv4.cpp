@@ -492,22 +492,46 @@ static bool dsv4_build_raw_context(
         raw.write_dst_idxs = std::move(write_dst_idxs);
     }
 
-    // The graph exposes a rectangular raw-key view. Repeat the last valid row
-    // for shorter streams; the corresponding mask entries remain -INFINITY.
-    // This preserves the logical visibility while allowing one get_rows op to
-    // serve all streams.
+    // The graph exposes a rectangular raw-key view. Use a cache cell the
+    // sequence's mask hides for the rows a sequence does not use. For
+    // multi-stream batches the hidden rows go before the real rows so the
+    // SWA window taken from the end keeps the newest rows of every stream.
     if (raw.n_kv > 0) {
         raw.read_dst_idxs.clear();
         const size_t read_rows = GGML_PAD((size_t) raw.n_kv, 256u);
+        const bool pad_first = raw.sinfo_read.n_stream() > 1;
+        GGML_ASSERT(read_seq_ids.size() >= raw.sinfo_read.n_stream());
         for (size_t s = 0; s < raw.sinfo_read.n_stream(); ++s) {
             const auto & rows = raw.sinfo_read.idxs[s];
+            const llama_seq_id seq_id = read_seq_ids[s];
+
+            // Any cache column not owned by this sequence is masked out for it.
+            const uint32_t limit = std::min<uint32_t>(kv.size,
+                    kv.n > 0 ? kv.n : kv.size);
+            int32_t hidden = -1;
+            for (uint32_t slot = 0; slot < limit; ++slot) {
+                if (!kv.cells[slot].has_seq_id(seq_id)) {
+                    hidden = (int32_t) slot;
+                    break;
+                }
+            }
+            if (hidden < 0) {
+                hidden = rows.empty() ? 0 : (int32_t) rows.back();
+            }
+
+            const size_t n_pad = read_rows - rows.size();
+            if (pad_first && n_pad > 0) {
+                for (size_t i = 0; i < n_pad; ++i) {
+                    raw.read_dst_idxs.push_back(hidden);
+                }
+            }
             for (uint32_t slot : rows) {
                 raw.read_dst_idxs.push_back((int32_t) slot);
             }
-
-            const int32_t pad = rows.empty() ? 0 : (int32_t) rows.back();
-            for (size_t i = rows.size(); i < read_rows; ++i) {
-                raw.read_dst_idxs.push_back(pad);
+            if (!pad_first && n_pad > 0) {
+                for (size_t i = 0; i < n_pad; ++i) {
+                    raw.read_dst_idxs.push_back(hidden);
+                }
             }
         }
     }

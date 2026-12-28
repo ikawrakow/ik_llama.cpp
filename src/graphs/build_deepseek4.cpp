@@ -284,13 +284,13 @@ static ggml_tensor * dsv4_build_raw_mask_view(
     ggml_tensor * mask_t = ggml_cont(ctx, ggml_transpose(ctx, mask));
     ggml_tensor * result = nullptr;
     for (int64_t s = 0; s < n_stream; ++s) {
-        ggml_tensor * idxs = ggml_view_1d(ctx, raw_k_read_idxs, n_kv,
+        ggml_tensor * idxs = ggml_view_1d(ctx, raw_k_read_idxs, n_rows_stream,
                 s*n_rows_stream*ggml_element_size(raw_k_read_idxs));
         ggml_tensor * mask_s = ggml_view_2d(ctx, mask_t, n_tokens_stream, mask->ne[0], mask_t->nb[1],
                 s*n_tokens_stream*mask_t->nb[0]);
         ggml_tensor * rows = ggml_get_rows(ctx, mask_s, idxs);
         ggml_tensor * stream = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_transpose(ctx, rows)),
-                n_kv, n_tokens_stream, 1, 1);
+                n_rows_stream, n_tokens_stream, 1, 1);
         result = result == nullptr ? stream : ggml_concat(ctx, result, stream, 3);
         cb(result, "raw_mask_view", s);
     }
@@ -2395,7 +2395,9 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         int ntokens = std::max(k_fa_chunk, int(q->ne[2]));
         int nton = k_fa_chunk*((ntokens + n_swa + k_fa_chunk - 1)/k_fa_chunk);
         int first = raw_k->ne[2] - nton;
-        const int64_t n_valid = lctx.dsv4.raw.n_kv > 0 ? lctx.dsv4.raw.n_kv : raw_k->ne[2];
+        const int64_t n_valid = raw_k->ne[3] > 1
+                ? raw_k->ne[2]
+                : (lctx.dsv4.raw.n_kv > 0 ? lctx.dsv4.raw.n_kv : raw_k->ne[2]);
 
         const int64_t first_min = std::max<int64_t>(0, n_valid - (int64_t) q->ne[2] - (int64_t) n_swa);
         if (first > first_min) { first = (int) first_min; }
