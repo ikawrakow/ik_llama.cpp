@@ -1028,6 +1028,64 @@ void quantize_row_q8_0_x4(const float * x, void * vy, int64_t k) {
 }
 
 namespace {
+#ifdef HAVE_FANCY_SIMD
+template <typename Block_x4>
+inline void quantize_4_blocks_q8_x4(const float * x, Block_x4 & y) {
+    auto abs_max = [x] (int k) {
+        const __m512i mask = _mm512_set1_epi32(0x7fffffff);
+        __m512i a0 = _mm512_and_si512(_mm512_loadu_si512((const __m512i *)(x + 32*k)), mask);
+        __m512i a1 = _mm512_and_si512(_mm512_loadu_si512((const __m512i *)(x + 32*k + 16)), mask);
+        return _mm512_max_epi32(a0, a1);
+    };
+    __m512i m0 = abs_max(0), m1 = abs_max(1), m2 = abs_max(2), m3 = abs_max(3);
+    m0 = _mm512_max_epi32(_mm512_unpacklo_epi32(m0, m1), _mm512_unpackhi_epi32(m0, m1));
+    m2 = _mm512_max_epi32(_mm512_unpacklo_epi32(m2, m3), _mm512_unpackhi_epi32(m2, m3));
+    m0 = _mm512_max_epi32(_mm512_unpacklo_epi64(m0, m2), _mm512_unpackhi_epi64(m0, m2));
+    __m256i max8 = _mm256_max_epi32(_mm512_castsi512_si256(m0), _mm512_extracti32x8_epi32(m0, 1));
+    __m128 max4 = _mm_castsi128_ps(_mm_max_epi32(_mm256_castsi256_si128(max8), _mm256_extracti128_si256(max8, 1)));
+
+    __m128 d = _mm_div_ps(max4, _mm_set1_ps(127.f));
+    __m128i d16 = _mm_setzero_si128();
+    if constexpr (std::is_same_v<Block_x4, block_q8_2_x4>) {
+        __m128i di  = _mm_castps_si128(d);
+        __m128i odd = _mm_and_si128(_mm_srli_epi32(di, 16), _mm_set1_epi32(1));
+        d16 = _mm_srli_epi32(_mm_add_epi32(di, _mm_add_epi32(odd, _mm_set1_epi32(0x7fff))), 16);
+        d   = _mm_castsi128_ps(_mm_slli_epi32(d16, 16));
+    }
+    __m128 id = _mm_maskz_div_ps(_mm_cmp_ps_mask(d, _mm_setzero_ps(), _CMP_GT_OQ), _mm_set1_ps(1.f), d);
+
+    __m512i sum0, sum1, sum2, sum3;
+    auto quantize_block = [x] (int k, __m128 scale, __m512i & sum) {
+        __m512  mul = _mm512_broadcastss_ps(scale);
+        __m512i q0  = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(x + 32*k), mul));
+        __m512i q1  = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(x + 32*k + 16), mul));
+        sum = _mm512_add_epi32(q0, q1);
+        return _mm512_packs_epi32(q0, q1);
+    };
+    __m512i q0 = quantize_block(0, id, sum0);
+    __m512i q1 = quantize_block(1, _mm_movehdup_ps(id), sum1);
+    __m512i q2 = quantize_block(2, _mm_unpackhi_ps(id, id), sum2);
+    __m512i q3 = quantize_block(3, _mm_shuffle_ps(id, id, 0xff), sum3);
+
+    const __m512i perm = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    _mm512_storeu_si512((__m512i *)y.qs + 0, _mm512_permutexvar_epi32(perm, _mm512_packs_epi16(q0, q1)));
+    _mm512_storeu_si512((__m512i *)y.qs + 1, _mm512_permutexvar_epi32(perm, _mm512_packs_epi16(q2, q3)));
+
+    sum0 = _mm512_add_epi32(_mm512_unpacklo_epi32(sum0, sum1), _mm512_unpackhi_epi32(sum0, sum1));
+    sum2 = _mm512_add_epi32(_mm512_unpacklo_epi32(sum2, sum3), _mm512_unpackhi_epi32(sum2, sum3));
+    sum0 = _mm512_add_epi32(_mm512_unpacklo_epi64(sum0, sum2), _mm512_unpackhi_epi64(sum0, sum2));
+    __m256i sum8 = _mm256_add_epi32(_mm512_castsi512_si256(sum0), _mm512_extracti32x8_epi32(sum0, 1));
+    __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(sum8), _mm256_extracti128_si256(sum8, 1));
+    if constexpr (std::is_same_v<Block_x4, block_q8_2_x4>) {
+        __m256i ds = _mm256_inserti128_si256(_mm256_castsi128_si256(d16), sum4, 1);
+        _mm_storeu_si128((__m128i *)y.d, _mm256_cvtepi32_epi16(ds));
+    } else {
+        __m256 ds = _mm256_insertf128_ps(_mm256_castps128_ps256(d), _mm_mul_ps(d, _mm_cvtepi32_ps(sum4)), 1);
+        _mm_storeu_si128((__m128i *)y.d, _mm256_cvtps_ph(ds, _MM_FROUND_TO_NEAREST_INT));
+    }
+}
+#endif
+
 template <typename Block, typename Block_x4>
 void quantize_row_q8_1_x4_T(const float * x, Block * y, int64_t k) {
     assert(k % QK8_1 == 0);
@@ -1096,7 +1154,14 @@ void quantize_row_q8_1_x4_T(const float * x, Block * y, int64_t k) {
         }
     }
 #else
-    for (int i = 0; i < nb; i++) {
+    int i = 0;
+#ifdef HAVE_FANCY_SIMD
+    for (; i < nb4; i += 4) {
+        quantize_4_blocks_q8_x4(x, y4[i/4]);
+        x += 4*QK8_1;
+    }
+#endif
+    for (; i < nb; i++) {
         int i4 = i/4, ir = i%4;
         // Load elements into 4 AVX vectors
         __m256 v0 = _mm256_loadu_ps( x );
