@@ -213,15 +213,16 @@ static __global__ void concat_non_cont_bytes(
           uint64_t   nb12,
           uint64_t   nb13,
            int64_t   ne0,
+           int64_t   ne1,
           uint64_t   nb0,
           uint64_t   nb1,
           uint64_t   nb2,
           uint64_t   nb3,
           int32_t    dim,
           int64_t    elem_size) {
-    const int64_t i3 = blockIdx.z;
-    const int64_t i2 = blockIdx.y;
-    const int64_t i1 = blockIdx.x;
+    const int64_t i3 = blockIdx.y;
+    const int64_t i2 = blockIdx.x / ne1;
+    const int64_t i1 = blockIdx.x % ne1;
 
     int64_t o[4] = {0, 0, 0, 0};
     o[dim] = dim == 0 ? ne00 : (dim == 1 ? ne01 : (dim == 2 ? ne02 : ne03));
@@ -451,7 +452,8 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     if (dst->type != GGML_TYPE_F32 && ggml_blck_size(dst->type) == 1) {
         const size_t es = ggml_type_size(dst->type);
-        dim3 grid_dim(dst->ne[1], dst->ne[2], dst->ne[3]);
+        const int64_t ne1 = dst->ne[1];
+        dim3 grid_dim((unsigned) (ne1 * dst->ne[2]), (unsigned) dst->ne[3]);
         concat_non_cont_bytes<<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
                 (const char *)src0->data,
                 (const char *)src1->data,
@@ -459,7 +461,7 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
                 src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
                 src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
-                dst->ne[0],
+                dst->ne[0], ne1,
                 dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], dim, (int64_t) es);
         return;
     }
