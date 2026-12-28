@@ -159,22 +159,11 @@ def _generate_min_max_int(min_value: Optional[int], max_value: Optional[int], ou
         else:
             min_s = str(min_value)
             length = len(min_s)
-            c = min_s[0]
 
-            if c > "1":
-                digit_range("1" if top_level else "0", chr(ord(c) - 1))
-                out.append(" ")
+            uniform_range(min_s, "9" * length)
+            if length <= less_decimals:
+                out.append(" | [1-9] ")
                 more_digits(length, less_decimals)
-                out.append(" | ")
-            digit_range(c, c)
-            out.append(" (")
-            _generate_min_max_int(int(min_s[1:]), None, out, less_decimals, top_level=False)
-            out.append(")")
-            if c < "9":
-                out.append(" | ")
-                digit_range(chr(ord(c) + 1), "9")
-                out.append(" ")
-                more_digits(length - 1, less_decimals)
         return
 
     if has_max:
@@ -186,7 +175,7 @@ def _generate_min_max_int(min_value: Optional[int], max_value: Optional[int], ou
             _generate_min_max_int(0, max_value, out, decimals_left, top_level=True)
         else:
             out.append("\"-\" (")
-            _generate_min_max_int(-max_value, None, out, decimals_left, top_level=False)
+            _generate_min_max_int(-max_value, None, out, decimals_left, top_level=True)
             out.append(")")
         return
 

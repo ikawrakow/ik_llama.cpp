@@ -181,23 +181,11 @@ function _generateMinMaxInt(minValue, maxValue, out, decimalsLeft = 16, topLevel
       } else {
           const minS = minValue.toString();
           const length = minS.length;
-          const c = minS[0];
 
-          if (c > "1") {
-              digitRange(topLevel ? "1" : "0", String.fromCharCode(c.charCodeAt(0) - 1));
-              out.push(" ");
+          uniformRange(minS, "9".repeat(length));
+          if (length <= lessDecimals) {
+              out.push(" | [1-9] ");
               moreDigits(length, lessDecimals);
-              out.push(" | ");
-          }
-          digitRange(c, c);
-          out.push(" (");
-          _generateMinMaxInt(parseInt(minS.slice(1)), null, out, lessDecimals, false);
-          out.push(")");
-          if (c < "9") {
-              out.push(" | ");
-              digitRange(String.fromCharCode(c.charCodeAt(0) + 1), "9");
-              out.push(" ");
-              moreDigits(length - 1, lessDecimals);
           }
       }
       return;
@@ -213,7 +201,7 @@ function _generateMinMaxInt(minValue, maxValue, out, decimalsLeft = 16, topLevel
           _generateMinMaxInt(0, maxValue, out, decimalsLeft, true);
       } else {
           out.push("\"-\" (");
-          _generateMinMaxInt(-maxValue, null, out, decimalsLeft, false);
+          _generateMinMaxInt(-maxValue, null, out, decimalsLeft, true);
           out.push(")");
       }
       return;

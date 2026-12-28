@@ -188,24 +188,12 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
             more_digits(0, less_decimals);
         } else {
             auto min_s = std::to_string(min_value);
-            auto len = min_s.length();
-            auto c = min_s[0];
+            auto len = static_cast<int>(min_s.length());
 
-            if (c > '1') {
-                digit_range(top_level ? '1' : '0', c - 1);
-                out << " ";
+            uniform_range(min_s, string_repeat("9", len));
+            if (len <= less_decimals) {
+                out << " | [1-9] ";
                 more_digits(len, less_decimals);
-                out << " | ";
-            }
-            digit_range(c, c);
-            out << " (";
-            build_min_max_int(std::stoll(min_s.substr(1)), std::numeric_limits<int64_t>::max(), out, less_decimals, /* top_level= */ false);
-            out << ")";
-            if (c < '9') {
-                out << " | ";
-                digit_range(c + 1, '9');
-                out << " ";
-                more_digits(len - 1, less_decimals);
             }
         }
         return;
@@ -221,7 +209,7 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
             build_min_max_int(0, max_value, out, decimals_left, /* top_level= */ true);
         } else {
             out << "\"-\" (";
-            build_min_max_int(-max_value, std::numeric_limits<int64_t>::max(), out, decimals_left, /* top_level= */ false);
+            build_min_max_int(-max_value, std::numeric_limits<int64_t>::max(), out, decimals_left, /* top_level= */ true);
             out << ")";
         }
         return;
