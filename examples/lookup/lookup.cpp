@@ -107,6 +107,10 @@ int main(int argc, char ** argv){
     bool has_eos = false;
 
     struct common_sampler * ctx_sampling = common_sampler_init(model , params.sparams);
+    if (!ctx_sampling) {
+        fprintf(stderr, "%s: failed to initialize sampling subsystem\n", __func__);
+        return 1;
+    }
 
     std::vector<llama_token> draft;
 

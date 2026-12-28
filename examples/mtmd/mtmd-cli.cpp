@@ -143,6 +143,10 @@ struct mtmd_cli_context {
         lctx = llama_init.context; //.get();
         vocab = llama_model_get_vocab(model);
         smpl = common_sampler_init(model, params.sparams); //sampling);
+        if (!smpl) {
+            LOG_ERR("Failed to initialize sampling subsystem\n");
+            exit(1);
+        }
         n_threads = params.n_threads;
         batch = llama_batch_init(1, 0, 1); // batch for next token generation
         n_batch = params.n_batch;

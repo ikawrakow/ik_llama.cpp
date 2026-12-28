@@ -90,9 +90,11 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, co
                     trigger_patterns_c.data(), trigger_patterns_c.size(),
                     trigger_tokens.data(), trigger_tokens.size())
                 : llama_sampler_init_grammar(vocab, grammar_str.c_str(), "root");
-            if (grmr) {
-                result->grammar = grmr;
+            if (!grmr) {
+                delete result;
+                return nullptr;
             }
+            result->grammar = grmr;
         }
         result->n_valid = 0;
         result->grammar_str = grammar_str;

@@ -162,6 +162,10 @@ int main(int argc, char ** argv) {
         auto & client = clients[i];
         client.id = i;
         client.ctx_sampling = common_sampler_init(model, params.sparams);
+        if (!client.ctx_sampling) {
+            fprintf(stderr, "%s: failed to initialize sampling subsystem\n", __func__);
+            return 1;
+        }
     }
 
     std::vector<llama_token> tokens_system;
