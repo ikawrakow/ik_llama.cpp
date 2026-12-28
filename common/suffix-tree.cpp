@@ -21,6 +21,7 @@ void common_suffix_tree::clear() {
     _root = std::make_unique<common_suffix_node>();
     _tokens.clear();
     _n_inserted = 0;
+    _n_nodes = 0;
 }
 
 void common_suffix_tree::extend(const llama_token * tokens, int n_tokens) {
@@ -67,6 +68,7 @@ void common_suffix_tree::_insert_suffix(int start_pos) {
             child_ptr->count = 1;
             node->children[tok] = std::move(child);
             node = child_ptr;
+            _n_nodes++;
         } else {
             node = it->second.get();
             node->count++;
@@ -95,6 +97,7 @@ void common_suffix_tree::_extend_suffix(int start_pos, int old_len, int new_len)
             child_ptr->count = 1;
             node->children[tok] = std::move(child);
             node = child_ptr;
+            _n_nodes++;
         } else {
             node = it->second.get();
             node->count++;
