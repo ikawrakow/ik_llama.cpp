@@ -236,7 +236,11 @@ GRAMMAR_RANGE_LITERAL_ESCAPE_RE = re.compile(r'[\r\n"\]\-\\]')
 GRAMMAR_LITERAL_ESCAPES = {'\r': '\\r', '\n': '\\n', '"': '\\"', '-': '\\-', ']': '\\]', '\\': '\\\\'}
 
 NON_LITERAL_SET = set('|.()[]{}*+?')
-ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS = set('^$.[]()|{}*+?')
+
+SHORTHAND_CHARS = {'d': '0-9', 'w': 'a-zA-Z0-9_', 's': ' '}
+# characters that cannot appear unescaped in a JSON string
+NON_JSON_CHARS = '"\\\\\\x7F\\x00-\\x1F'
+CONTROL_ESCAPES = {'t': '\\t', 'n': '\\n', 'r': '\\r', 'f': '\\x0C', 'v': '\\x0B'}
 
 
 class SchemaConverter:
@@ -397,6 +401,29 @@ class SchemaConverter:
             for i, alt_schema in enumerate(alt_schemas)
         ))
 
+    def _shorthand_chars(self, c):
+        return ' \\t\\n\\r' if c == 's' and self._raw_pattern else SHORTHAND_CHARS[c]
+
+    def _regex_escape(self, pattern, i, in_class):
+        '''
+            Returns the GBNF form of the escape at pattern[i] and its length in the pattern.
+        '''
+        c = pattern[i + 1:i + 2]
+        if c in CONTROL_ESCAPES:
+            return CONTROL_ESCAPES[c], 2
+        if c in ('x', 'u'):
+            n = 2 if c == 'x' else 4
+            digits = pattern[i + 2:i + 2 + n]
+            if len(digits) == n and all(d in '0123456789abcdefABCDEF' for d in digits):
+                return pattern[i:i + 2 + n], 2 + n
+        elif c and c.isascii() and not c.isalnum():
+            if c in ('"', '\\') or (in_class and c in ('[', ']')):
+                return '\\' + c, 2
+            if in_class and c in ('-', '^'):
+                return f'\\x{ord(c):02X}', 2
+            return c, 2
+        raise ValueError(f'Unsupported escape "\\{c}" in /{pattern}/')
+
     def _visit_pattern(self, pattern, name):
         '''
             Transforms a regular expression pattern into a GBNF rule.
@@ -470,16 +497,42 @@ class SchemaConverter:
                     i += 1
                     assert start > 0 and pattern[start-1] == '(', f'Unbalanced parentheses; start = {start}, i = {i}, pattern = {pattern}'
                     return join_seq()
+                elif c == '\\' and pattern[i + 1:i + 2] in ('d', 'w', 's', 'D', 'W', 'S'):
+                    kind = pattern[i + 1]
+                    chars = self._shorthand_chars(kind.lower())
+                    if kind.islower():
+                        seq.append((f'[{chars}]', False))
+                    else:
+                        seq.append((f'[^{chars}{"" if self._raw_pattern else NON_JSON_CHARS}]', False))
+                    i += 2
                 elif c == '[':
                     square_brackets = c
                     i += 1
+                    negated = pattern[i:i + 1] == '^'
+                    has_escape = False
+                    after_shorthand = False
                     while i < length and pattern[i] != ']':
                         if pattern[i] == '\\':
-                            square_brackets += pattern[i:i+2]
-                            i += 2
+                            has_escape = True
+                            after_shorthand = pattern[i + 1:i + 2] in ('d', 'w', 's')
+                            if after_shorthand:
+                                atom, n = self._shorthand_chars(pattern[i + 1]), 2
+                            else:
+                                atom, n = self._regex_escape(pattern, i, True)
+                            square_brackets += atom
+                            i += n
                         else:
-                            square_brackets += pattern[i]
+                            # a '-' next to a shorthand is a literal, not a range
+                            next_shorthand = pattern[i + 1:i + 2] == '\\' and pattern[i + 2:i + 3] in ('d', 'w', 's')
+                            if pattern[i] == '-' and (after_shorthand or next_shorthand):
+                                square_brackets += '\\x2D'
+                            else:
+                                square_brackets += pattern[i]
+                            after_shorthand = False
                             i += 1
+                    if negated and has_escape and not self._raw_pattern:
+                        # inserted first, so that a trailing '-' stays literal
+                        square_brackets = '[^' + NON_JSON_CHARS + square_brackets[2:]
                     assert i < length, f'Unbalanced square brackets; start = {start}, i = {i}, pattern = {pattern}'
                     square_brackets += ']'
                     i += 1
@@ -526,15 +579,15 @@ class SchemaConverter:
                 else:
                     literal = ''
                     while i < length:
-                        if pattern[i] == '\\' and i < length - 1:
-                            next = pattern[i + 1]
-                            if next in ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS:
-                                i += 1
-                                literal += pattern[i]
-                                i += 1
-                            else:
-                                literal += pattern[i:i+2]
-                                i += 2
+                        if pattern[i] == '\\':
+                            if pattern[i + 1:i + 2] in ('d', 'w', 's', 'D', 'W', 'S'):
+                                break
+                            atom, n = self._regex_escape(pattern, i, False)
+                            # a quantifier applies to the escaped character only
+                            if literal and pattern[i + n:i + n + 1] in ('*', '+', '?', '{'):
+                                break
+                            literal += atom
+                            i += n
                         elif pattern[i] == '"' and not self._raw_pattern:
                             literal += '\\"'
                             i += 1

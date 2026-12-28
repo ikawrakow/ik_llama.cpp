@@ -262,7 +262,35 @@ const GRAMMAR_RANGE_LITERAL_ESCAPE_RE = /[\n\r"\]\-\\]/g;
 const GRAMMAR_LITERAL_ESCAPES = { '\r': '\\r', '\n': '\\n', '"': '\\"', '-': '\\-', ']': '\\]', '\\': '\\\\' };
 
 const NON_LITERAL_SET = new Set('|.()[]{}*+?');
-const ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS = new Set('^$.[]()|{}*+?');
+
+const SHORTHAND_CHARS = {d: '0-9', w: 'a-zA-Z0-9_', s: ' '};
+// characters that cannot appear unescaped in a JSON string
+const NON_JSON_CHARS = '"\\\\\\x7F\\x00-\\x1F';
+const CONTROL_ESCAPES = {t: '\\t', n: '\\n', r: '\\r', f: '\\x0C', v: '\\x0B'};
+
+// Returns the GBNF form of the escape at pattern[i] and its length in the pattern.
+function regexEscape(pattern, i, inClass) {
+  const c = pattern.slice(i + 1, i + 2);
+  if (Object.hasOwn(CONTROL_ESCAPES, c)) {
+    return [CONTROL_ESCAPES[c], 2];
+  }
+  if (c === 'x' || c === 'u') {
+    const n = c === 'x' ? 2 : 4;
+    const digits = pattern.slice(i + 2, i + 2 + n);
+    if (digits.length === n && /^[0-9a-fA-F]+$/.test(digits)) {
+      return [pattern.slice(i, i + 2 + n), 2 + n];
+    }
+  } else if (/^[\x00-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]$/.test(c)) {
+    if (c === '"' || c === '\\' || (inClass && (c === '[' || c === ']'))) {
+      return ['\\' + c, 2];
+    }
+    if (inClass && (c === '-' || c === '^')) {
+      return ['\\x' + c.charCodeAt(0).toString(16).toUpperCase(), 2];
+    }
+    return [c, 2];
+  }
+  throw new Error(`Unsupported escape "\\${c}" in /${pattern}/`);
+}
 
 export class SchemaConverter {
   constructor(options) {
@@ -439,17 +467,35 @@ export class SchemaConverter {
             throw new Error(`Unbalanced parentheses; start = ${start}, i = ${i}, pattern = ${pattern}`);
           }
           return joinSeq();
+        } else if (c === '\\' && /^[dwsDWS]$/.test(pattern.slice(i + 1, i + 2))) {
+          const kind = pattern[i + 1];
+          const chars = SHORTHAND_CHARS[kind.toLowerCase()];
+          seq.push([kind === kind.toLowerCase() ? `[${chars}]` : `[^${chars}${NON_JSON_CHARS}]`, false]);
+          i += 2;
         } else if (c === '[') {
           let squareBrackets = c;
           i += 1;
+          const negated = pattern[i] === '^';
+          let hasEscape = false;
+          let afterShorthand = false;
           while (i < length && pattern[i] !== ']') {
             if (pattern[i] === '\\') {
-              squareBrackets += pattern.slice(i, i + 2);
-              i += 2;
+              hasEscape = true;
+              afterShorthand = /^[dws]$/.test(pattern.slice(i + 1, i + 2));
+              const [atom, n] = afterShorthand ? [SHORTHAND_CHARS[pattern[i + 1]], 2] : regexEscape(pattern, i, true);
+              squareBrackets += atom;
+              i += n;
             } else {
-              squareBrackets += pattern[i];
+              // a '-' next to a shorthand is a literal, not a range
+              const nextShorthand = /^\\[dws]$/.test(pattern.slice(i + 1, i + 3));
+              squareBrackets += pattern[i] === '-' && (afterShorthand || nextShorthand) ? '\\x2D' : pattern[i];
+              afterShorthand = false;
               i += 1;
             }
+          }
+          if (negated && hasEscape) {
+            // inserted first, so that a trailing '-' stays literal
+            squareBrackets = '[^' + NON_JSON_CHARS + squareBrackets.slice(2);
           }
           if (i >= length) {
             throw new Error(`Unbalanced square brackets; start = ${start}, i = ${i}, pattern = ${pattern}`);
@@ -506,16 +552,17 @@ export class SchemaConverter {
         } else {
           let literal = '';
           while (i < length) {
-            if (pattern[i] === '\\' && i < length - 1) {
-              const next = pattern[i + 1];
-              if (ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.has(next)) {
-                i += 1;
-                literal += pattern[i];
-                i += 1;
-              } else {
-                literal += pattern.slice(i, i + 2);
-                i += 2;
+            if (pattern[i] === '\\') {
+              if (/^[dwsDWS]$/.test(pattern.slice(i + 1, i + 2))) {
+                break;
               }
+              const [atom, n] = regexEscape(pattern, i, false);
+              // a quantifier applies to the escaped character only
+              if (literal !== '' && /^[*+?{]$/.test(pattern.slice(i + n, i + n + 1))) {
+                break;
+              }
+              literal += atom;
+              i += n;
             } else if (pattern[i] === '"') {
               literal += '\\"';
               i += 1;
