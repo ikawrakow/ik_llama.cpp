@@ -243,6 +243,7 @@ void autoparser::analyze_template(const common_chat_template & tmpl) {
     LOG_DBG("arg_name_suffix: '%s'\n", tools.arguments.name_suffix.c_str());
     LOG_DBG("arg_value_prefix: '%s'\n", tools.arguments.value_prefix.c_str());
     LOG_DBG("arg_value_suffix: '%s'\n", tools.arguments.value_suffix.c_str());
+    LOG_DBG("arg_value_end_space: '%s'\n", tools.arguments.value_end_space.c_str());
     LOG_DBG("name_field: '%s'\n", tools.format.name_field.c_str());
     LOG_DBG("args_field: '%s'\n", tools.format.args_field.c_str());
     LOG_DBG("id_field: '%s'\n", tools.format.id_field.c_str());
@@ -1187,9 +1188,10 @@ void analyze_tools::extract_argument_value_markers() {
                 value_suffix = value_suffix.substr(0, end_marker_pos);
             }
         }
-        value_suffix = trim_leading_whitespace(value_suffix);
-        if (!value_suffix.empty()) {
-            arguments.value_suffix = value_suffix;
+        auto trimmed_suffix = trim_leading_whitespace(value_suffix);
+        if (!trimmed_suffix.empty()) {
+            arguments.value_end_space = value_suffix.substr(0, value_suffix.size() - trimmed_suffix.size());
+            arguments.value_suffix    = trimmed_suffix;
         }
     }
 }

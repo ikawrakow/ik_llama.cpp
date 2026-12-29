@@ -44,7 +44,7 @@ class common_chat_peg_gemma4_mapper : public common_chat_peg_mapper {
 
 class common_chat_peg_minimax_m3_mapper : public common_chat_peg_mapper {
   public:
-    common_chat_peg_minimax_m3_mapper(common_chat_msg & msg) : common_chat_peg_mapper(msg) {}
+    common_chat_peg_minimax_m3_mapper(common_chat_msg & msg) : common_chat_peg_mapper(msg, /* trim_string_values = */ false) {}
     virtual void from_ast(const common_peg_ast_arena & arena, const common_peg_parse_result & result);
 };
 
