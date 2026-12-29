@@ -266,30 +266,43 @@ const NON_LITERAL_SET = new Set('|.()[]{}*+?');
 const SHORTHAND_CHARS = {d: '0-9', w: 'a-zA-Z0-9_', s: ' '};
 // characters that cannot appear unescaped in a JSON string
 const NON_JSON_CHARS = '"\\\\\\x7F\\x00-\\x1F';
-const CONTROL_ESCAPES = {t: '\\t', n: '\\n', r: '\\r', f: '\\x0C', v: '\\x0B'};
+const CONTROL_ESCAPES = {t: ['\t', '\\t'], n: ['\n', '\\n'], r: ['\r', '\\r'], f: ['\f', '\\x0C'], v: ['\v', '\\x0B']};
+
+// GBNF literal for the JSON escape of a control character, e.g. a backslash and `n` for a newline
+const formatControlChar = c => '\\' + JSON.stringify(c).slice(1, -1);
 
 // Returns the GBNF form of the escape at pattern[i] and its length in the pattern.
-function regexEscape(pattern, i, inClass) {
+function regexEscape(pattern, i, inClass, negated) {
   const c = pattern.slice(i + 1, i + 2);
+  let atom, char = c, n = 2;
   if (Object.hasOwn(CONTROL_ESCAPES, c)) {
-    return [CONTROL_ESCAPES[c], 2];
-  }
-  if (c === 'x' || c === 'u') {
-    const n = c === 'x' ? 2 : 4;
-    const digits = pattern.slice(i + 2, i + 2 + n);
-    if (digits.length === n && /^[0-9a-fA-F]+$/.test(digits)) {
-      return [pattern.slice(i, i + 2 + n), 2 + n];
+    [char, atom] = CONTROL_ESCAPES[c];
+  } else if (c === 'x' || c === 'u') {
+    n = 2 + (c === 'x' ? 2 : 4);
+    const digits = pattern.slice(i + 2, i + n);
+    if (digits.length === n - 2 && /^[0-9a-fA-F]+$/.test(digits)) {
+      [char, atom] = [String.fromCharCode(parseInt(digits, 16)), pattern.slice(i, i + n)];
     }
   } else if (/^[\x00-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]$/.test(c)) {
     if (c === '"' || c === '\\' || (inClass && (c === '[' || c === ']'))) {
-      return ['\\' + c, 2];
+      atom = '\\' + c;
+    } else if (inClass && (c === '-' || c === '^')) {
+      atom = '\\x' + c.charCodeAt(0).toString(16).toUpperCase();
+    } else {
+      atom = c;
     }
-    if (inClass && (c === '-' || c === '^')) {
-      return ['\\x' + c.charCodeAt(0).toString(16).toUpperCase(), 2];
-    }
-    return [c, 2];
   }
-  throw new Error(`Unsupported escape "\\${c}" in /${pattern}/`);
+  if (atom === undefined) {
+    throw new Error(`Unsupported escape "\\${c}" in /${pattern}/`);
+  }
+  // a control character cannot appear raw in a JSON string
+  if (!inClass && char < ' ') {
+    return [formatControlChar(char), n];
+  }
+  if (inClass && !negated && char >= '\t' && char <= '\r') {
+    throw new Error(`Unsupported control character in a character class in /${pattern}/`);
+  }
+  return [atom, n];
 }
 
 export class SchemaConverter {
@@ -482,12 +495,15 @@ export class SchemaConverter {
             if (pattern[i] === '\\') {
               hasEscape = true;
               afterShorthand = /^[dws]$/.test(pattern.slice(i + 1, i + 2));
-              const [atom, n] = afterShorthand ? [SHORTHAND_CHARS[pattern[i + 1]], 2] : regexEscape(pattern, i, true);
+              const [atom, n] = afterShorthand ? [SHORTHAND_CHARS[pattern[i + 1]], 2] : regexEscape(pattern, i, true, negated);
               squareBrackets += atom;
               i += n;
             } else {
               // a '-' next to a shorthand is a literal, not a range
               const nextShorthand = /^\\[dws]$/.test(pattern.slice(i + 1, i + 3));
+              if (pattern[i] >= '\t' && pattern[i] <= '\r' && !negated) {
+                throw new Error(`Unsupported control character in a character class in /${pattern}/`);
+              }
               squareBrackets += pattern[i] === '-' && (afterShorthand || nextShorthand) ? '\\x2D' : pattern[i];
               afterShorthand = false;
               i += 1;
@@ -556,7 +572,7 @@ export class SchemaConverter {
               if (/^[dwsDWS]$/.test(pattern.slice(i + 1, i + 2))) {
                 break;
               }
-              const [atom, n] = regexEscape(pattern, i, false);
+              const [atom, n] = regexEscape(pattern, i, false, false);
               // a quantifier applies to the escaped character only
               if (literal !== '' && /^[*+?{]$/.test(pattern.slice(i + n, i + n + 1))) {
                 break;
@@ -568,7 +584,7 @@ export class SchemaConverter {
               i += 1;
             } else if (!NON_LITERAL_SET.has(pattern[i]) &&
                 (i === length - 1 || literal === '' || pattern[i + 1] === '.' || !NON_LITERAL_SET.has(pattern[i+1]))) {
-              literal += pattern[i];
+              literal += pattern[i] < ' ' ? formatControlChar(pattern[i]) : pattern[i];
               i += 1;
             } else {
               break;
