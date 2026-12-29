@@ -4027,7 +4027,7 @@ inline static __m512 ggml_v_tanh(__m512 x) {
 
 inline static __m512 ggml_v_softcap(__m512 x, __m512 s_before, __m512 s_after) {
     const __m512 one = _mm512_set1_ps(1.0f);
-    const __m512 exp_two_x = ggml_v_expf(_mm512_mul_ps(x, s_before));
+    const __m512 exp_two_x = ggml_v_expf(_mm512_min_ps(_mm512_set1_ps(30.f), _mm512_mul_ps(x, s_before)));
     const __m512 th = _mm512_div_ps(_mm512_sub_ps(exp_two_x, one), _mm512_add_ps(exp_two_x, one));
     return _mm512_mul_ps(th, s_after);
 }
