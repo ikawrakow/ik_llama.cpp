@@ -265,95 +265,17 @@ void IQ1BNQuantizer::quantize_one_row_2bn(const float * src, block_iq2_bn * y, i
     }
 }
 
-static inline int num_rows([[maybe_unused]] ggml_type type) {
-#ifdef HAVE_FANCY_SIMD
-    switch (type) {
-        case GGML_TYPE_Q2_K_R4:
-        case GGML_TYPE_Q3_K_R4:
-        case GGML_TYPE_Q6_K_R4:
-        case GGML_TYPE_IQ2_K_R4:
-        case GGML_TYPE_IQ3_K_R4:
-        case GGML_TYPE_IQ4_K_R4:
-        case GGML_TYPE_IQ5_K_R4:
-        case GGML_TYPE_IQ4_KS_R4:
-        case GGML_TYPE_IQ5_KS_R4:
-        case GGML_TYPE_IQ2_XXS_R4:
-        case GGML_TYPE_IQ2_XS_R4:
-        case GGML_TYPE_IQ2_S_R4:
-        case GGML_TYPE_IQ3_XXS_R4:
-        case GGML_TYPE_IQ1_S_R4:
-        case GGML_TYPE_IQ1_M_R4:
-        case GGML_TYPE_IQ3_S_R4: return 4;
-        case GGML_TYPE_IQ4_NL_R4:
-        case GGML_TYPE_Q5_0_R4:
-        case GGML_TYPE_Q6_0_R4:
-        case GGML_TYPE_IQ2_BN_R4:
-        case GGML_TYPE_IQ4_XS_R8:
-        case GGML_TYPE_Q4_K_R4:
-        case GGML_TYPE_Q5_K_R4:
-        case GGML_TYPE_Q8_KV:
-        case GGML_TYPE_Q8_KV_R8:
-        case GGML_TYPE_Q8_K_R8:
-        case GGML_TYPE_Q2_0_R8: return 8;
-        case GGML_TYPE_Q4_0_R8:
-        case GGML_TYPE_Q8_0_R8:
-        case GGML_TYPE_Q8_1:
-        case GGML_TYPE_Q8_K_R16:
-        case GGML_TYPE_BF16_R16: return 16;
-        default: return 1;
-    }
-#else
-    switch (type) {
-        case GGML_TYPE_Q2_K_R4:
-        case GGML_TYPE_Q3_K_R4:
-        case GGML_TYPE_Q4_K_R4:
-        case GGML_TYPE_Q5_K_R4:
-        case GGML_TYPE_Q6_K_R4:
-        case GGML_TYPE_Q5_0_R4:
-        case GGML_TYPE_Q6_0_R4:
-        case GGML_TYPE_IQ4_NL_R4:
-        case GGML_TYPE_IQ2_K_R4:
-        case GGML_TYPE_IQ3_K_R4:
-        case GGML_TYPE_IQ4_K_R4:
-        case GGML_TYPE_IQ5_K_R4:
-        case GGML_TYPE_IQ4_KS_R4:
-        case GGML_TYPE_IQ5_KS_R4:
-        case GGML_TYPE_IQ2_XXS_R4:
-        case GGML_TYPE_IQ2_XS_R4:
-        case GGML_TYPE_IQ2_S_R4:
-        case GGML_TYPE_IQ3_XXS_R4:
-        case GGML_TYPE_IQ3_S_R4:
-        case GGML_TYPE_IQ1_S_R4:
-        case GGML_TYPE_IQ1_M_R4:
-        case GGML_TYPE_IQ2_BN_R4: return 4;
-        case GGML_TYPE_IQ4_XS_R8:
-        case GGML_TYPE_Q4_0_R8:
-        case GGML_TYPE_Q8_0_R8:
-        case GGML_TYPE_Q8_KV:
-        case GGML_TYPE_Q8_KV_R8:
-        case GGML_TYPE_Q8_1:
-        case GGML_TYPE_Q8_K_R8:
-        case GGML_TYPE_Q2_0_R8: return 8;
-        case GGML_TYPE_Q8_K_R16:
-        case GGML_TYPE_BF16_R16: return 16;
-        default: return 1;
-    }
-#endif
-}
-
-
 }
 
 void iqk_quantize_any(int from_type, int to_type,
                       int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
                       uint64_t nb0, uint64_t nb1, uint64_t nb2, uint64_t nb3,
                       const void * x, void * y, void * work_buffer,
-                      to_float_t to_float, from_float_t from_float, int ith, int nth) {
+                      to_float_t to_float, from_float_t from_float, int n_interleaved, int ith, int nth) {
     auto type_x = ggml_type(from_type);
     GGML_ASSERT(ggml_type_size(type_x) == nb0);
     auto type_y = ggml_type(to_type);
     auto row_size_y = ggml_row_size(type_y, ne0);
-    auto n_interleaved = num_rows(type_y);
     GGML_ASSERT(ne1 % n_interleaved == 0);
     int64_t ne1i  = ne1/n_interleaved;
     int64_t nrows = ne1i*ne2*ne3;

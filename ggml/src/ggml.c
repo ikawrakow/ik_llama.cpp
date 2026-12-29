@@ -19730,7 +19730,7 @@ static int ggml_compute_forward_mul_mat(
                 GGML_ASSERT(params->wsize >= ne13*nbw3 + nth*ne10*sizeof(float));
             }
             iqk_quantize_any(src1->type, vec_dot_type, ne10, ne11, ne12, ne13, nb10, nb11, nb12, nb13,
-                    src1->data, wdata, work_buffer, type_traits[src1->type].to_float, from_float, ith, nth);
+                    src1->data, wdata, work_buffer, type_traits[src1->type].to_float, from_float, 1, ith, nth);
         }
 #endif
         if (!done) {

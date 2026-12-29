@@ -414,7 +414,7 @@ void iqk_quantize_any(int from_type, int to_type,
                       int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
                       uint64_t nb0, uint64_t nb1, uint64_t nb2, uint64_t nb3,
                       const void * GGML_RESTRICT x, void * GGML_RESTRICT y, void * work_buffer,
-                      to_float_t to_float, from_float_t from_float, int ith, int nth);
+                      to_float_t to_float, from_float_t from_float, int n_interleaved, int ith, int nth);
 
 bool iqk_validate_tensor(const struct ggml_tensor * src);
 

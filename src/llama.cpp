@@ -3613,7 +3613,7 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
         iqk_quantize_any(int(t->type), int(new_type),
                 t->ne[0], t->ne[1], t->ne[2], t->ne[3],
                 t->nb[0], t->nb[1], t->nb[2], t->nb[3],
-                tensor_data, new_data, work.data(), tt_orig.to_float, tt_new.from_float, ith, nthread);
+                tensor_data, new_data, work.data(), tt_orig.to_float, tt_new.from_float, n_interleaved, ith, nthread);
     };
     std::vector<std::thread> workers(nthread-1);
     for (int it = 0; it < nthread-1; ++it) workers[it] = std::thread(compute, it);
