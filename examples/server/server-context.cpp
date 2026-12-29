@@ -1595,14 +1595,8 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     {
         auto it = data.find("chat_format");
         if (it != data.end()) {
-            if (!it->is_number_integer()) {
-                throw std::runtime_error("Error: chat_format must be an integer");
-            }
-            const int64_t format = it->get<int64_t>();
-            if (format < 0 || format >= COMMON_CHAT_FORMAT_COUNT) {
-                throw std::runtime_error("Error: chat_format out of range: " + std::to_string(format));
-            }
-            slot.params.chat_parser_params.format = static_cast<common_chat_format>(format);
+            // type and range checked by server_validate_completion_params()
+            slot.params.chat_parser_params.format = static_cast<common_chat_format>(it->get<int>());
             LLAMA_LOG_DEBUG("Chat format: %s\n", common_chat_format_name(slot.params.chat_parser_params.format));
         }
         else {
@@ -3521,9 +3515,11 @@ void server_context::process_single_task(server_task&& task) {
             // prompt has been applied: do it here as well, before the state changes
             if (!slot->embedding && !slot->infill && slot->ga_n == 1 && !params_base.ctx_shift &&
                     (int) slot->prompt_tokens.size() >= slot->n_ctx) {
-                send_error(task,
+                // the slot overload reports n_prompt_tokens and n_ctx, as update_slots() does
+                slot->n_prompt_tokens = slot->prompt_tokens.size();
+                send_error(*slot,
                         string_format("request (%d tokens) exceeds the available context size (%d tokens), try increasing it",
-                            (int) slot->prompt_tokens.size(), slot->n_ctx),
+                            slot->n_prompt_tokens, slot->n_ctx),
                         ERROR_TYPE_EXCEED_CONTEXT_SIZE);
                 slot->release();
                 break;

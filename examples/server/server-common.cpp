@@ -1039,13 +1039,12 @@ void server_validate_completion_params(json & data) {
 
     for (const char * key : { "repeat_last_n", "dry_penalty_last_n" }) {
         if (const json * v = field(key)) {
-            if (!v->is_number_integer()) {
-                fail(std::string("\"") + key + "\" must be an integer");
+            // any JSON number, like the other sampling fields: 32.0 is read as 32
+            if (!v->is_number()) {
+                fail(std::string("\"") + key + "\" must be a number");
             }
-            // an unsigned value above INT64_MAX would wrap in get<int64_t>()
-            const bool too_big = v->is_number_unsigned() && v->get<uint64_t>() > (uint64_t) INT32_MAX;
-            const int64_t n = too_big ? 0 : v->get<int64_t>();
-            if (too_big || n < -1 || n > INT32_MAX) {
+            const double n = v->get<double>();
+            if (n < -1 || n > INT32_MAX) {
                 fail(std::string("\"") + key + "\" must be >= -1 (-1 = context size, 0 = disabled)");
             }
         }
