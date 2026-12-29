@@ -691,6 +691,7 @@ static inline uint64_t model_state_hash(const llama_context & lctx) {
     mix(lctx.dsv4.raw.write_src_idxs.size());
     mix(lctx.dsv4.raw.write_dst_idxs.size());
     mix(lctx.dsv4.raw.read_dst_idxs.size());
+    mix(lctx.dsv4.raw.plain_view_ok ? 1u : 0u);
     // graphs of per-step checkpointed batches keep the per-token compressor state rows (llama_dsv4_spec_ckpt_capture_rows)
     mix(llama_dsv4_per_step_capture_active(lctx, { LLAMA_CHECKPOINT_SPEC, 0, 0 }) ? 1 : 0);
     //mix(lctx.dsv4.lid_plan.n_kv > lctx.model.hparams.indexer_top_k);
@@ -1372,6 +1373,9 @@ static bool llama_kv_cache_init(
         if (!llama_model_is_gemma4_mtp_assistant(&model)) {
             LLAMA_LOG_WARN("%s: --swa-compress is not implemented for this model; ignoring\n", __func__);
         }
+    } else if (cparams.swa_compress && cparams.n_seq_max > 1) {
+        LLAMA_LOG_WARN("%s: --swa-compress is single-sequence only; disabling compaction for n_seq_max = %u\n",
+                __func__, cparams.n_seq_max);
     } else if (cparams.swa_compress) {
         std::vector<uint32_t> plan((size_t) hparams.n_layer, kv_size);
         bool any = false;
@@ -8867,40 +8871,98 @@ static int llama_decode_internal(
             }
 
             if (can_check) {
-                const llama_seq_id run_seq_id = batch_all.seq_id[cur_token][0];
-                uint32_t run_len = 1;
-                bool all_same   = true;
-                bool all_unique = true;
-                std::unordered_set<llama_seq_id> seen_ids;
-                seen_ids.reserve(n_tokens);
-                seen_ids.insert(run_seq_id);
+                if (llm_arch_is_dsv4(model.arch)) {
+                    // The DSV4 graph handles a single sequence run, or a chunk of
+                    // contiguous runs of equal length, one sequence each, with
+                    // ascending consecutive seq ids. Anything else is cut at the
+                    // end of its first run so the next ubatch is checked again.
+                    auto same_owner = [&](uint32_t a, uint32_t b) {
+                        if (batch_all.n_seq_id[a] != batch_all.n_seq_id[b]) {
+                            return false;
+                        }
+                        for (int32_t j = 0; j < batch_all.n_seq_id[a]; ++j) {
+                            if (batch_all.seq_id[a][j] != batch_all.seq_id[b][j]) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
 
-                while (run_len < n_tokens && batch_all.seq_id[cur_token + run_len][0] == run_seq_id) {
-                    ++run_len;
-                }
-
-                // The builder accepts a chunk when every token shares one sequence,
-                // or when every token carries a distinct one. Token generation with
-                // several slots is the second shape: one token per sequence, ids all
-                // unique, so it must be left alone. Only a chunk with repeated ids
-                // that is not a single run needs cutting.
-                for (uint32_t i = 1; i < n_tokens; ++i) {
-                    const llama_seq_id s = batch_all.seq_id[cur_token + i][0];
-                    if (s != run_seq_id) {
-                        all_same = false;
+                    uint32_t run_len = 1;
+                    while (run_len < n_tokens && same_owner(cur_token, cur_token + run_len)) {
+                        ++run_len;
                     }
-                    if (!seen_ids.insert(s).second) {
-                        all_unique = false;
-                    }
-                }
 
-                if (!all_same && !all_unique && run_len < n_tokens) {
-                    n_tokens = model.arch == LLM_ARCH_QWEN4EXP ? run_len : 1;
-                    if (n_tokens == 1) {
-                        // alternating singleton sequences, nothing to group
-                        if (!warned_hybrid_mixed_repeat) {
-                            LLAMA_LOG_WARN("%s: hybrid model batch interleaves sequence ids; falling back to single-token chunking\n", __func__);
-                            warned_hybrid_mixed_repeat = true;
+                    bool uniform_runs = true;
+                    uint32_t common_len = 0;
+                    llama_seq_id prev_seq = -1;
+                    uint32_t n_runs = 0;
+                    for (uint32_t p = 0; p < n_tokens; ) {
+                        const uint32_t idx = cur_token + p;
+                        if (batch_all.n_seq_id[idx] != 1 || batch_all.seq_id[idx] == nullptr) {
+                            uniform_runs = false;
+                            break;
+                        }
+                        const llama_seq_id seq = batch_all.seq_id[idx][0];
+                        uint32_t len = 1;
+                        while (p + len < n_tokens) {
+                            const uint32_t next = cur_token + p + len;
+                            if (batch_all.n_seq_id[next] != 1 || batch_all.seq_id[next] == nullptr ||
+                                    batch_all.seq_id[next][0] != seq) {
+                                break;
+                            }
+                            ++len;
+                        }
+                        if (n_runs == 0) {
+                            common_len = len;
+                        } else if (len != common_len || seq != prev_seq + 1) {
+                            uniform_runs = false;
+                            break;
+                        }
+                        prev_seq = seq;
+                        ++n_runs;
+                        p += len;
+                    }
+
+                    if (!uniform_runs && run_len < n_tokens) {
+                        n_tokens = run_len;
+                    }
+                } else {
+                    const llama_seq_id run_seq_id = batch_all.seq_id[cur_token][0];
+                    uint32_t run_len = 1;
+                    bool all_same   = true;
+                    bool all_unique = true;
+                    std::unordered_set<llama_seq_id> seen_ids;
+                    seen_ids.reserve(n_tokens);
+                    seen_ids.insert(run_seq_id);
+
+                    while (run_len < n_tokens && batch_all.seq_id[cur_token + run_len][0] == run_seq_id) {
+                        ++run_len;
+                    }
+
+                    // The builder accepts a chunk when every token shares one sequence,
+                    // or when every token carries a distinct one. Token generation with
+                    // several slots is the second shape: one token per sequence, ids all
+                    // unique, so it must be left alone. Only a chunk with repeated ids
+                    // that is not a single run needs cutting.
+                    for (uint32_t i = 1; i < n_tokens; ++i) {
+                        const llama_seq_id s = batch_all.seq_id[cur_token + i][0];
+                        if (s != run_seq_id) {
+                            all_same = false;
+                        }
+                        if (!seen_ids.insert(s).second) {
+                            all_unique = false;
+                        }
+                    }
+
+                    if (!all_same && !all_unique && run_len < n_tokens) {
+                        n_tokens = model.arch == LLM_ARCH_QWEN4EXP ? run_len : 1;
+                        if (n_tokens == 1) {
+                            // alternating singleton sequences, nothing to group
+                            if (!warned_hybrid_mixed_repeat) {
+                                LLAMA_LOG_WARN("%s: hybrid model batch interleaves sequence ids; falling back to single-token chunking\n", __func__);
+                                warned_hybrid_mixed_repeat = true;
+                            }
                         }
                     }
                 }
@@ -13730,6 +13792,8 @@ struct llama_data_read {
     virtual size_t get_size_read() = 0;
     virtual ~llama_data_read() = default;
 
+    std::vector<llama_pos> partial_keep_positions;
+
     void read_string(std::string & str) {
         uint32_t str_size;
         read_to(&str_size, sizeof(str_size));
@@ -13826,6 +13890,7 @@ struct llama_data_read {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
         }
+        partial_keep_positions.clear();
         std::vector<llama_pos> saved(cell_count);
         for (uint32_t i = 0; i < cell_count; ++i) {
             uint32_t n_seq_id;
@@ -13836,6 +13901,7 @@ struct llama_data_read {
                 return false;
             }
         }
+        partial_keep_positions = saved;
         if (cell_count == 0) {
             llama_kv_cache_seq_rm(kv_self, dest_seq_id, -1, -1);
             return true;
@@ -14676,8 +14742,31 @@ struct llama_data_read {
             }
 
             if (dsv4_ver == DSV4_STATE_VER || dsv4_ver == DSV4_STATE_VER_SHARED) {
+                const bool kept_cells = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 &&
+                        seq_id != -1 && partial_keep_positions.size() == cell_count;
+                std::unordered_map<llama_pos, uint32_t> pos_to_cell;
+                if (kept_cells) {
+                    for (uint32_t c = 0; c < kv_self.size; ++c) {
+                        const llama_kv_cell & cell = kv_self.cells[c];
+                        if (cell.pos >= 0 && cell.has_seq_id(seq_id)) {
+                            pos_to_cell[cell.pos] = c;
+                        }
+                    }
+                }
                 for (uint32_t i = 0; i < cell_count; ++i) {
-                    read_to(&kv_self.cells[kv_self.head + i].tok, sizeof(llama_token));
+                    llama_token tok;
+                    read_to(&tok, sizeof(tok));
+                    if (kept_cells) {
+                        const auto it = pos_to_cell.find(partial_keep_positions[i]);
+                        if (it == pos_to_cell.end()) {
+                            LLAMA_LOG_ERROR("%s: DSV4 partial restore missing cell for position %d\n",
+                                    __func__, partial_keep_positions[i]);
+                            return false;
+                        }
+                        kv_self.cells[it->second].tok = tok;
+                    } else {
+                        kv_self.cells[kv_self.head + i].tok = tok;
+                    }
                 }
             }
         }
@@ -14780,7 +14869,9 @@ struct llama_data_read {
         }
 
         // scalars before rows: they set the placement offset, and seq_rm inside meta resets head_swa
-        const bool partial_keep = ctx->model.arch == LLM_ARCH_QWEN4EXP && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 && seq_id != -1 && !compact_blob;
+        partial_keep_positions.clear();
+        const bool partial_keep = (ctx->model.arch == LLM_ARCH_QWEN4EXP || llm_arch_is_dsv4(ctx->model.arch)) &&
+                (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 && seq_id != -1 && !compact_blob;
         bool res = partial_keep ? read_kv_cache_meta_partial_keep(ctx, cell_count, seq_id)
                                 : read_kv_cache_meta(ctx, cell_count, seq_id);
         if (res && compact_blob) {
