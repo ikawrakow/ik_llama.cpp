@@ -1792,17 +1792,72 @@ template <typename Dequantizer> void set_functions(std::array<mul_mat_t, IQK_MAX
 #endif
 }
 
+#ifndef HAVE_VNNI256
+template <int n_cols>
+static inline void q8_k_r8_y128_avx2(
+        const int8_t * __restrict__ xqs,
+        const block_q8_K * const * __restrict__ yb,
+        int ibl,
+        __m256i * __restrict__ isum_out) {
+    const __m256i m1 = _mm256_set1_epi16(1);
+    __m256i isum[n_cols];
+    const __m128i * yq[n_cols];
+    for (int iy = 0; iy < n_cols; ++iy) {
+        isum[iy] = _mm256_setzero_si256();
+        yq[iy] = (const __m128i *)yb[iy][ibl].qs;
+    }
+    for (int ib = 0; ib < QK_K/16; ++ib) {
+        const __m256i q0 = _mm256_loadu_si256((const __m256i *)xqs + 4*ib + 0);
+        const __m256i q1 = _mm256_loadu_si256((const __m256i *)xqs + 4*ib + 1);
+        const __m256i q2 = _mm256_loadu_si256((const __m256i *)xqs + 4*ib + 2);
+        const __m256i q3 = _mm256_loadu_si256((const __m256i *)xqs + 4*ib + 3);
+        const __m256i s0 = _mm256_sign_epi8(q0, q0);
+        const __m256i s1 = _mm256_sign_epi8(q1, q1);
+        const __m256i s2 = _mm256_sign_epi8(q2, q2);
+        const __m256i s3 = _mm256_sign_epi8(q3, q3);
+        for (int iy = 0; iy < n_cols; ++iy) {
+            const __m128i y128 = _mm_loadu_si128(yq[iy] + ib);
+            const __m256i y = MM256_SET1_M128I(y128);
+            const __m256i p0 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(s0, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0x00), q0)));
+            const __m256i p1 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(s1, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0x55), q1)));
+            const __m256i p2 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(s2, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0xaa), q2)));
+            const __m256i p3 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(s3, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0xff), q3)));
+            isum[iy] = _mm256_add_epi32(isum[iy], _mm256_add_epi32(_mm256_add_epi32(p0, p1), _mm256_add_epi32(p2, p3)));
+        }
+    }
+    for (int iy = 0; iy < n_cols; ++iy) isum_out[iy] = isum[iy];
+}
+#endif
 // The HAVE_FANCY_SIMD should only be #if defined(__AVX512_VNNI__ && defined(__AVX512VL__)
 template <int nrc_y>
 static void mul_mat_q8_k_r8_q8_k(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     GGML_ASSERT(nrc_x%8 == 0);
     Q8<nrc_y, block_q8_K> q8(info);
-#ifndef HAVE_VNNI256
-    auto m1 = _mm256_set1_epi16(1);
-#endif
     int nbl = n / QK_K;
     __m256  acc[nrc_y] = {};
     __m256i isum[nrc_y] = {};
+#ifndef HAVE_VNNI256
+    for (int ix = 0; ix < nrc_x; ix += 8) {
+        const block_q8_k_r8 * iq8 = (const block_q8_k_r8 *)((const char *)vx + (ix+0)*bx);
+        for (int ibl = 0; ibl < nbl; ++ibl) { // Block of 256
+            auto d4 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)iq8[ibl].d));
+            if constexpr (nrc_y <= 4) {
+                q8_k_r8_y128_avx2<nrc_y>(iq8[ibl].qs, q8.y, ibl, isum);
+            } else {
+                q8_k_r8_y128_avx2<4>(iq8[ibl].qs, q8.y, ibl, isum);
+                q8_k_r8_y128_avx2<nrc_y - 4>(iq8[ibl].qs, q8.y + 4, ibl, isum + 4);
+            }
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                auto d4y = _mm256_mul_ps(d4, _mm256_set1_ps(q8.scale(iy, ibl)));
+                acc[iy] = _mm256_fmadd_ps(d4y, _mm256_cvtepi32_ps(isum[iy]), acc[iy]);
+            }
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            info.store(ix, iy, acc[iy]);
+            acc[iy] = _mm256_setzero_ps();
+        }
+    }
+#else
     __m256i qx[4];
     for (int ix = 0; ix < nrc_x; ix += 8) {
         const block_q8_k_r8 * iq8 = (const block_q8_k_r8 *)((const char *)vx + (ix+0)*bx);
@@ -1820,19 +1875,10 @@ static void mul_mat_q8_k_r8_q8_k(int n, const void * vx, size_t bx, const DataIn
                 for (int iy = 0; iy < nrc_y; ++iy) {
                     auto y128 = _mm_loadu_si128((const __m128i*)q8.y[iy][ibl].qs+ib);
                     auto y = MM256_SET1_M128I(y128);
-#ifdef HAVE_VNNI256
                     isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s0, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0x00), qx[0]));
                     isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s1, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0x55), qx[1]));
                     isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s2, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0xaa), qx[2]));
                     isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s3, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0xff), qx[3]));
-#else
-                    auto sumi1 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(s0, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0x00), qx[0])));
-                    auto sumi2 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(s1, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0x55), qx[1])));
-                    auto sumi3 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(s2, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0xaa), qx[2])));
-                    auto sumi4 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(s3, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0xff), qx[3])));
-                    isum[iy] = _mm256_add_epi32(isum[iy], _mm256_add_epi32(sumi1, sumi2));
-                    isum[iy] = _mm256_add_epi32(isum[iy], _mm256_add_epi32(sumi3, sumi4));
-#endif
                 }
             }
             for (int iy = 0; iy < nrc_y; ++iy) {
@@ -1846,8 +1892,8 @@ static void mul_mat_q8_k_r8_q8_k(int n, const void * vx, size_t bx, const DataIn
             acc[iy] = _mm256_setzero_ps();
         }
     }
+#endif
 }
-
 #ifdef HAVE_FANCY_SIMD
 #ifndef GGML_CPU_INTEL_CLIENT
   #ifdef __GNUC__
