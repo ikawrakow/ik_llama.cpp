@@ -137,7 +137,8 @@ static T json_value(const json& body, const std::string& key, const T& default_v
         catch (NLOHMANN_JSON_NAMESPACE::detail::type_error const& err) {
             std::stringstream ss;
             ss << "Wrong type supplied for parameter '" << key << "'. Expected '" << json(default_value).type_name() << "', using default value: " << err.what();
-            LOG_WARNING(ss.str().c_str(), body);
+            LOG_WARNING(ss.str().c_str(), {{"parameter", key}});
+            LOG_VERBOSE(ss.str().c_str(), body);
             return default_value;
         }
     }
