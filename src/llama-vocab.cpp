@@ -1862,6 +1862,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 // Kimi-K2 doesn't need merges, skip
                 LLAMA_LOG_INFO("%s: Kimi-K2 tokenizer detected, skipping BPE merges\n", __func__);
             } else {
+                if (gguf_get_arr_type(ctx, merges_keyidx) != GGUF_TYPE_STRING) {
+                    throw std::runtime_error("tokenizer merges are not an array of strings\n");
+                }
                 const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
                 for (int i = 0; i < n_merges; i++) {
                     const std::string word = gguf_get_arr_str(ctx, merges_keyidx, i);
@@ -1947,6 +1950,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 throw std::runtime_error("cannot find tokenizer merges in model file\n");
             }
             {
+                if (gguf_get_arr_type(ctx, merges_keyidx) != GGUF_TYPE_STRING) {
+                    throw std::runtime_error("tokenizer merges are not an array of strings\n");
+                }
                 const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
                 for (int i = 0; i < n_merges; i++) {
                     const std::string word = gguf_get_arr_str(ctx, merges_keyidx, i);
@@ -2283,6 +2289,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         throw std::runtime_error("cannot find tokenizer vocab in model file\n");
     }
 
+    if (gguf_get_arr_type(ctx, token_idx) != GGUF_TYPE_STRING) {
+        throw std::runtime_error("tokenizer vocab is not an array of strings\n");
+    }
+
     const uint32_t n_tokens = gguf_get_arr_n(ctx, token_idx);
 
     const float * scores = nullptr;
@@ -2295,8 +2305,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         }
         if (gguf_get_arr_type(ctx, score_idx) == GGUF_TYPE_INT32) {
             scores_i32 = (const int32_t *) gguf_get_arr_data(ctx, score_idx);
-        } else {
+        } else if (gguf_get_arr_type(ctx, score_idx) == GGUF_TYPE_FLOAT32) {
             scores = (const float *) gguf_get_arr_data(ctx, score_idx);
+        } else {
+            throw std::runtime_error("tokenizer scores are not an array of float32 or int32\n");
         }
     }
 
@@ -2306,6 +2318,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         const uint32_t n_toktypes = gguf_get_arr_n(ctx, toktype_idx);
         if (n_toktypes < n_tokens) {
             throw std::runtime_error("Index out of array bounds for toktypes (" + std::to_string(n_toktypes) + " < " + std::to_string(n_tokens) + ")\n");
+        }
+        if (gguf_get_arr_type(ctx, toktype_idx) != GGUF_TYPE_INT32 && gguf_get_arr_type(ctx, toktype_idx) != GGUF_TYPE_UINT32) {
+            throw std::runtime_error("tokenizer token types are not an array of int32 or uint32\n");
         }
         toktypes = (const int * ) gguf_get_arr_data(ctx, toktype_idx);
     }
@@ -2727,7 +2742,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
 
             LLAMA_LOG_INFO("%s: printing all EOG tokens:\n", __func__);
             for (auto tid : special_eog_ids) {
-                auto & text = id_to_token[tid].text;
+                auto & text = id_to_token.at(tid).text;
 
                 LLAMA_LOG_INFO("%s:   - %d ('%s')\n", __func__, tid, text.c_str());
 
