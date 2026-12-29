@@ -86,6 +86,8 @@ llama_dflash_kv_cache_transition llama_plan_dflash_kv_cache_transition_for_ctx(
                 int32_t n_rows);
 
 void llama_reset_dflash_kv_cache_state(struct llama_context * ctx);
+// drop the newest n_drop rows, then the oldest ones until n_keep rows are left
+void llama_trim_dflash_kv_cache(struct llama_context * ctx, int32_t n_drop, int32_t n_keep);
 void llama_set_dflash_visible_cross_ctx(struct llama_context * ctx, int32_t cross_ctx);
 int32_t llama_get_dflash_visible_cross_ctx(const struct llama_context * ctx);
 void llama_set_dflash_dspark(struct llama_context * ctx, bool enabled);
