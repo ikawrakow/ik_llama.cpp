@@ -3410,6 +3410,10 @@ void iqk_convert_qX_1_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int 
     block_q8_1_r8 * y = (block_q8_1_r8 *)vy;
 
     uint32_t block[8];
+    struct Empty {};
+    using Temp = std::conditional_t<std::is_same_v<Block, block_mxfp4>, float[8], Empty>;
+    Temp tmp_d;
+    //[[maybe_unused]] float tmp_d[8];
 
     Dequantizer deq;
 
@@ -3417,14 +3421,26 @@ void iqk_convert_qX_1_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int 
         for (int k = 0; k < 8; ++k) x8[k] = (const Block *)((const char *)vx + (ix + k)*bx);
         for (int i = 0; i < nb; ++i) {
             for (int k = 0; k < 8; ++k) {
-                y[i].d[k+0] = x8[k][i].d;
-                y[i].d[k+8] = x8[k][i].m;
+                if constexpr (std::is_same_v<Block, block_mxfp4>) {
+                    tmp_d[k] = GGML_E8M0_TO_FP32(x8[k][i].e);
+                    //y[i].d[k] = GGML_FP32_TO_FP16(GGML_E8M0_TO_FP32(x8[k][i].e));
+                } else {
+                    y[i].d[k+0] = x8[k][i].d;
+                    y[i].d[k+8] = x8[k][i].m;
+                }
                 _mm256_storeu_si256((__m256i *)block, deq.dequant(x8[k]+i));
                 auto qs = (uint32_t *)y[i].qs;
                 for (int l = 0; l < 4; ++l) {
                     qs[8*l + k +  0] = block[l + 0];
                     qs[8*l + k + 32] = block[l + 4];
                 }
+            }
+            if constexpr (std::is_same_v<Block, block_mxfp4>) {
+                //auto d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)y[i].d));
+                auto d = _mm256_loadu_ps(tmp_d);
+                auto m = _mm256_mul_ps(d, _mm256_set1_ps(-12.0f));
+                _mm_storeu_si128((__m128i *)y[i].d + 0, _mm256_cvtps_ph(d, _MM_FROUND_TO_NEAREST_INT));
+                _mm_storeu_si128((__m128i *)y[i].d + 1, _mm256_cvtps_ph(m, _MM_FROUND_TO_NEAREST_INT));
             }
         }
         y += nb;
@@ -3966,7 +3982,8 @@ bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx
         case GGML_TYPE_Q5_0  : iqk_convert_qX_q80_r8<block_q5_0, Q5_0_Dequantizer>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q6_0  : iqk_convert_qX_q80_r8<block_q6_0, Q6_0_Dequantizer>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_IQ4_NL: iqk_convert_qX_q80_r8<block_iq4_nl, IQ4_NL_DequantizerS>(n, vx, bx, vy, nrc_x); break;
-        case GGML_TYPE_MXFP4 : iqk_convert_qX_q80_r8<block_mxfp4, MXFP40_Dequantizer>(n, vx, bx, vy, nrc_x); break;
+        //case GGML_TYPE_MXFP4 : iqk_convert_qX_q80_r8<block_mxfp4, MXFP40_Dequantizer>(n, vx, bx, vy, nrc_x); break;
+        case GGML_TYPE_MXFP4  : iqk_convert_qX_1_q8_1_r8<block_mxfp4, MXFP4_Dequantizer>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_NVFP4_KS: iqk_convert_nvfp4_ks_q80_rX<8>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q8_0  : iqk_convert_q80_q80_r8(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q4_0_R8: iqk_convert_q40_r8_q80_r8(n, vx, bx, vy, nrc_x); break;
