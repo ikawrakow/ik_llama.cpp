@@ -21,6 +21,7 @@
 #include <cstring>
 #include <cmath>
 #include <unordered_set>
+#include <atomic>
 
 namespace {
 inline uint32_t simple_gcd(uint32_t a, uint32_t b) {
@@ -350,7 +351,8 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                             float         softcap,  // if > 0, a "soft-cap" operation is applied before softmax
                             float       * qkv,      // v*softmax(scale*(k*q))
                             [[maybe_unused]] void * work_buffer_in, [[maybe_unused]] barrier_t barrier, [[maybe_unused]] void * barrier_data,
-                            int ith, int nth, int n_swa, [[maybe_unused]] const ggml_tensor * dst) {
+                            int ith, int nth, int n_swa, [[maybe_unused]] const ggml_tensor * dst,
+                            [[maybe_unused]] void * shared_counter) {
 
     if (type_q != 0 || type_mask != 1 || max_bias > 0) return false;
 
@@ -430,7 +432,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                             int_type_k_in, int_type_v, Dk, Dv,
                             neq1, nkv, stride_q, row_size_k, row_size_v, nkv*sizeof(uint16_t),
                             q, work_k, k == v ? work_k : work_v, work_m, sinks, scale, softcap, qkv,
-                            work_m0 + nkv*nth, barrier, barrier_data, ith, nth, 0, nullptr);
+                            work_m0 + nkv*nth, barrier, barrier_data, ith, nth, 0, nullptr, shared_counter);
             }
             auto work_k = (char *)work_buffer_in + ith*work_size;
 #ifdef GGML_NUMA_SHARD
@@ -900,6 +902,51 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
         return true;
     }
 
+    if (int nchunk = neq2*neq3*((neq1 + 63)/64); nchunk >= 4*nth && shared_counter && nek1 >= 2048) {
+        int neq1_64 = (neq1 + 63)/64;
+        auto the_counter = static_cast<std::atomic<int>*>(shared_counter);
+        if (ith == 0) {
+            the_counter->store(nth);
+        }
+        barrier(barrier_data);
+        auto scan_row = [mask, stride_m, nek1](int j, int & lo, int & hi) {
+            constexpr uint16_t h_inf = 0xfc00;
+            auto row = (const uint16_t *)((const char *)mask + size_t(j)*stride_m);
+            for (int i = 0; i < lo; ++i) if (row[i] != h_inf) { lo = i; break; }
+            int last = std::max(lo, hi);
+            for (int i = nek1; i > last; --i) if (row[i-1] != h_inf) { hi = i; break; }
+        };
+        int ichunk = ith;
+        while (ichunk < nchunk) {
+            int iq3 = ichunk/(neq2*neq1_64);
+            int iq2 = (ichunk - iq3*neq2*neq1_64)/neq1_64;
+            int iq1_first = 64*(ichunk - iq3*neq2*neq1_64 - iq2*neq1_64);
+            int iq1_last  = std::min(iq1_first + 64, neq1);
+            if (iq1_first < iq1_last) {
+                int lo = nek1, hi = 0;
+                scan_row(iq1_first,   lo, hi);
+                scan_row(iq1_last-1,  lo, hi);
+                for (int j = iq1_first+1; j < iq1_last-1; ++j) scan_row(j, lo, hi);
+                lo &= ~31;
+                hi = std::min(nek1, (hi + 31) & ~31);
+                auto rel_bias = bias_for(iq1_first, iq2, 0, false);
+                auto M = mask ? (const void *)((const char *)mask + size_t(iq1_first)*stride_m + lo*sizeof(uint16_t)) : nullptr;
+                auto sinksf = sinks ? (const float *)sinks + iq2 : nullptr;
+                if (!iqk_flash_attn_impl(int_type_k, int_type_v,
+                            Dk, Dv, iq1_last - iq1_first, hi - lo, stride_q, stride_k, stride_v, stride_m, ne1*nb1/sizeof(float),
+                            (const float *)((const char *)q + iq2*nbq2 + iq3*nbq3 + iq1_first*stride_q),
+                            (const void  *)((const char *)k + iq2/rk2*nbk2 + iq3/rk3*nbk3 + lo*stride_k),
+                            (const void  *)((const char *)v + iq2/rv2*nbv2 + iq3/rv3*nbv3 + lo*stride_v),
+                            M, sinksf, 0,
+                            scale, softcap,
+                            (float *)((char *)qkv + (iq3*ne2*ne1 + iq2 + iq1_first*ne1)*nb1), nullptr, nullptr,
+                            &rel_bias)) return false;
+            }
+            ichunk = the_counter->fetch_add(1, std::memory_order_relaxed);
+        }
+        return true;
+    }
+
     // I keep changing my mind what is the best strategy to split the threads when processing
     // multiple heads. This is my current thinking, the commented out code below was the previous.
     int ntg = nth/simple_gcd(neq2*neq3, nth);
@@ -967,7 +1014,8 @@ bool iqk_flash_attn_noalibi([[maybe_unused]] int type_q, [[maybe_unused]] int ty
                             [[maybe_unused]] float         softcap,  // if > 0, a "soft-cap" operation is applied before softmax
                             [[maybe_unused]] float       * qkv,      // v*softmax(scale*(k*q))
                             [[maybe_unused]] void * work_buffer, [[maybe_unused]] barrier_t barrier, [[maybe_unused]] void * barrier_data,
-                            [[maybe_unused]] int ith, [[maybe_unused]] int nth, [[maybe_unused]] int n_swa, [[maybe_unused]] const ggml_tensor * dst) {
+                            [[maybe_unused]] int ith, [[maybe_unused]] int nth, [[maybe_unused]] int n_swa, [[maybe_unused]] const ggml_tensor * dst,
+                            [[maybe_unused]] void * shared_counter) {
     return false;
 }
 
