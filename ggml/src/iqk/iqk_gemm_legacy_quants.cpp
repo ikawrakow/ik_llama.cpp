@@ -1449,14 +1449,21 @@ inline __m256i accum_mxfp4_quants(const __m256i * v, const int8_t * qs) {
     sumi = ggml_mm256_dpbusd_epi32(sumi, v[6], _mm256_set1_epi32(*((const int32_t *)(qs + 24))));
     sumi = ggml_mm256_dpbusd_epi32(sumi, v[7], _mm256_set1_epi32(*((const int32_t *)(qs + 28))));
 #else
-    auto sumi1 = _mm256_add_epi16(_mm256_maddubs_epi16(v[0], _mm256_set1_epi32(*((const int32_t *)(qs +  0)))),
-                                  _mm256_maddubs_epi16(v[1], _mm256_set1_epi32(*((const int32_t *)(qs +  4)))));
-    auto sumi2 = _mm256_add_epi16(_mm256_maddubs_epi16(v[2], _mm256_set1_epi32(*((const int32_t *)(qs +  8)))),
-                                  _mm256_maddubs_epi16(v[3], _mm256_set1_epi32(*((const int32_t *)(qs + 12)))));
-    auto sumi3 = _mm256_add_epi16(_mm256_maddubs_epi16(v[4], _mm256_set1_epi32(*((const int32_t *)(qs + 16)))),
-                                  _mm256_maddubs_epi16(v[5], _mm256_set1_epi32(*((const int32_t *)(qs + 20)))));
-    auto sumi4 = _mm256_add_epi16(_mm256_maddubs_epi16(v[6], _mm256_set1_epi32(*((const int32_t *)(qs + 24)))),
-                                  _mm256_maddubs_epi16(v[7], _mm256_set1_epi32(*((const int32_t *)(qs + 28)))));
+    auto load_y = [] (const int8_t * qs) {
+        return _mm256_castps_si256(_mm256_broadcast_ss((const float *)qs));
+    };
+    auto sumi1 = _mm256_add_epi16(_mm256_maddubs_epi16(v[0], load_y(qs +  0)), _mm256_maddubs_epi16(v[1], load_y(qs +  4)));
+    auto sumi2 = _mm256_add_epi16(_mm256_maddubs_epi16(v[2], load_y(qs +  8)), _mm256_maddubs_epi16(v[3], load_y(qs + 12)));
+    auto sumi3 = _mm256_add_epi16(_mm256_maddubs_epi16(v[4], load_y(qs + 16)), _mm256_maddubs_epi16(v[5], load_y(qs + 20)));
+    auto sumi4 = _mm256_add_epi16(_mm256_maddubs_epi16(v[6], load_y(qs + 24)), _mm256_maddubs_epi16(v[7], load_y(qs + 28)));
+    //auto sumi1 = _mm256_add_epi16(_mm256_maddubs_epi16(v[0], _mm256_set1_epi32(*((const int32_t *)(qs +  0)))),
+    //                              _mm256_maddubs_epi16(v[1], _mm256_set1_epi32(*((const int32_t *)(qs +  4)))));
+    //auto sumi2 = _mm256_add_epi16(_mm256_maddubs_epi16(v[2], _mm256_set1_epi32(*((const int32_t *)(qs +  8)))),
+    //                              _mm256_maddubs_epi16(v[3], _mm256_set1_epi32(*((const int32_t *)(qs + 12)))));
+    //auto sumi3 = _mm256_add_epi16(_mm256_maddubs_epi16(v[4], _mm256_set1_epi32(*((const int32_t *)(qs + 16)))),
+    //                              _mm256_maddubs_epi16(v[5], _mm256_set1_epi32(*((const int32_t *)(qs + 20)))));
+    //auto sumi4 = _mm256_add_epi16(_mm256_maddubs_epi16(v[6], _mm256_set1_epi32(*((const int32_t *)(qs + 24)))),
+    //                              _mm256_maddubs_epi16(v[7], _mm256_set1_epi32(*((const int32_t *)(qs + 28)))));
     auto m1 = _mm256_set1_epi16(1);
     auto sumi12 = _mm256_add_epi16(sumi1, sumi2);
     auto sumi34 = _mm256_add_epi16(sumi3, sumi4);
@@ -1470,7 +1477,8 @@ inline __m256 convert_mxfp4_scales(const uint8_t * e) {
     auto mask = _mm256_cmpgt_epi32(aux, _mm256_set1_epi32(1));
     auto d1   = _mm256_slli_epi32(_mm256_sub_epi32(aux, _mm256_set1_epi32(1)), 23);
     auto d2   = _mm256_slli_epi32(_mm256_add_epi32(aux, _mm256_set1_epi32(1)), 21);
-    return _mm256_castsi256_ps(_mm256_or_si256(_mm256_and_si256(mask, d1), _mm256_andnot_si256(mask, d2)));
+    return _mm256_castsi256_ps(_mm256_blendv_epi8(d2, d1, mask));
+    //return _mm256_castsi256_ps(_mm256_or_si256(_mm256_and_si256(mask, d1), _mm256_andnot_si256(mask, d2)));
 }
 
 template <int nrc_y>
@@ -1525,21 +1533,20 @@ static void mul_mat_mxfp4_r8_q8_2_avx2(int n, const void * vx, size_t bx, const 
                     for (int k = 0; k < 4; ++k) {
                         d4[k] = convert_mxfp4_scales(iq4[4*ib4+k].e);
                     }
+                    _Pragma("GCC unroll 8")
                     for (int iy = 0; iy < nrc_y; ++iy) {
                         auto scales = convert_scales((const uint16_t *)q8.y[iy][ib4].d);
                         _mm256_storeu_ps(d8 + 8*iy, scales);
-                        auto m4 = _mm256_extractf128_ps(scales, 1);
-                        auto m8 = _mm256_set_m128(m4, m4);
-                        auto sumf = _mm256_mul_ps(d4[0], _mm256_shuffle_ps(m8, m8, 0x00));
-                        sumf = _mm256_fmadd_ps(d4[1], _mm256_shuffle_ps(m8, m8, 0x55), sumf);
-                        sumf = _mm256_fmadd_ps(d4[2], _mm256_shuffle_ps(m8, m8, 0xaa), sumf);
-                        sumf = _mm256_fmadd_ps(d4[3], _mm256_shuffle_ps(m8, m8, 0xff), sumf);
-                        acc[iy] = _mm256_fmadd_ps(sumf, _mm256_set1_ps(-12.f), acc[iy]);
+                        auto sumf1 = _mm256_mul_ps(d4[0], _mm256_broadcast_ss(d8 + 8*iy + 4));
+                        auto sumf2 = _mm256_mul_ps(d4[1], _mm256_broadcast_ss(d8 + 8*iy + 5));
+                        sumf1 = _mm256_fmadd_ps(d4[2], _mm256_broadcast_ss(d8 + 8*iy + 6), sumf1);
+                        sumf2 = _mm256_fmadd_ps(d4[3], _mm256_broadcast_ss(d8 + 8*iy + 7), sumf2);
+                        acc[iy] = _mm256_fmadd_ps(_mm256_add_ps(sumf1, sumf2), _mm256_set1_ps(-12.f), acc[iy]);
                     }
                 }
                 for (int k = 0; k < 4; ++k) {
-                    //auto scales = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)iq4[4*ib4+k].d));
                     prepare_mxfp4_quants_avx2(iq4[4*ib4+k].qs, v, m4, table);
+                    _Pragma("GCC unroll 8")
                     for (int iy = 0; iy < nrc_y; ++iy) {
                         auto sumi = accum_mxfp4_quants(v, q8.y[iy][ib4].qs+32*k);
                         auto d4d8 = _mm256_mul_ps(d4[k], _mm256_set1_ps(d8[8*iy+k]));
@@ -1551,6 +1558,7 @@ static void mul_mat_mxfp4_r8_q8_2_avx2(int n, const void * vx, size_t bx, const 
                 auto scales = convert_mxfp4_scales(iq4[ib].e);
                 auto scales_m = _mm256_mul_ps(scales, _mm256_set1_ps(-12.f));
                 prepare_mxfp4_quants_avx2(iq4[ib].qs, v, m4, table);
+                _Pragma("GCC unroll 8")
                 for (int iy = 0; iy < nrc_y; ++iy) {
                     auto qy = (const block_q8_2 *)q8.y[iy];
                     auto sumi = accum_mxfp4_quants(v, qy[ib].qs);
@@ -2869,9 +2877,9 @@ static void mul_mat_q8_1_r8_q8_2(int n, const void * vx, size_t bx, const DataIn
     float d8[4*nrc_y];
     __m256i qx[4];
     auto dot = [&qx] (const int8_t * qy) {
+#ifdef HAVE_VNNI256
         auto y128 = _mm_loadu_si128((const __m128i*)qy);
         auto y = MM256_SET1_M128I(y128);
-#ifdef HAVE_VNNI256
         auto sumi = _mm256_setzero_si256();
         sumi = ggml_mm256_dpbusd_epi32(sumi, qx[0], _mm256_shuffle_epi32(y, 0x00));
         sumi = ggml_mm256_dpbusd_epi32(sumi, qx[1], _mm256_shuffle_epi32(y, 0x55));
@@ -2879,11 +2887,16 @@ static void mul_mat_q8_1_r8_q8_2(int n, const void * vx, size_t bx, const DataIn
         sumi = ggml_mm256_dpbusd_epi32(sumi, qx[3], _mm256_shuffle_epi32(y, 0xff));
         return sumi;
 #else
-        auto sumi1 = _mm256_add_epi16(_mm256_maddubs_epi16(qx[0], _mm256_shuffle_epi32(y, 0x00)),
-                                      _mm256_maddubs_epi16(qx[1], _mm256_shuffle_epi32(y, 0x55)));
-        auto sumi2 = _mm256_add_epi16(_mm256_maddubs_epi16(qx[2], _mm256_shuffle_epi32(y, 0xaa)),
-                                      _mm256_maddubs_epi16(qx[3], _mm256_shuffle_epi32(y, 0xff)));
-        return _mm256_add_epi32(_mm256_madd_epi16(_mm256_set1_epi16(1), sumi1), _mm256_madd_epi16(_mm256_set1_epi16(1), sumi2));
+        auto sumi1 = _mm256_add_epi16(_mm256_maddubs_epi16(qx[0], _mm256_set1_epi32(*(const int32_t *)(qy +  0))),
+                                      _mm256_maddubs_epi16(qx[1], _mm256_set1_epi32(*(const int32_t *)(qy +  4))));
+        auto sumi2 = _mm256_add_epi16(_mm256_maddubs_epi16(qx[2], _mm256_set1_epi32(*(const int32_t *)(qy +  8))),
+                                      _mm256_maddubs_epi16(qx[3], _mm256_set1_epi32(*(const int32_t *)(qy + 12))));
+        ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+        //////////////////////Remember: this only works up to Q5 (max. unsigned values of 32).
+        //////////////////////          If we ever decide to use this for Q6_0, we need the commented out version below
+        return _mm256_madd_epi16(_mm256_set1_epi16(1), _mm256_add_epi16(sumi1, sumi2));
+        //return _mm256_add_epi32(_mm256_madd_epi16(_mm256_set1_epi16(1), sumi1), _mm256_madd_epi16(_mm256_set1_epi16(1), sumi2));
+        /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 #endif
     };
     for (int ix = 0; ix < nrc_x; ix += 8) {
@@ -3410,6 +3423,10 @@ void iqk_convert_qX_1_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int 
     block_q8_1_r8 * y = (block_q8_1_r8 *)vy;
 
     uint32_t block[8];
+    struct Empty {};
+    using Temp = std::conditional_t<std::is_same_v<Block, block_mxfp4>, float[8], Empty>;
+    Temp tmp_d;
+    //[[maybe_unused]] float tmp_d[8];
 
     Dequantizer deq;
 
@@ -3417,14 +3434,24 @@ void iqk_convert_qX_1_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int 
         for (int k = 0; k < 8; ++k) x8[k] = (const Block *)((const char *)vx + (ix + k)*bx);
         for (int i = 0; i < nb; ++i) {
             for (int k = 0; k < 8; ++k) {
-                y[i].d[k+0] = x8[k][i].d;
-                y[i].d[k+8] = x8[k][i].m;
+                if constexpr (std::is_same_v<Block, block_mxfp4>) {
+                    tmp_d[k] = GGML_E8M0_TO_FP32_HALF(x8[k][i].e);
+                } else {
+                    y[i].d[k+0] = x8[k][i].d;
+                    y[i].d[k+8] = x8[k][i].m;
+                }
                 _mm256_storeu_si256((__m256i *)block, deq.dequant(x8[k]+i));
                 auto qs = (uint32_t *)y[i].qs;
                 for (int l = 0; l < 4; ++l) {
                     qs[8*l + k +  0] = block[l + 0];
                     qs[8*l + k + 32] = block[l + 4];
                 }
+            }
+            if constexpr (std::is_same_v<Block, block_mxfp4>) {
+                auto d = _mm256_loadu_ps(tmp_d);
+                auto m = _mm256_mul_ps(d, _mm256_set1_ps(-12.0f));
+                _mm_storeu_si128((__m128i *)y[i].d + 0, _mm256_cvtps_ph(d, _MM_FROUND_TO_NEAREST_INT));
+                _mm_storeu_si128((__m128i *)y[i].d + 1, _mm256_cvtps_ph(m, _MM_FROUND_TO_NEAREST_INT));
             }
         }
         y += nb;
@@ -3966,7 +3993,8 @@ bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx
         case GGML_TYPE_Q5_0  : iqk_convert_qX_q80_r8<block_q5_0, Q5_0_Dequantizer>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q6_0  : iqk_convert_qX_q80_r8<block_q6_0, Q6_0_Dequantizer>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_IQ4_NL: iqk_convert_qX_q80_r8<block_iq4_nl, IQ4_NL_DequantizerS>(n, vx, bx, vy, nrc_x); break;
-        case GGML_TYPE_MXFP4 : iqk_convert_qX_q80_r8<block_mxfp4, MXFP40_Dequantizer>(n, vx, bx, vy, nrc_x); break;
+        //case GGML_TYPE_MXFP4 : iqk_convert_qX_q80_r8<block_mxfp4, MXFP40_Dequantizer>(n, vx, bx, vy, nrc_x); break;
+        case GGML_TYPE_MXFP4  : iqk_convert_qX_1_q8_1_r8<block_mxfp4, MXFP4_Dequantizer>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_NVFP4_KS: iqk_convert_nvfp4_ks_q80_rX<8>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q8_0  : iqk_convert_q80_q80_r8(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q4_0_R8: iqk_convert_q40_r8_q80_r8(n, vx, bx, vy, nrc_x); break;

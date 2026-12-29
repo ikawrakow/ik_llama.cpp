@@ -6745,7 +6745,7 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
         case GGML_OP_DELTA_PRODUCT: {
             const int K = op->src[0]->ne[0];
             const int V = op->src[2]->ne[0];
-            return (K == 64 || K == 128) && V % 16 == 0 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+            return (K == 64 || K == 128) && V % 16 == 0 && op->src[4]->ne[1] == 3 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                    op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         }
         case GGML_OP_DELTA_NET:
