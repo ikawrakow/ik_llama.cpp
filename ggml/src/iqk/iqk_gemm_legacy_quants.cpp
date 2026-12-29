@@ -1449,14 +1449,21 @@ inline __m256i accum_mxfp4_quants(const __m256i * v, const int8_t * qs) {
     sumi = ggml_mm256_dpbusd_epi32(sumi, v[6], _mm256_set1_epi32(*((const int32_t *)(qs + 24))));
     sumi = ggml_mm256_dpbusd_epi32(sumi, v[7], _mm256_set1_epi32(*((const int32_t *)(qs + 28))));
 #else
-    auto sumi1 = _mm256_add_epi16(_mm256_maddubs_epi16(v[0], _mm256_set1_epi32(*((const int32_t *)(qs +  0)))),
-                                  _mm256_maddubs_epi16(v[1], _mm256_set1_epi32(*((const int32_t *)(qs +  4)))));
-    auto sumi2 = _mm256_add_epi16(_mm256_maddubs_epi16(v[2], _mm256_set1_epi32(*((const int32_t *)(qs +  8)))),
-                                  _mm256_maddubs_epi16(v[3], _mm256_set1_epi32(*((const int32_t *)(qs + 12)))));
-    auto sumi3 = _mm256_add_epi16(_mm256_maddubs_epi16(v[4], _mm256_set1_epi32(*((const int32_t *)(qs + 16)))),
-                                  _mm256_maddubs_epi16(v[5], _mm256_set1_epi32(*((const int32_t *)(qs + 20)))));
-    auto sumi4 = _mm256_add_epi16(_mm256_maddubs_epi16(v[6], _mm256_set1_epi32(*((const int32_t *)(qs + 24)))),
-                                  _mm256_maddubs_epi16(v[7], _mm256_set1_epi32(*((const int32_t *)(qs + 28)))));
+    auto load_y = [] (const int8_t * qs) {
+        return _mm256_castps_si256(_mm256_broadcast_ss((const float *)qs));
+    };
+    auto sumi1 = _mm256_add_epi16(_mm256_maddubs_epi16(v[0], load_y(qs +  0)), _mm256_maddubs_epi16(v[1], load_y(qs +  4)));
+    auto sumi2 = _mm256_add_epi16(_mm256_maddubs_epi16(v[2], load_y(qs +  8)), _mm256_maddubs_epi16(v[3], load_y(qs + 12)));
+    auto sumi3 = _mm256_add_epi16(_mm256_maddubs_epi16(v[4], load_y(qs + 16)), _mm256_maddubs_epi16(v[5], load_y(qs + 20)));
+    auto sumi4 = _mm256_add_epi16(_mm256_maddubs_epi16(v[6], load_y(qs + 24)), _mm256_maddubs_epi16(v[7], load_y(qs + 28)));
+    //auto sumi1 = _mm256_add_epi16(_mm256_maddubs_epi16(v[0], _mm256_set1_epi32(*((const int32_t *)(qs +  0)))),
+    //                              _mm256_maddubs_epi16(v[1], _mm256_set1_epi32(*((const int32_t *)(qs +  4)))));
+    //auto sumi2 = _mm256_add_epi16(_mm256_maddubs_epi16(v[2], _mm256_set1_epi32(*((const int32_t *)(qs +  8)))),
+    //                              _mm256_maddubs_epi16(v[3], _mm256_set1_epi32(*((const int32_t *)(qs + 12)))));
+    //auto sumi3 = _mm256_add_epi16(_mm256_maddubs_epi16(v[4], _mm256_set1_epi32(*((const int32_t *)(qs + 16)))),
+    //                              _mm256_maddubs_epi16(v[5], _mm256_set1_epi32(*((const int32_t *)(qs + 20)))));
+    //auto sumi4 = _mm256_add_epi16(_mm256_maddubs_epi16(v[6], _mm256_set1_epi32(*((const int32_t *)(qs + 24)))),
+    //                              _mm256_maddubs_epi16(v[7], _mm256_set1_epi32(*((const int32_t *)(qs + 28)))));
     auto m1 = _mm256_set1_epi16(1);
     auto sumi12 = _mm256_add_epi16(sumi1, sumi2);
     auto sumi34 = _mm256_add_epi16(sumi3, sumi4);
@@ -2884,8 +2891,12 @@ static void mul_mat_q8_1_r8_q8_2(int n, const void * vx, size_t bx, const DataIn
                                       _mm256_maddubs_epi16(qx[1], _mm256_set1_epi32(*(const int32_t *)(qy +  4))));
         auto sumi2 = _mm256_add_epi16(_mm256_maddubs_epi16(qx[2], _mm256_set1_epi32(*(const int32_t *)(qy +  8))),
                                       _mm256_maddubs_epi16(qx[3], _mm256_set1_epi32(*(const int32_t *)(qy + 12))));
+        ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+        //////////////////////Remember: this only works up to Q5 (max. unsigned values of 32).
+        //////////////////////          If we ever decide to use this for Q6_0, we need the commented out version below
         return _mm256_madd_epi16(_mm256_set1_epi16(1), _mm256_add_epi16(sumi1, sumi2));
         //return _mm256_add_epi32(_mm256_madd_epi16(_mm256_set1_epi16(1), sumi1), _mm256_madd_epi16(_mm256_set1_epi16(1), sumi2));
+        /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 #endif
     };
     for (int ix = 0; ix < nrc_x; ix += 8) {
