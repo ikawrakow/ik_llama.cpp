@@ -487,15 +487,6 @@ struct HelperQ80 final : public BaseHelper {
     }
 
     template <int D>
-    static inline void convert(int nq, int stride_q, const float * q, block_q8_1 * y) {
-        for (int i = 0; i < nq; ++i) {
-            quantize_row_q8_1_x4(q, y, D);
-            q += stride_q;
-            y += D/QK8_1;
-        }
-    }
-
-    template <int D>
     static inline void convert(int nq, int stride_q, const float * q, block_q8_2 * y) {
         for (int i = 0; i < nq; ++i) {
             quantize_row_q8_2_x4(q, y, D);
@@ -785,13 +776,8 @@ struct HelperQ40 final : public BaseHelper {
 struct HelperQ41 final : public BaseHelper {
     using Base = BaseHelper;
     constexpr static ggml_type type = GGML_TYPE_Q4_1;
-#ifdef __aarch64__
-    using block_q8 = block_q8_1;
-    constexpr static int block_size_q = QK8_1;
-#else
     using block_q8 = block_q8_2;
     constexpr static int block_size_q = QK8_2;
-#endif
     HelperQ41(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)

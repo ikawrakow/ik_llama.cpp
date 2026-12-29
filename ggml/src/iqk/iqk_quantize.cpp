@@ -1109,14 +1109,23 @@ void quantize_row_q8_1_x4_T(const float * x, Block * y, int64_t k) {
 
         const float amax = vmaxvq_f32(amaxv[0]);
 
-        const float d = amax / ((1 << 7) - 1);
-        const float id = d ? 1.0f/d : 0.0f;
-
-        if (i < nb4) {
-            y4[i4].d[ir] = GGML_FP32_TO_FP16(d);
+        float d = amax / ((1 << 7) - 1);
+        if constexpr (std::is_same_v<Block, block_q8_1>) {
+            if (i < nb4) {
+                y4[i4].d[ir] = GGML_FP32_TO_FP16(d);
+            } else {
+                y[i].d = GGML_FP32_TO_FP16(d);
+            }
         } else {
-            y[i].d = GGML_FP32_TO_FP16(d);
+            auto t = GGML_FP32_TO_BF16(d);
+            d = GGML_BF16_TO_FP32(t);
+            if (i < nb4) {
+                y4[i4].d[ir] = t.bits;
+            } else {
+                y[i].d = t.bits;
+            }
         }
+        const float id = d ? 1.0f/d : 0.0f;
 
         int32x4_t accv = vdupq_n_s32(0);
 
@@ -1147,9 +1156,9 @@ void quantize_row_q8_1_x4_T(const float * x, Block * y, int64_t k) {
             }
         } else {
             if (i < nb4) {
-                y4[i4].d[ir+4] = GGML_FP32_TO_BF16(d * vaddvq_s32(accv)).bits;
+                y4[i4].d[ir+4] = vaddvq_s32(accv);
             } else {
-                y[i].s = GGML_FP32_TO_BF16(d * vaddvq_s32(accv)).bits;
+                y[i].s = vaddvq_s32(accv);
             }
         }
     }

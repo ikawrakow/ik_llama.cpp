@@ -1091,6 +1091,12 @@ static IQK_ALWAYS_INLINE inline void prepare_iq4_nl_quants_r8(const int8x16_t& v
     qx[3] = vqtbl1q_s8(values, vshrq_n_u8(bits.val[1],  4));
 }
 
+static IQK_ALWAYS_INLINE inline float32x4x2_t load_scales_and_sums(const uint16_t * d) {
+    auto ds = vld1q_u16(d);
+    return { vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(ds), 16)),
+             vcvtq_f32_s32(vmovl_high_s16(vreinterpretq_s16_u16(ds))) };
+}
+
 #endif
 
 #endif
