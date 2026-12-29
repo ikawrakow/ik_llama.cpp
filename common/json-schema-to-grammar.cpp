@@ -4,6 +4,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <map>
 #include <regex>
 #include <sstream>
@@ -272,7 +274,6 @@ static std::unordered_map<char, std::string> GRAMMAR_LITERAL_ESCAPES = {
 };
 
 static std::unordered_set<char> NON_LITERAL_SET = {'|', '.', '(', ')', '[', ']', '{', '}', '*', '+', '?'};
-static std::unordered_set<char> ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS = {'^', '$', '.', '[', ']', '(', ')', '|', '{', '}', '*', '+', '?'};
 
 static std::string replacePattern(const std::string & input, const std::regex & regex, const std::function<std::string(const std::smatch  &)> & replacement) {
     std::smatch match;
@@ -360,6 +361,84 @@ static bool has_internal_anchor(const std::string & pattern) {
         }
     }
     return false;
+}
+
+// Characters that cannot appear unescaped in a JSON string.
+static const char * NON_JSON_CHARS = "\"\\\\\\x7F\\x00-\\x1F";
+
+static bool is_shorthand(char c) {
+    return c != '\0' && strchr("dwsDWS", c) != nullptr;
+}
+
+static std::string shorthand_chars(char c) {
+    switch (c) {
+        case 'd': case 'D': return "0-9";
+        case 'w': case 'W': return "a-zA-Z0-9_";
+        default:            return " ";
+    }
+}
+
+// \t, \n, \v, \f or \r
+static bool is_control_space(int c) {
+    return c >= '\t' && c <= '\r';
+}
+
+// GBNF literal for the JSON escape of a control character, e.g. a backslash and `n` for a newline.
+static std::string format_control_char(char c) {
+    const std::string dumped = json(std::string(1, c)).dump();
+    return "\\" + dumped.substr(1, dumped.size() - 2);
+}
+
+// Writes the GBNF form of the escape at pattern[i] into `out` and returns its length
+// in the pattern. Throws std::invalid_argument if the escape is not supported.
+static size_t parse_regex_escape(const std::string & pattern, size_t i, bool in_class, bool negated, std::string & out) {
+    const char * unsupported = "unsupported escape sequence";
+    if (i + 1 >= pattern.size()) {
+        throw std::invalid_argument(unsupported);
+    }
+    const unsigned char c = pattern[i + 1];
+    size_t len  = 2;
+    int    code = c;
+    switch (c) {
+        case 't': out = "\\t";   code = '\t'; break;
+        case 'n': out = "\\n";   code = '\n'; break;
+        case 'r': out = "\\r";   code = '\r'; break;
+        case 'f': out = "\\x0C"; code = '\f'; break;
+        case 'v': out = "\\x0B"; code = '\v'; break;
+        case 'x':
+        case 'u': {
+            const size_t digits = c == 'x' ? 2 : 4;
+            for (size_t k = i + 2; k < i + 2 + digits; k++) {
+                if (k >= pattern.size() || !std::isxdigit((unsigned char) pattern[k])) {
+                    throw std::invalid_argument(unsupported);
+                }
+            }
+            out  = pattern.substr(i, 2 + digits);
+            code = std::stoi(pattern.substr(i + 2, digits), nullptr, 16);
+            len  = 2 + digits;
+            break;
+        }
+        default:
+            if (c >= 0x80 || std::isalnum(c)) {
+                throw std::invalid_argument(unsupported);
+            }
+            if (c == '"' || c == '\\' || (in_class && (c == '[' || c == ']'))) {
+                out = std::string("\\") + (char) c;
+            } else if (in_class && c == '-') {
+                out = "\\x2D";
+            } else if (in_class && c == '^') {
+                out = "\\x5E";
+            } else {
+                out = std::string(1, (char) c);
+            }
+    }
+    // a control character cannot appear raw in a JSON string
+    if (!in_class && code < 0x20) {
+        out = format_control_char(code);
+    } else if (in_class && !negated && is_control_space(code)) {
+        throw std::invalid_argument("control character in a character class");
+    }
+    return len;
 }
 
 class common_schema_converter {
@@ -453,8 +532,12 @@ private:
         }
 
         std::vector<std::string> rules;
-        for (const auto & alt : alternatives) {
-            rules.push_back(_pattern_rule(alt.body, name, alt.start_anchor, alt.end_anchor));
+        try {
+            for (const auto & alt : alternatives) {
+                rules.push_back(_pattern_rule(alt.body, name, alt.start_anchor, alt.end_anchor));
+            }
+        } catch (const std::invalid_argument & e) {
+            return fallback(e.what());
         }
         return _add_rule(name, string_join(rules, " | "));
     }
@@ -552,17 +635,47 @@ private:
                         _errors.push_back("Unbalanced parentheses");
                     }
                     return join_seq();
+                } else if (c == '\\' && i + 1 < length && is_shorthand(sub_pattern[i + 1])) {
+                    const char kind = sub_pattern[i + 1];
+                    const bool negated = std::isupper((unsigned char) kind);
+                    seq.emplace_back((negated ? "[^" + shorthand_chars(kind) + NON_JSON_CHARS : "[" + shorthand_chars(kind)) + "]", false);
+                    i += 2;
                 } else if (c == '[') {
                     std::string square_brackets = std::string(1, c);
                     i++;
+                    const bool negated = i < length && sub_pattern[i] == '^';
+                    bool has_escape      = false;
+                    bool after_shorthand = false;
                     while (i < length && sub_pattern[i] != ']') {
                         if (sub_pattern[i] == '\\') {
-                            square_brackets += sub_pattern.substr(i, 2);
-                            i += 2;
+                            has_escape      = true;
+                            // \D, \W and \S cannot be merged into a class, parse_regex_escape rejects them
+                            after_shorthand = i + 1 < length && is_shorthand(sub_pattern[i + 1]) && std::islower((unsigned char) sub_pattern[i + 1]);
+                            if (after_shorthand) {
+                                square_brackets += shorthand_chars(sub_pattern[i + 1]);
+                                i += 2;
+                            } else {
+                                std::string atom;
+                                i += parse_regex_escape(sub_pattern, i, true, negated, atom);
+                                square_brackets += atom;
+                            }
                         } else {
-                            square_brackets += sub_pattern[i];
+                            // a '-' next to a shorthand is a literal, not a range
+                            const bool next_shorthand = i + 2 < length && sub_pattern[i + 1] == '\\' && is_shorthand(sub_pattern[i + 2]);
+                            if (sub_pattern[i] == '-' && (after_shorthand || next_shorthand)) {
+                                square_brackets += "\\x2D";
+                            } else if (is_control_space(sub_pattern[i]) && !negated) {
+                                throw std::invalid_argument("control character in a character class");
+                            } else {
+                                square_brackets += sub_pattern[i];
+                            }
+                            after_shorthand = false;
                             i++;
                         }
+                    }
+                    if (negated && has_escape) {
+                        // inserted first, so that a trailing '-' stays literal
+                        square_brackets.insert(2, NON_JSON_CHARS);
                     }
                     if (i >= length) {
                         _errors.push_back("Unbalanced square brackets");
@@ -632,22 +745,28 @@ private:
                         return NON_LITERAL_SET.find(c) != NON_LITERAL_SET.end();
                     };
                     while (i < length) {
-                        if (sub_pattern[i] == '\\' && i < length - 1) {
-                            char next = sub_pattern[i + 1];
-                            if (ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.find(next) != ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.end()) {
-                                i++;
-                                literal += sub_pattern[i];
-                                i++;
-                            } else {
-                                literal += sub_pattern.substr(i, 2);
-                                i += 2;
+                        if (sub_pattern[i] == '\\') {
+                            if (is_shorthand(sub_pattern[i + 1])) {
+                                break;
                             }
+                            std::string atom;
+                            const size_t len = parse_regex_escape(sub_pattern, i, false, false, atom);
+                            // a quantifier applies to the escaped character only
+                            if (!literal.empty() && i + len < length && strchr("*+?{", sub_pattern[i + len]) != nullptr) {
+                                break;
+                            }
+                            literal += atom;
+                            i += len;
                         } else if (sub_pattern[i] == '"') {
                             literal += "\\\"";
                             i++;
                         } else if (!is_non_literal(sub_pattern[i]) &&
                                 (i == length - 1 || literal.empty() || sub_pattern[i + 1] == '.' || !is_non_literal(sub_pattern[i + 1]))) {
-                            literal += sub_pattern[i];
+                            if ((unsigned char) sub_pattern[i] < 0x20) {
+                                literal += format_control_char(sub_pattern[i]);
+                            } else {
+                                literal += sub_pattern[i];
+                            }
                             i++;
                         } else {
                             break;
