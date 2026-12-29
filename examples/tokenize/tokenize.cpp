@@ -225,7 +225,7 @@ int main(int raw_argc, char ** raw_argv) {
                 fprintf(stderr, "Error: -m or --model specified multiple times.\n");
                 return 1;
             }
-            model_path = argv[++iarg].c_str();
+            model_path = iarg + 1 < argc ? argv[++iarg].c_str() : NULL;
             model_path_set = true;
         }
         else if (arg == "--no-bos") {
@@ -239,7 +239,7 @@ int main(int raw_argc, char ** raw_argv) {
                 fprintf(stderr, "Error: -p or --prompt specified multiple times.\n");
                 return 1;
             }
-            prompt_arg = argv[++iarg].c_str();
+            prompt_arg = iarg + 1 < argc ? argv[++iarg].c_str() : NULL;
             prompt_set = true;
         }
         else if (arg == "-f" || arg == "--file") {
@@ -247,7 +247,7 @@ int main(int raw_argc, char ** raw_argv) {
                 fprintf(stderr, "Error: -f or --file specified multiple times.\n");
                 return 1;
             }
-            prompt_path = argv[++iarg].c_str();
+            prompt_path = iarg + 1 < argc ? argv[++iarg].c_str() : NULL;
             prompt_path_set = true;
         }
         else if (arg == "--stdin") {
