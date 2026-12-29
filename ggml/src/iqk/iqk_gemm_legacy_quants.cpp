@@ -1534,22 +1534,10 @@ static void mul_mat_mxfp4_r8_q8_2_avx2(int n, const void * vx, size_t bx, const 
                         auto sumf2 = _mm256_mul_ps(d4[1], _mm256_broadcast_ss(d8 + 8*iy + 5));
                         sumf1 = _mm256_fmadd_ps(d4[2], _mm256_broadcast_ss(d8 + 8*iy + 6), sumf1);
                         sumf2 = _mm256_fmadd_ps(d4[3], _mm256_broadcast_ss(d8 + 8*iy + 7), sumf2);
-                        //auto m4 = _mm256_extractf128_ps(scales, 1);
-                        //auto m8 = _mm256_set_m128(m4, m4);
-                        //auto sumf1 = _mm256_mul_ps(d4[0], _mm256_shuffle_ps(m8, m8, 0x00));
-                        //auto sumf2 = _mm256_mul_ps(d4[1], _mm256_shuffle_ps(m8, m8, 0x55));
-                        //sumf1 = _mm256_fmadd_ps(d4[2], _mm256_shuffle_ps(m8, m8, 0xaa), sumf1);
-                        //sumf2 = _mm256_fmadd_ps(d4[3], _mm256_shuffle_ps(m8, m8, 0xff), sumf2);
                         acc[iy] = _mm256_fmadd_ps(_mm256_add_ps(sumf1, sumf2), _mm256_set1_ps(-12.f), acc[iy]);
-                        //auto sumf = _mm256_mul_ps(d4[0], _mm256_shuffle_ps(m8, m8, 0x00));
-                        //sumf = _mm256_fmadd_ps(d4[1], _mm256_shuffle_ps(m8, m8, 0x55), sumf);
-                        //sumf = _mm256_fmadd_ps(d4[2], _mm256_shuffle_ps(m8, m8, 0xaa), sumf);
-                        //sumf = _mm256_fmadd_ps(d4[3], _mm256_shuffle_ps(m8, m8, 0xff), sumf);
-                        //acc[iy] = _mm256_fmadd_ps(sumf, _mm256_set1_ps(-12.f), acc[iy]);
                     }
                 }
                 for (int k = 0; k < 4; ++k) {
-                    //auto scales = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)iq4[4*ib4+k].d));
                     prepare_mxfp4_quants_avx2(iq4[4*ib4+k].qs, v, m4, table);
                     _Pragma("GCC unroll 8")
                     for (int iy = 0; iy < nrc_y; ++iy) {
