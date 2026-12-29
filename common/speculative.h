@@ -242,7 +242,10 @@ void common_speculative_clear_sequence_hidden(common_speculative * spec, llama_s
 void common_speculative_clear_sequence(
     common_speculative * spec,
     llama_seq_id seq_id,
-    bool clear_companion_ctx = false);
+    bool clear_companion_ctx = false,
+    bool keep_dflash_window = false);
+
+void common_speculative_trim_dflash_window(common_speculative * spec, llama_pos pos_begin);
 
 bool common_speculative_trim_sequence(
     common_speculative * spec,

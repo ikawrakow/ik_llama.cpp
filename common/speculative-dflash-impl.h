@@ -793,6 +793,27 @@ static void dflash_clear_target_features(common_speculative_state_dflash & state
     llama_reset_dflash_kv_cache_state(state.ctx_dft);
 }
 
+static void dflash_trim_target_window(common_speculative_state_dflash & state, llama_pos pos_begin) {
+    auto & window_pos = state.target_window_pos;
+    const int32_t n_rows = (int32_t) (std::lower_bound(window_pos.begin(), window_pos.end(), pos_begin) - window_pos.begin());
+    const int32_t n_drop = state.target_window_rows - n_rows;
+    if (n_rows == 0) {
+        dflash_clear_target_features(state);
+        return;
+    }
+    if (n_drop == 0) {
+        return;
+    }
+
+    window_pos.resize((size_t) n_rows);
+    state.target_window_rows = n_rows;
+    state.target_window_ring_filled = n_rows;
+    state.target_window_ring_write_pos = (state.target_window_ring_write_pos - n_drop + state.cross_ctx) % state.cross_ctx;
+    state.target_window_materialized = false;
+    state.last_target_pos = window_pos.back();
+    llama_reset_dflash_kv_cache_state(state.ctx_dft);
+}
+
 static void dflash_context_shift(
         common_speculative_state_dflash & state,
         llama_pos kv_keep,

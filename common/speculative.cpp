@@ -3088,7 +3088,8 @@ void common_speculative_clear_sequence_hidden(common_speculative * spec, llama_s
 void common_speculative_clear_sequence(
         common_speculative * spec,
         llama_seq_id seq_id,
-        bool clear_companion_ctx) {
+        bool clear_companion_ctx,
+        bool keep_dflash_window) {
     if (spec != nullptr) {
         spec->checkpoint.clear();
         spec->curr_impl = nullptr;
@@ -3097,7 +3098,9 @@ void common_speculative_clear_sequence(
         spec->last_step_target_only = false;
     }
 
-    common_speculative_clear_sequence_hidden(spec, seq_id);
+    if (!keep_dflash_window || common_speculative_get_dflash_state(spec) == nullptr) {
+        common_speculative_clear_sequence_hidden(spec, seq_id);
+    }
 
     if (clear_companion_ctx) {
         if (auto * ctx_mtp = common_speculative_get_companion_ctx(spec); ctx_mtp != nullptr) {
@@ -3106,11 +3109,18 @@ void common_speculative_clear_sequence(
     }
 }
 
+void common_speculative_trim_dflash_window(common_speculative * spec, llama_pos pos_begin) {
+    if (auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr) {
+        dflash_trim_target_window(*dflash_state, pos_begin);
+    }
+}
+
 bool common_speculative_trim_sequence(
         common_speculative * spec,
         llama_context * ctx,
         llama_seq_id seq_id,
         llama_pos pos_begin) {
+    common_speculative_trim_dflash_window(spec, pos_begin);
     const bool target_trimmed = llama_kv_cache_seq_rm(ctx, seq_id, pos_begin, -1);
     if (auto * ctx_mtp = common_speculative_get_companion_ctx(spec); ctx_mtp != nullptr) {
         return target_trimmed && llama_kv_cache_seq_rm(ctx_mtp, seq_id, pos_begin, -1);
