@@ -81,6 +81,12 @@ static bool common_speculative_are_dflash_compatible(
     return true;
 }
 
+static bool common_speculative_is_dflash2(const llama_model * model_dft) {
+    char selector_top_k[32] = {};
+    return llama_model_meta_val_str(model_dft, "dflash.selector_top_k", selector_top_k, sizeof(selector_top_k)) >= 0
+        && std::atoi(selector_top_k) > 0;
+}
+
 struct common_speculative_state_dflash;
 struct dflash_target_window_span {
     const float * features = nullptr;
@@ -153,10 +159,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         is_dspark = type == COMMON_SPECULATIVE_TYPE_DSPARK;
         is_dsv4_dspark = is_dspark && llama_model_is_deepseek4(model_tgt);
-        char selector_top_k[32] = {};
-        if (llama_model_meta_val_str(model_dft, "dflash.selector_top_k", selector_top_k, sizeof(selector_top_k)) >= 0) {
-            is_dflash2 = std::atoi(selector_top_k) > 0;
-        }
+        is_dflash2 = common_speculative_is_dflash2(model_dft);
         const bool has_dspark_head = llama_model_dflash_has_dspark_head(model_dft);
         if (is_dspark != has_dspark_head) {
             LOG_ERR("%s: %s stage requires %s DSpark Markov tensors\n", __func__,

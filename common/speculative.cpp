@@ -1388,6 +1388,10 @@ common_speculative * common_speculative_init(
                 return nullptr;
             }
 
+            if (common_speculative_is_dflash2(params.model_dft)) {
+                params.p_min = 0.5f;
+            }
+
             cparams_dft.n_ctx = (uint32_t) effective_draft_ctx;
             cparams_dft.dflash_query_capacity = query_capacity;
         }
