@@ -7096,7 +7096,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 dst_win_blk[w] = b_head;
                 for (int j = 0; j < r; ++j) dst_win_cells[w*r + j] = b_head*r + j <= lctx.kv_self.head ? b_head*r + j : 0;
             }
-            for (int j = 0; j < n_win*GGML_MROPE_SECTIONS; ++j) dst_win_pos[j] = b_head*r;
+            for (int j = 0; j < n_win*GGML_MROPE_SECTIONS; ++j) dst_win_pos[j] = kv_self.cells[b_head*r].pos;
 
             continue;
         }
