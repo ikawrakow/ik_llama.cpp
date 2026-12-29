@@ -429,6 +429,9 @@ static bool dsv4_build_raw_context(
             // the batch's own cells sit below head + n_tokens
             const uint32_t scan_end = std::min<uint32_t>(kv.size,
                     std::max<uint32_t>(kv.used_max, kv.head + (uint32_t) batch.n_tokens));
+            // The attention graph treats the last rows as the newest positions; cells
+            // are allocated from the lowest free slot and can be out of position order.
+            std::vector<std::pair<llama_pos, uint32_t>> found;
             for (uint32_t slot = 0; slot < scan_end; ++slot) {
                 const llama_kv_cell & cell = kv.cells[slot];
                 if (cell.pos < 0 || cell.is_empty()) {
@@ -443,8 +446,15 @@ static bool dsv4_build_raw_context(
                 }
                 const uint32_t row = compacted
                     ? kv.sink_rows + (uint32_t) (cell.pos - kv.pos_base_swa) : slot;
-                raw.sinfo_read.idxs[s].push_back(row);
-                raw.read_dst_idxs.push_back((int32_t) row);
+                found.emplace_back(cell.pos, row);
+            }
+            auto by_pos = [](const auto & a, const auto & b) { return a.first < b.first; };
+            if (!std::is_sorted(found.begin(), found.end(), by_pos)) {
+                std::sort(found.begin(), found.end(), by_pos);
+            }
+            for (const auto & entry : found) {
+                raw.sinfo_read.idxs[s].push_back(entry.second);
+                raw.read_dst_idxs.push_back((int32_t) entry.second);
                 ++count;
             }
         }
@@ -531,6 +541,20 @@ static bool dsv4_build_raw_context(
             if (!pad_first && n_pad > 0) {
                 for (size_t i = 0; i < n_pad; ++i) {
                     raw.read_dst_idxs.push_back(hidden);
+                }
+            }
+        }
+
+        // Plain cache-slot views are only safe when the sequence starts at slot
+        // 0 and its rows are in position order; otherwise gather + mask view.
+        raw.plain_view_ok = raw.sinfo_read.n_stream() == 1 &&
+                (int64_t) raw.read_dst_idxs.size() == (int64_t) kv.n &&
+                raw.n_kv <= (int64_t) raw.read_dst_idxs.size();
+        if (raw.plain_view_ok) {
+            for (int64_t i = 0; i < raw.n_kv; ++i) {
+                if (raw.read_dst_idxs[(size_t) i] != i) {
+                    raw.plain_view_ok = false;
+                    break;
                 }
             }
         }

@@ -268,6 +268,17 @@ static ggml_tensor * dsv4_build_mask_stream_view(
             mask->nb[1], mask->nb[1]*n_tokens_stream, mask->nb[1]*n_tokens_stream, 0);
 }
 
+static bool dsv4_raw_plain_view_ok(const llama_context & lctx, int64_t read_idx_rows) {
+    const auto & raw = lctx.dsv4.raw;
+    if (raw.sinfo_read.n_stream() != 1 || !raw.plain_view_ok) {
+        return false;
+    }
+    if (read_idx_rows != (int64_t) lctx.kv_self.n) {
+        return false;
+    }
+    return (int64_t) raw.read_dst_idxs.size() == read_idx_rows;
+}
+
 static ggml_tensor * dsv4_build_raw_mask_view(
         llm_build_context & llm,
         std::vector<dsv4_mask_view> & mask_views,
@@ -301,14 +312,9 @@ static ggml_tensor * dsv4_build_raw_mask_view(
         return dsv4_build_mask_stream_view(ctx, base, std::max<int64_t>(1, n_stream), n_tokens);
     }
 
-    if (n_stream == 1 && mask->ne[0] == raw_k_read_idxs->ne[0]) {
+    if (n_stream == 1 && mask->ne[0] == raw_k_read_idxs->ne[0] &&
+            dsv4_raw_plain_view_ok(llm.lctx, raw_k_read_idxs->ne[0])) {
         return mask;
-    }
-
-    if (n_stream == 1) {
-        printf("%s: Oops(%s). mask is %ld x %ld x %ld x %ld. n_stream = %ld, n_tokens = %ld, raw_k_read_idxs = %ld x %ld x %ld x %ld\n",
-                __func__, mask->name, mask->ne[0], mask->ne[1], mask->ne[2], mask->ne[3], n_stream, n_tokens,
-                raw_k_read_idxs->ne[0], raw_k_read_idxs->ne[1], raw_k_read_idxs->ne[2], raw_k_read_idxs->ne[3]);
     }
 
     ggml_tensor * mask_t = ggml_cont(ctx, ggml_transpose(ctx, mask));
@@ -500,7 +506,7 @@ static ggml_tensor * dsv4_raw_get_k(
 
     const int64_t n_head_kv = n_embd_gqa/n_embd_head;
 
-    if (n_stream == 1 && lctx->kv_self.n == raw_k_read_idxs->ne[0]) {
+    if (n_stream == 1 && dsv4_raw_plain_view_ok(*lctx, raw_k_read_idxs->ne[0])) {
         return ggml_view_3d(ctx, cache, n_embd_head, n_head_kv, n_kv,
                 ggml_row_size(cache->type, n_embd_head),
                 ggml_row_size(cache->type, n_embd_head)*n_head_kv, 0);

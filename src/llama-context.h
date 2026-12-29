@@ -696,6 +696,7 @@ struct llama_context {
             slot_info sinfo_read;
             int64_t graph_n_stream = 1;
             int64_t n_kv = 0;
+            bool plain_view_ok = false;
         };
 
         struct comp_context {

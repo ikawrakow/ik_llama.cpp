@@ -691,6 +691,7 @@ static inline uint64_t model_state_hash(const llama_context & lctx) {
     mix(lctx.dsv4.raw.write_src_idxs.size());
     mix(lctx.dsv4.raw.write_dst_idxs.size());
     mix(lctx.dsv4.raw.read_dst_idxs.size());
+    mix(lctx.dsv4.raw.plain_view_ok ? 1u : 0u);
     // graphs of per-step checkpointed batches keep the per-token compressor state rows (llama_dsv4_spec_ckpt_capture_rows)
     mix(llama_dsv4_per_step_capture_active(lctx, { LLAMA_CHECKPOINT_SPEC, 0, 0 }) ? 1 : 0);
     //mix(lctx.dsv4.lid_plan.n_kv > lctx.model.hparams.indexer_top_k);
@@ -13858,6 +13859,8 @@ struct llama_data_read {
     virtual size_t get_size_read() = 0;
     virtual ~llama_data_read() = default;
 
+    std::vector<llama_pos> partial_keep_positions;
+
     void read_string(std::string & str) {
         uint32_t str_size;
         read_to(&str_size, sizeof(str_size));
@@ -13954,6 +13957,7 @@ struct llama_data_read {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
         }
+        partial_keep_positions.clear();
         std::vector<llama_pos> saved(cell_count);
         for (uint32_t i = 0; i < cell_count; ++i) {
             uint32_t n_seq_id;
@@ -13964,6 +13968,7 @@ struct llama_data_read {
                 return false;
             }
         }
+        partial_keep_positions = saved;
         if (cell_count == 0) {
             llama_kv_cache_seq_rm(kv_self, dest_seq_id, -1, -1);
             return true;
@@ -14804,8 +14809,31 @@ struct llama_data_read {
             }
 
             if (dsv4_ver == DSV4_STATE_VER || dsv4_ver == DSV4_STATE_VER_SHARED) {
+                const bool kept_cells = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 &&
+                        seq_id != -1 && partial_keep_positions.size() == cell_count;
+                std::unordered_map<llama_pos, uint32_t> pos_to_cell;
+                if (kept_cells) {
+                    for (uint32_t c = 0; c < kv_self.size; ++c) {
+                        const llama_kv_cell & cell = kv_self.cells[c];
+                        if (cell.pos >= 0 && cell.has_seq_id(seq_id)) {
+                            pos_to_cell[cell.pos] = c;
+                        }
+                    }
+                }
                 for (uint32_t i = 0; i < cell_count; ++i) {
-                    read_to(&kv_self.cells[kv_self.head + i].tok, sizeof(llama_token));
+                    llama_token tok;
+                    read_to(&tok, sizeof(tok));
+                    if (kept_cells) {
+                        const auto it = pos_to_cell.find(partial_keep_positions[i]);
+                        if (it == pos_to_cell.end()) {
+                            LLAMA_LOG_ERROR("%s: DSV4 partial restore missing cell for position %d\n",
+                                    __func__, partial_keep_positions[i]);
+                            return false;
+                        }
+                        kv_self.cells[it->second].tok = tok;
+                    } else {
+                        kv_self.cells[kv_self.head + i].tok = tok;
+                    }
                 }
             }
         }
@@ -14908,7 +14936,9 @@ struct llama_data_read {
         }
 
         // scalars before rows: they set the placement offset, and seq_rm inside meta resets head_swa
-        const bool partial_keep = ctx->model.arch == LLM_ARCH_QWEN4EXP && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 && seq_id != -1 && !compact_blob;
+        partial_keep_positions.clear();
+        const bool partial_keep = (ctx->model.arch == LLM_ARCH_QWEN4EXP || llm_arch_is_dsv4(ctx->model.arch)) &&
+                (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 && seq_id != -1 && !compact_blob;
         bool res = partial_keep ? read_kv_cache_meta_partial_keep(ctx, cell_count, seq_id)
                                 : read_kv_cache_meta(ctx, cell_count, seq_id);
         if (res && compact_blob) {
