@@ -1222,6 +1222,7 @@ struct ggml_backend_sched {
     // pipeline parallelism support
     int n_copies;
     int cur_copy;
+    int next_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
     // MoE overlap: one event per backend for the CPU-input pre-copy, owned by this scheduler
     // (created on first use, freed in ggml_backend_sched_free before the backends go away)
@@ -2924,8 +2925,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
     }
 
-    sched->cur_copy = (sched->cur_copy + 1) % sched->n_copies;
-
     return GGML_STATUS_SUCCESS;
 }
 
@@ -3139,6 +3138,7 @@ static void ggml_sched_prepare_graph(ggml_backend_sched_t sched) {
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
 
+    sched->cur_copy = sched->next_copy;
     ggml_backend_sched_split_graph(sched, graph);
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
@@ -3146,6 +3146,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
     ggml_sched_prepare_graph(sched);
 
+    sched->next_copy = (sched->cur_copy + 1) % sched->n_copies;
     sched->is_alloc = true;
 
     return true;
