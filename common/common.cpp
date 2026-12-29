@@ -2123,11 +2123,13 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         return true;
     }
     if (arg == "-ctkd" || arg == "--cache-type-k-draft") {
-        params.speculative.cache_type_k = argv[++i];
+        CHECK_ARG
+        params.speculative.cache_type_k = argv[i];
         return true;
     }
     if (arg == "-ctvd" || arg == "--cache-type-v-draft") {
-        params.speculative.cache_type_v = argv[++i];
+        CHECK_ARG
+        params.speculative.cache_type_v = argv[i];
         return true;
     }
     if (arg == "-mli" || arg == "--multiline-input") {
