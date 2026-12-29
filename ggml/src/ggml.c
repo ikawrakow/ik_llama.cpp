@@ -4027,7 +4027,7 @@ inline static __m512 ggml_v_tanh(__m512 x) {
 
 inline static __m512 ggml_v_softcap(__m512 x, __m512 s_before, __m512 s_after) {
     const __m512 one = _mm512_set1_ps(1.0f);
-    const __m512 exp_two_x = ggml_v_expf(_mm512_mul_ps(x, s_before));
+    const __m512 exp_two_x = ggml_v_expf(_mm512_min_ps(_mm512_set1_ps(30.f), _mm512_mul_ps(x, s_before)));
     const __m512 th = _mm512_div_ps(_mm512_sub_ps(exp_two_x, one), _mm512_add_ps(exp_two_x, one));
     return _mm512_mul_ps(th, s_after);
 }
@@ -34997,6 +34997,13 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
             (ctx->header.n_tensors    )*ggml_tensor_overhead() :
             (ctx->header.n_tensors + 1)*ggml_tensor_overhead() + ctx->size;
 
+        if (!params.no_alloc && ctx->size > SIZE_MAX/2) {
+            fprintf(stderr, "%s: tensor data size is out of range\n", __func__);
+            fclose(file);
+            gguf_free(ctx);
+            return NULL;
+        }
+
         struct ggml_init_params pdata = {
             .mem_size   = mem_size,
             .mem_buffer = NULL,
@@ -35062,6 +35069,10 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
 
             // point the data member to the appropriate location in the binary blob using the tensor infos
             if (!params.no_alloc) {
+                if (ctx->infos[i].offset > ctx->size || ggml_nbytes(cur) > ctx->size - ctx->infos[i].offset) {
+                    ok = false;
+                    break;
+                }
               //cur->data = (char *) data->data + ctx->infos[i].offset - ctx->offset; // offset from start of file
                 cur->data = (char *) data->data + ctx->infos[i].offset;               // offset from data
             }

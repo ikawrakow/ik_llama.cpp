@@ -36,7 +36,9 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, co
         grmr = llama_sampler_init_llg(vocab, "lark", params.grammar.c_str());
         result->grammar = grmr;
 #else
-        GGML_ABORT("llguidance (cmake -DLLAMA_LLGUIDANCE=ON) is not enabled");
+        LOG_ERR("%s: llguidance (cmake -DLLAMA_LLGUIDANCE=ON) is not enabled\n", __func__);
+        delete result;
+        return nullptr;
 #endif // LLAMA_USE_LLGUIDANCE
     }
     else {

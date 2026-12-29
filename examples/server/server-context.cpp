@@ -3428,6 +3428,10 @@ void server_context::process_single_task(server_task&& task) {
                 break;
             }
         }
+        if (!task.tokens.validate(ctx)) {
+            send_error(task, "the prompt has a token id outside the vocabulary", ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
 
         server_slot* slot;
 

@@ -715,7 +715,7 @@ int main(int argc, char ** argv) {
     // Middlewares
     //
 
-    auto middleware_validate_api_key = [&params](const httplib::Request & req, httplib::Response & res) {
+    auto middleware_validate_api_key = [&params](const httplib::Request & req, httplib::Response & res, bool allow_public = true) {
         static const std::unordered_set<std::string> public_endpoints = {
             "/health",
             "/v1/health",
@@ -730,7 +730,7 @@ int main(int argc, char ** argv) {
         }
 
         // If path is public or is static file, skip validation
-        if (public_endpoints.find(req.path) != public_endpoints.end() || req.path == "/") {
+        if (allow_public && (public_endpoints.find(req.path) != public_endpoints.end() || req.path == "/")) {
             return true;
         }
 
@@ -840,6 +840,9 @@ int main(int argc, char ** argv) {
 
                     res.status = 200; // HTTP OK
                     if (params.endpoint_slots && req.has_param("include_slots")) {
+                        if (!middleware_validate_api_key(req, res, false)) {
+                            break;
+                        }
                         health["slots"] = result.data.at("slots");
                     }
 
