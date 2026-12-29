@@ -413,16 +413,26 @@ struct common_speculative_state_dflash : public common_speculative_state {
             for (int32_t pos = 1; pos < n_positions_used; ++pos) {
                 const float * row = scores.data() + (size_t) pos * selector_top_k * selector_top_k;
                 const float * path = row + (size_t) predecessor * selector_top_k;
+                const float * best = std::max_element(path, path + selector_top_k);
+
+                if (pos > std::max(1, params.n_min) && params.p_min > 0.0f) {
+                    float sum = 0.0f;
+                    for (int32_t k = 0; k < selector_top_k; ++k) {
+                        sum += std::exp(path[k] - *best);
+                    }
+                    if (1.0f / sum < params.p_min) {
+                        break;
+                    }
+                }
 
                 common_speculative_token_dist dist;
                 if (temperature > 0.0f) {
                     dist.ids.resize(selector_top_k);
                     dist.probs.resize(selector_top_k);
-                    const float max_score = *std::max_element(path, path + selector_top_k);
                     float sum = 0.0f;
                     for (int32_t k = 0; k < selector_top_k; ++k) {
                         dist.ids[(size_t) k] = (llama_token) ids[(size_t) pos * selector_top_k + k];
-                        dist.probs[(size_t) k] = std::exp((path[k] - max_score) / temperature);
+                        dist.probs[(size_t) k] = std::exp((path[k] - *best) / temperature);
                         sum += dist.probs[(size_t) k];
                     }
                     if (!(sum > 0.0f) || !std::isfinite(sum)) {
@@ -439,8 +449,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
                     result.push_back(dist.ids[(size_t) predecessor]);
                     proposal_dists.push_back(std::move(dist));
                 } else {
-                    predecessor = (int32_t) std::distance(path,
-                            std::max_element(path, path + selector_top_k));
+                    predecessor = (int32_t) std::distance(path, best);
                     result.push_back((llama_token) ids[(size_t) pos * selector_top_k + predecessor]);
                 }
             }
