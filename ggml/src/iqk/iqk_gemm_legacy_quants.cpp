@@ -3435,8 +3435,7 @@ void iqk_convert_qX_1_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int 
         for (int i = 0; i < nb; ++i) {
             for (int k = 0; k < 8; ++k) {
                 if constexpr (std::is_same_v<Block, block_mxfp4>) {
-                    tmp_d[k] = GGML_E8M0_TO_FP32(x8[k][i].e);
-                    //y[i].d[k] = GGML_FP32_TO_FP16(GGML_E8M0_TO_FP32(x8[k][i].e));
+                    tmp_d[k] = GGML_E8M0_TO_FP32_HALF(x8[k][i].e);
                 } else {
                     y[i].d[k+0] = x8[k][i].d;
                     y[i].d[k+8] = x8[k][i].m;
@@ -3449,7 +3448,6 @@ void iqk_convert_qX_1_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int 
                 }
             }
             if constexpr (std::is_same_v<Block, block_mxfp4>) {
-                //auto d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)y[i].d));
                 auto d = _mm256_loadu_ps(tmp_d);
                 auto m = _mm256_mul_ps(d, _mm256_set1_ps(-12.0f));
                 _mm_storeu_si128((__m128i *)y[i].d + 0, _mm256_cvtps_ph(d, _MM_FROUND_TO_NEAREST_INT));
