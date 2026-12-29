@@ -4875,6 +4875,12 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
             if (slot.state == SLOT_STATE_IDLE && slot.command == SLOT_COMMAND_LOAD_PROMPT && slot.lora == lora_batch) {
                 auto& prompt_tokens = slot.prompt_tokens;
 
+                // Pooled embeddings are computed per ubatch, so a prompt must not be split between two of them:
+                // if it does not fit in what is left of the current one, it waits for the next batch.
+                if (slot.embedding && batch.n_tokens > 0 && batch.n_tokens + (int32_t) prompt_tokens.size() > n_ubatch) {
+                    continue;
+                }
+
                 // we haven't tokenized the prompt yet - do it now:
                 if (prompt_tokens.empty() || slot.n_prompt_tokens == 0) {
                     LOG_VERBOSE("tokenizing prompt", {
