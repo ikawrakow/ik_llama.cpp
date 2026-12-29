@@ -247,9 +247,11 @@ ggml_cgraph * llm_build_context::build_dflash_kv_cache() {
         cb(Kcur_ctx, "dflash_kv_k_norm", il);
         const float target_freq_base = hparams.dflash_backbone_rotary_base > 0.0f
             ? hparams.dflash_backbone_rotary_base : freq_base;
-        Kcur_ctx = ggml_rope_ext(ctx0, Kcur_ctx, lctx.dflash.kv.cache_input_pos_ctx, nullptr,
-                n_rot, rope_type, n_ctx_orig, target_freq_base, freq_scale,
-                ext_factor, attn_factor, beta_fast, beta_slow);
+        if (hparams.has_rope(il)) {
+            Kcur_ctx = ggml_rope_ext(ctx0, Kcur_ctx, lctx.dflash.kv.cache_input_pos_ctx, nullptr,
+                    n_rot, rope_type, n_ctx_orig, target_freq_base, freq_scale,
+                    ext_factor, attn_factor, beta_fast, beta_slow);
+        }
         cb(Kcur_ctx, "dflash_kv_k_rope", il);
         Kcur_ctx = ggml_cont(ctx0, ggml_permute(ctx0, Kcur_ctx, 0, 2, 1, 3));
         cb(Kcur_ctx, "dflash_kv_k_physical", il);
@@ -467,17 +469,21 @@ ggml_cgraph * llm_build_context::build_dflash() {
         Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head_k, n_head, n_tokens);
         Qcur = llm_build_norm(ctx0, Qcur, hparams, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, cb, il);
         cb(Qcur, "Qcur_normed", il);
-        Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr,
-                n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                ext_factor, attn_factor, beta_fast, beta_slow);
+        if (hparams.has_rope(il)) {
+            Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr,
+                    n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                    ext_factor, attn_factor, beta_fast, beta_slow);
+        }
         cb(Qcur, "Qcur_roped", il);
 
         Kcur_noise = ggml_reshape_3d(ctx0, Kcur_noise, n_embd_head_k, n_head_kv, n_tokens);
         Kcur_noise = llm_build_norm(ctx0, Kcur_noise, hparams, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, cb, il);
         cb(Kcur_noise, "Kcur_normed", il);
-        Kcur_noise = ggml_rope_ext(ctx0, Kcur_noise, inp_pos, nullptr,
-                n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                ext_factor, attn_factor, beta_fast, beta_slow);
+        if (hparams.has_rope(il)) {
+            Kcur_noise = ggml_rope_ext(ctx0, Kcur_noise, inp_pos, nullptr,
+                    n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                    ext_factor, attn_factor, beta_fast, beta_slow);
+        }
         cb(Kcur_noise, "Kcur_roped", il);
 
         Vcur_noise = ggml_reshape_3d(ctx0, Vcur_noise, n_embd_head_v, n_head_kv, n_tokens);

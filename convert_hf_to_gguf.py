@@ -3933,6 +3933,9 @@ class DFlash2DraftModel(DFlashDraftModel):
             self.gguf_writer.add_sliding_window(int(sliding_window))
             self.gguf_writer.add_sliding_window_pattern(swa_pattern)
 
+        if no_rope := self.hparams.get("no_rope_layers"):
+            self.gguf_writer.add_rope_pattern([i not in no_rope for i in range(self.block_count)])
+
     @staticmethod
     def normalize_tensor_name(name: str) -> str:
         if name.startswith("candidate_selector."):

@@ -2802,6 +2802,7 @@ void llm_load_hparams(
                 }
                 ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
                 ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer, false);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_layer, false);
                 hparams.n_layer_kv_from_start = hparams.n_layer;
                 hparams.dflash_dsv4 = false;
                 model.type = e_model::MODEL_UNKNOWN;
