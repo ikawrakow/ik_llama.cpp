@@ -835,9 +835,12 @@ json oaicompat_chat_params_parse(
     // merge the template args provided from command line with the args provided in the user request
     auto chat_template_kwargs_object = json_value(body, "chat_template_kwargs", json::object());
     inputs.chat_template_kwargs = opt.chat_template_kwargs;
+    auto template_rejects_effort_with_thinking_disabled = [&]() {
+        return common_chat_templates_select(opt.tmpls.get(), !inputs.tools.empty()).source().find("Conflicting thinking settings") != std::string::npos;
+    };
     // "Conflicting thinking settings" is the Qwen4 template's error for enable_thinking=false with a level other than off
     if (json_value(chat_template_kwargs_object, "enable_thinking", json()) == false &&
-        common_chat_templates_select(opt.tmpls.get(), !inputs.tools.empty()).source().find("Conflicting thinking settings") != std::string::npos) {
+        template_rejects_effort_with_thinking_disabled()) {
         inputs.chat_template_kwargs.erase("reasoning_effort");
     }
     for (const auto& item : chat_template_kwargs_object.items()) {
@@ -877,6 +880,14 @@ json oaicompat_chat_params_parse(
         inputs.chat_template_kwargs.erase("reasoning_effort");
         inputs.chat_template_kwargs.erase("enable_thinking");
         inputs.enable_thinking = false;
+    }
+
+    // The effort value can still be present after the merges above, e.g. from
+    // top-level reasoning_effort or the Anthropic output_config.effort mapping.
+    // Qwen4 rejects it when thinking is disabled, so drop it once the final
+    // enable_thinking state is known.
+    if (!inputs.enable_thinking && template_rejects_effort_with_thinking_disabled()) {
+        inputs.chat_template_kwargs.erase("reasoning_effort");
     }
 
     /*"whether to prefill the assistant's response if the last message is an assistant message (default: prefill enabled)\n"
