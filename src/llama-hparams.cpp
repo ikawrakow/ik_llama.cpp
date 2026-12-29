@@ -186,6 +186,9 @@ void llm_load_hparams(
     if (hparams.vocab_only) {
         return;
     }
+    if (hparams.n_layer > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error("block count exceeds the supported layer count");
+    }
 
     ml.get_key(LLM_KV_CONTEXT_LENGTH,    hparams.n_ctx_train);
     ml.get_key(LLM_KV_EMBEDDING_LENGTH,  hparams.n_embd);

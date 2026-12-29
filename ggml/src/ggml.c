@@ -34997,6 +34997,13 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
             (ctx->header.n_tensors    )*ggml_tensor_overhead() :
             (ctx->header.n_tensors + 1)*ggml_tensor_overhead() + ctx->size;
 
+        if (!params.no_alloc && ctx->size > SIZE_MAX/2) {
+            fprintf(stderr, "%s: tensor data size is out of range\n", __func__);
+            fclose(file);
+            gguf_free(ctx);
+            return NULL;
+        }
+
         struct ggml_init_params pdata = {
             .mem_size   = mem_size,
             .mem_buffer = NULL,
@@ -35062,6 +35069,10 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
 
             // point the data member to the appropriate location in the binary blob using the tensor infos
             if (!params.no_alloc) {
+                if (ctx->infos[i].offset > ctx->size || ggml_nbytes(cur) > ctx->size - ctx->infos[i].offset) {
+                    ok = false;
+                    break;
+                }
               //cur->data = (char *) data->data + ctx->infos[i].offset - ctx->offset; // offset from start of file
                 cur->data = (char *) data->data + ctx->infos[i].offset;               // offset from data
             }
