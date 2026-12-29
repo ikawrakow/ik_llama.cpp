@@ -61,6 +61,7 @@ add_library(llama
             llama-reload.cpp
             llama-quantize.cpp
             llama-arch.h
+            llama-hybrid-batch.h
             llama-arch.cpp
             llama-hparams.h
             llama-hparams.cpp
