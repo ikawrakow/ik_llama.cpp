@@ -558,6 +558,38 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
         }
     }
 
+    // not for the GQA split-K path below: its chunk size depends on nek1,
+    // and not where the per-chunk mask scan further below takes over
+    if (neq1 > 1 && mask && nek1 > 256 && (neq1 >= 8 || nek2 == 1) &&
+        !(shared_counter && nek1 >= 2048 && neq2*neq3*((neq1 + 63)/64) >= 4*nth)) {
+        // skip the K/V rows that are masked out for all queries
+        constexpr uint16_t h_inf = 0xfc00;
+        const int max_keep = 3*nek1/4;
+        int lo = nek1, hi = 0;
+        auto scan_row = [&](int j) {
+            auto row = (const uint16_t *)((const char *)mask + size_t(j)*stride_m);
+            for (int i = 0; i < lo; ++i) if (row[i] != h_inf) { lo = i; break; }
+            for (int i = nek1; i > hi; --i) if (row[i-1] != h_inf) { hi = i; break; }
+        };
+        scan_row(0);
+        scan_row(neq1 - 1);
+        for (int j = 1; j < neq1 - 1 && hi - lo <= max_keep; ++j) {
+            scan_row(j);
+        }
+        if (lo < hi) {
+            // keep the 256-cell grid of the cache, so the kernel picks the same K step and blocks
+            lo &= ~255;
+            hi = std::min(nek1, (hi + 255) & ~255);
+            if (hi - lo <= max_keep) {
+                k = (const char *)k + int64_t(lo)*stride_k;
+                v = (const char *)v + int64_t(lo)*stride_v;
+                mask = (const uint16_t *)mask + lo;
+                if (key_positions) key_positions += lo;
+                nek1 = hi - lo;
+            }
+        }
+    }
+
     int rk2 = neq2/nek2;
     int rv2 = neq2/nev2;
     int rk3 = neq3/nek3;
