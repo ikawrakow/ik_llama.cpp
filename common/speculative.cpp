@@ -2031,7 +2031,7 @@ common_speculative_draft_result common_speculative_draft_ex(
         : COMMON_SPECULATIVE_TYPE_NONE;
     result.target_only = spec != nullptr && spec->last_step_target_only;
 
-    if (spec != nullptr && spec->curr_impl != nullptr &&
+    if (spec != nullptr && spec->curr_impl != nullptr && !result.target_only &&
             spec->curr_impl->type == COMMON_SPECULATIVE_TYPE_DFLASH) {
         if (auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr) {
             result.proposal_dists = dflash_state->proposal_dists;
