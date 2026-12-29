@@ -3258,6 +3258,7 @@ static int ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tenso
         if (dst->op != GGML_OP_MUL_MAT || dst->src[1] != src1 || !ggml_is_quantized(dst->src[0]->type) ||
                 !ggml_cuda_should_use_mmq(dst->src[0]->type, ggml_cuda_info().devices[ctx.device].cc, src1->ne[1])) break;
         if (!is_gemv && ggml_cuda_can_mul_mat_nvfp4(dst->src[0], src1, ggml_cuda_info().devices[ctx.device].cc)) break;
+        if (!is_gemv && src1->ne[1] <= ggml_cuda_mmvq_max_batch_size(dst->src[0], ggml_cuda_info().devices[ctx.device].cc)) break;
         if (!is_gemv && mmq_get_q8_1_ds_layout(src0->type) != mmq_get_q8_1_ds_layout(dst->src[0]->type)) break;
         if (is_gemv && (src0->type == GGML_TYPE_IQ4_NT || src0->type == GGML_TYPE_IQ3_NT) != (dst->src[0]->type == GGML_TYPE_IQ4_NT || dst->src[0]->type == GGML_TYPE_IQ3_NT)) break;
         if (is_gemv) {
@@ -3451,7 +3452,7 @@ static int ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
     bool          use_mul_mat_vec_q =  ggml_is_quantized(src0->type)
         && ggml_cuda_mmvq_type_supported(src0->type)
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && src1->ne[1] <= ggml_cuda_mmvq_max_batch_size(cc);
+        && src1->ne[1] <= ggml_cuda_mmvq_max_batch_size(src0, cc);
     bool              use_mul_mat_q =  ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
@@ -4664,7 +4665,7 @@ static void ggml_cuda_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_tensor
     auto nb10_padded = ne10_padded*sizeof(block_q8_1)/QK8_1;
     auto quantized_size = nb10_padded*src1->ne[1];
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const bool use_mmvq = src1->ne[1] <= ggml_cuda_mmvq_max_batch_size(cc);
+    const bool use_mmvq = src1->ne[1] <= ggml_cuda_mmvq_max_batch_size(src0_1, cc);
     if (!use_mmvq) {
         quantized_size += get_mmq_x_max_host(cc)*sizeof(block_q8_1_mmq);
     }
@@ -4896,7 +4897,7 @@ static int ggml_cuda_hc_prompt(ggml_backend_cuda_context & ctx, const ggml_cgrap
     auto a = fma->src[1], b = fma->src[2];
     if (a->ne[1] != 1 || a->ne[2] != nt || b->ne[0] != 1 || b->ne[1] != hc || b->ne[2] != nt) return -1;
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || nt <= ggml_cuda_mmvq_max_batch_size(cc)) return -1;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || nt <= ggml_cuda_mmvq_max_batch_size(inject->src[0], cc)) return -1;
     if (!ggml_backend_buffer_is_cuda(fma->buffer) || ((ggml_backend_cuda_buffer_context *)fma->buffer->context)->device != ctx.device) return -1;
     auto buft = fma->buffer->buft;
     for (auto t : {fma->src[0], a, b, fma, flat, norm->src[1], norm, down, inject, scale, silu, up, mix}) {
