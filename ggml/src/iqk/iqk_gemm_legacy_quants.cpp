@@ -3970,6 +3970,45 @@ static void iqk_convert_q80_r8_q80_r16(int n, const void * vx, size_t bx, void *
 }
 #endif
 
+#ifndef HAVE_FANCY_SIMD
+static void iqk_convert_q20_q80_r8(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    static_assert(QK2_0 == 2 * QK8_0);
+    GGML_ASSERT(n % QK2_0 == 0);
+    GGML_ASSERT(nrc_x % 8 == 0);
+    const int nb2 = n / QK2_0;
+    const int nb8 = 2 * nb2;
+    block_q8_0_r8 * y = (block_q8_0_r8 *)vy;
+    const block_q2_0 * x8[8];
+    const auto mask = _mm256_set1_epi8(0x3);
+    const auto one  = _mm256_set1_epi8(1);
+    uint32_t blk[8];
+    for (int ix = 0; ix < nrc_x; ix += 8) {
+        for (int k = 0; k < 8; ++k) x8[k] = (const block_q2_0 *)((const char *)vx + (ix + k) * bx);
+        for (int i = 0; i < nb2; ++i) {
+            for (int k = 0; k < 8; ++k) {
+                y[2*i + 0].d[k] = x8[k][i].d;
+                y[2*i + 1].d[k] = x8[k][i].d;
+                for (int h = 0; h < 2; ++h) {
+                    auto b = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(x8[k][i].qs + 8*h)));
+                    auto q = _mm256_and_si256(
+                        _mm256_or_si256(_mm256_or_si256(b, _mm256_slli_epi32(b, 6)),
+                                        _mm256_or_si256(_mm256_slli_epi32(b, 12), _mm256_slli_epi32(b, 18))),
+                        mask);
+                    q = _mm256_sub_epi8(q, one);
+                    _mm256_storeu_si256((__m256i *)blk, q);
+                    auto qs = (uint32_t *)y[2*i + h].qs;
+                    for (int l = 0; l < 4; ++l) {
+                        qs[8*l + k +  0] = blk[l + 0];
+                        qs[8*l + k + 32] = blk[l + 4];
+                    }
+                }
+            }
+        }
+        y += nb8;
+    }
+}
+#endif
+
 bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx, void * vy, int nrc_x) {
     switch (type) {
         case GGML_TYPE_Q4_1  : iqk_convert_qX_1_q8_1_r8<block_q4_1, Q4_1_Dequantizer>(n, vx, bx, vy, nrc_x); break;
@@ -4002,6 +4041,7 @@ bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx
         case GGML_TYPE_IQ4_NL_R4: iqk_convert_iq4_nl_r4_q80_r8(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q5_0_R4  : iqk_convert_q5_0_r4_q80_r8(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q6_0_R4  : iqk_convert_q6_0_r4_q80_r8(n, vx, bx, vy, nrc_x); break;
+        case GGML_TYPE_Q2_0     : iqk_convert_q20_q80_r8(n, vx, bx, vy, nrc_x); break;
 #endif
 #ifdef HAVE_FANCY_SIMD
         case GGML_TYPE_IQ4_KS_R16: iqk_convert_iq4_ks_r16_q8_k_r8(n, vx, bx, vy, nrc_x); break;
