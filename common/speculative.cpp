@@ -1104,6 +1104,136 @@ struct common_speculative_state_suffix : public common_speculative_state {
     }
 };
 
+// p_min=auto: the draft length comes from measured times, with a budget for the time lost against steps without a draft.
+// Each step adds tokens * t0 * (1 + max_loss) - its time to a credit. The drafter runs while the credit pays its call.
+struct common_speculative_pmin_auto {
+    float   w = 0.0f, sx = 0.0f, sy = 0.0f, sxx = 0.0f, sxy = 0.0f; // fit of step time = a + c * rows
+    float   n_bin[10] = {}, a_bin[10] = {}; // rows tested and accepted, by confidence
+    float   t_sum = 0.0f, n_sum = 0.0f;
+    float   credit_us   = std::numeric_limits<float>::infinity();
+    float   t0_us       = 0.0f; // a step without a draft call
+    float   t_call_us   = 0.0f; // usual time of a draft call; t_draft_us is the call of this step
+    int64_t t_start_us  = 0;
+    float   t_draft_us  = 0.0f;
+    int     n_rows      = 0;
+    int     n_tokens    = 0;
+    std::vector<float> conf;
+    int     n_calls     = 0;
+    int     n_since_t0  = 0;
+    int     n_rows_prev = -1;
+    static constexpr float clip = 3.0f; // a time counts up to this multiple of its usual value
+};
+
+static float common_speculative_pmin_auto_accept_prob(const common_speculative_pmin_auto & a, float q) {
+    const int i = std::min(9, (int) (q * 10.0f));
+    return (a.a_bin[i] + 4.0f * q) / (a.n_bin[i] + 4.0f);
+}
+
+// time for each row; 8% of the step time until the steps have different lengths
+static float common_speculative_pmin_auto_row_time(const common_speculative_pmin_auto & a) {
+    const float mx = a.w > 0.0f ? a.sx / a.w : 0.0f;
+    const float my = a.w > 0.0f ? a.sy / a.w : 0.0f;
+    return std::max(0.0f, (a.sxy - a.w * mx * my + 10.0f * 0.08f * my) / (a.sxx - a.w * mx * mx + 10.0f));
+}
+
+static float common_speculative_pmin_auto_step_time(const common_speculative_pmin_auto & a, int n_rows) {
+    return a.w > 0.0f ? a.sy / a.w + common_speculative_pmin_auto_row_time(a) * (n_rows - a.sx / a.w) : 0.0f;
+}
+
+static bool common_speculative_pmin_auto_begin_step(common_speculative_pmin_auto & a, float max_loss, int64_t t_now_us) {
+    const int cap_steps = 8;
+
+    if (a.t_start_us > 0) {
+        float     t = (float) (t_now_us - a.t_start_us);
+        const int n = std::max(1, a.n_tokens);
+        float     t_charged;
+        if (a.n_rows > 0 && a.n_tokens > 0) {
+            const float t_usual = common_speculative_pmin_auto_step_time(a, a.n_rows);
+            if (t_usual > 0.0f) {
+                t = std::min(t, a.clip * t_usual);
+            }
+            t_charged = t;
+            for (float * v : { &a.w, &a.sx, &a.sy, &a.sxx, &a.sxy }) {
+                *v *= 0.98f;
+            }
+            a.w   += 1.0f;
+            a.sx  += a.n_rows;
+            a.sy  += t;
+            a.sxx += a.n_rows * a.n_rows;
+            a.sxy += a.n_rows * t;
+            // n - 1 rows were accepted and row n was rejected; the rows after it were not tested
+            for (int i = 0; i < (int) a.conf.size() && i < n; ++i) {
+                const int k = std::min(9, (int) (a.conf[i] * 10.0f));
+                a.n_bin[k] = 0.998f * a.n_bin[k] + 1.0f;
+                a.a_bin[k] = 0.998f * a.a_bin[k] + (i < n - 1 ? 1.0f : 0.0f);
+            }
+        } else {
+            const float t_call  = std::min(a.t_draft_us, a.clip * a.t_call_us);
+            const float t_plain = a.t0_us > 0.0f ? std::min(t - a.t_draft_us, a.clip * a.t0_us) : t - a.t_draft_us;
+            // the first step of a request and the step after a step with rows are slower than plain decode
+            if (a.n_rows_prev == 0) {
+                a.t0_us = a.t0_us > 0.0f ? 0.8f * a.t0_us + 0.2f * t_plain : t_plain;
+                a.n_since_t0 = 0;
+            }
+            t         = t_plain + t_call;
+            t_charged = (a.n_rows_prev > 0 ? t_plain : n * a.t0_us) + t_call;
+        }
+        a.n_rows_prev = a.n_rows > 0 && a.n_tokens > 0 ? a.n_rows : 0;
+        a.t_sum = 0.95f * a.t_sum + t;
+        a.n_sum = 0.95f * a.n_sum + n;
+        if (a.t0_us > 0.0f) {
+            a.credit_us = std::clamp(a.credit_us + n * a.t0_us * (1.0f + max_loss) - t_charged, -cap_steps * a.t0_us, cap_steps * a.t0_us);
+        }
+    }
+
+    const float t_price = std::min(a.t_call_us, cap_steps * a.t0_us);
+    if (a.t_start_us == 0) {
+        // a request can pay one draft call, whatever credit the request before it left
+        a.credit_us = std::max(a.credit_us, t_price);
+    }
+
+    a.t_start_us = t_now_us;
+    a.t_draft_us = 0.0f;
+    a.n_rows     = 0;
+    a.n_tokens   = 0;
+    a.conf.clear();
+    // the first 8 draft calls start the fit; after 64 steps, steps without a draft call measure t0 again
+    return a.t0_us > 0.0f && ++a.n_since_t0 < 64 && (a.n_calls < 8 || a.credit_us >= t_price);
+}
+
+static int common_speculative_pmin_auto_keep_rows(common_speculative_pmin_auto & a, const std::vector<float> & conf, int n_draft, int n_min, float t_draft_us) {
+    a.t_draft_us = t_draft_us;
+    a.t_call_us  = ++a.n_calls == 1 ? t_draft_us : a.n_calls == 2 ? std::min(a.t_call_us, t_draft_us) : 0.9f * a.t_call_us + 0.1f * std::min(t_draft_us, a.clip * a.t_call_us);
+    a.n_rows     = n_draft;
+    if (conf.empty() || n_draft <= 0) {
+        return n_draft;
+    }
+
+    const float tau = a.t_sum / a.n_sum;
+    const float c   = common_speculative_pmin_auto_row_time(a);
+
+    int   n_keep = 0;
+    float p_all  = 1.0f;
+    float n_exp  = 0.0f;
+    for (; n_keep < n_draft && n_keep < (int) conf.size(); ++n_keep) {
+        const float p = common_speculative_pmin_auto_accept_prob(a, conf[n_keep]);
+        if (n_keep >= std::max(1, n_min) && p_all * p * tau < c) {
+            break;
+        }
+        p_all *= p;
+        n_exp += p_all;
+    }
+
+    // rows that are not expected to pay are still verified while the credit covers them: they keep the fit and the bins current
+    const float t_step = common_speculative_pmin_auto_step_time(a, n_keep);
+    if (a.n_calls > 8 && n_exp * tau < t_step - a.t_call_us - a.t0_us && a.credit_us < t_step - a.t0_us) {
+        n_keep = 0;
+    }
+    a.n_rows = n_keep;
+    a.conf.assign(conf.begin(), conf.begin() + n_keep);
+    return n_keep;
+}
+
 struct common_speculative {
     std::vector<common_speculative_config> configs; // resolved stage config for each implementation
     std::vector<std::unique_ptr<common_speculative_state>> impls; // list of implementations to use and their states
@@ -1113,6 +1243,7 @@ struct common_speculative {
     int last_n_drafted = 0;
     int64_t t_step_start_us = 0;
     bool last_step_target_only = false;
+    common_speculative_pmin_auto pmin_auto;
     float draft_temperature = 0.0f;
     uint32_t draft_seed = LLAMA_DEFAULT_SEED;
 };
@@ -1143,6 +1274,7 @@ static common_params_speculative common_speculative_get_runtime_params(
     result.n_max = stage.has_n_max_override() ? stage.n_max : params.n_max;
     result.n_min = stage.has_n_min_override() ? stage.n_min : params.n_min;
     result.p_min = stage.has_p_min_override() ? stage.p_min : params.p_min;
+    result.p_min_auto = stage.has_p_min_auto();
     result.mtp_heads = stage.has_mtp_heads_override() ? stage.mtp_heads : params.mtp_heads;
     result.draft_temperature = params.draft_temperature;
     result.draft_seed = params.draft_seed;
@@ -1488,6 +1620,10 @@ common_speculative * common_speculative_init(
                             common_speculative_type_to_str(config.type).c_str());
                     return nullptr;
                 }
+                if (config.stage.has_p_min_auto() && !state->is_dflash2) {
+                    LOG_ERR("%s: p_min=auto needs a DFlash2 drafter\n", __func__);
+                    return nullptr;
+                }
                 impls.push_back(std::move(state));
                 ctx_dft = nullptr;
                 break;
@@ -1575,6 +1711,9 @@ common_speculative * common_speculative_init(
     // initialize autotune if requested
     if (params.autotune && params.has_composite_stage_chain()) {
         LOG_WRN("Autotune disabled — explicit speculative stage chains are not supported yet\n");
+    } else if (params.autotune && result->configs[0].stage.has_p_min_auto()) {
+        LOG_WRN("Autotune disabled — p_min=auto sets the draft length\n");
+        params.autotune = false;
     } else if (params.autotune && !result->impls.empty()) {
         auto actual_type = result->impls[0]->type;
         if (actual_type != COMMON_SPECULATIVE_TYPE_NONE &&
@@ -1607,6 +1746,9 @@ void common_speculative_begin(common_speculative * spec, const llama_tokens & pr
     if (spec == nullptr) {
         return;
     }
+
+    spec->pmin_auto.t_start_us = 0;
+    spec->pmin_auto.n_rows_prev = -1;
 
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
@@ -1658,13 +1800,19 @@ llama_tokens common_speculative_draft(
     spec->t_step_start_us = ggml_time_us();
     spec->last_step_target_only = false;
 
-    // apply autotune proposal if enabled
-    if (spec->tuner && spec->tuner->enabled) {
-        spec->tuner->propose(params);
-    }
-
     const auto runtime_stages = params.get_resolved_stages();
     const bool use_runtime_stage_overrides = common_speculative_stage_chain_matches(runtime_stages, spec->configs);
+
+    bool p_min_auto = false;
+    for (size_t i = 0; i < spec->impls.size(); ++i) {
+        p_min_auto |= spec->impls[i]->type == COMMON_SPECULATIVE_TYPE_DFLASH && (use_runtime_stage_overrides ? runtime_stages[i] : spec->configs[i].stage).has_p_min_auto();
+    }
+    const bool draft_allowed = !p_min_auto || common_speculative_pmin_auto_begin_step(spec->pmin_auto, params.max_loss, spec->t_step_start_us);
+
+    // apply autotune proposal if enabled
+    if (spec->tuner && spec->tuner->enabled && !p_min_auto) {
+        spec->tuner->propose(params);
+    }
 
     spec->curr_impl = nullptr; // reset current implementation
 
@@ -1674,13 +1822,13 @@ llama_tokens common_speculative_draft(
         common_params_speculative impl_params = common_speculative_get_runtime_params(spec->configs[i], params, runtime_stage);
         impl_params.draft_temperature = spec->draft_temperature;
         impl_params.draft_seed = spec->draft_seed;
-        if (spec->tuner && spec->tuner->enabled && impl->type == COMMON_SPECULATIVE_TYPE_DFLASH) {
+        if (spec->tuner && spec->tuner->enabled && !p_min_auto && impl->type == COMMON_SPECULATIVE_TYPE_DFLASH) {
             impl_params.n_max = params.n_max;
         }
         result.clear();
 
-        if (spec->tuner && spec->tuner->has_dflash_target_only_arm() &&
-                impl->type == COMMON_SPECULATIVE_TYPE_DFLASH && impl_params.n_max == 0) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_DFLASH &&
+                (!draft_allowed || (spec->tuner && spec->tuner->has_dflash_target_only_arm() && impl_params.n_max == 0))) {
             spec->curr_impl = impl.get();
             spec->last_step_target_only = true;
             LOG_DBG("%s: selected DFlash target-only arm\n", __func__);
@@ -1691,6 +1839,17 @@ llama_tokens common_speculative_draft(
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(impl_params, prompt_tgt, id_last, draft_base_pos, draft_seq_id, result);
             impl->n_call_draft++;
+        }
+
+        if (impl_params.p_min_auto && impl->type == COMMON_SPECULATIVE_TYPE_DFLASH) {
+            const auto & conf    = static_cast<common_speculative_state_dflash *>(impl.get())->draft_conf;
+            const bool   drafted = !result.empty();
+            result.resize(common_speculative_pmin_auto_keep_rows(spec->pmin_auto, conf, (int) result.size(), impl_params.n_min, (float) (ggml_time_us() - spec->t_step_start_us)));
+            if (drafted && result.empty()) {
+                spec->curr_impl = impl.get();
+                spec->last_step_target_only = true;
+                break;
+            }
         }
 
         if (result.empty()) {
@@ -1722,6 +1881,9 @@ llama_tokens common_speculative_draft(
     // store draft count for tuner feedback
     if (spec->tuner && spec->tuner->enabled) {
         spec->last_n_drafted = (int)result.size();
+    }
+    if (p_min_auto) {
+        spec->t_step_start_us = 0; // not a step of the tuner
     }
 
     return result;
@@ -1775,6 +1937,11 @@ static bool common_speculative_has_type(const common_speculative * spec, common_
     return std::any_of(spec->configs.begin(), spec->configs.end(), [type](const common_speculative_config & config) {
         return config.type == type;
     });
+}
+
+bool common_speculative_has_dflash2(const common_speculative * spec) {
+    const auto * dflash_state = common_speculative_get_dflash_state(spec);
+    return dflash_state != nullptr && dflash_state->is_dflash2;
 }
 
 static bool common_speculative_has_dflash_family(const common_speculative * spec) {
@@ -2033,6 +2200,7 @@ common_speculative_draft_result common_speculative_draft_ex(
             spec->curr_impl->type == COMMON_SPECULATIVE_TYPE_DFLASH) {
         if (auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr) {
             result.proposal_dists = dflash_state->proposal_dists;
+            result.proposal_dists.resize(std::min(result.proposal_dists.size(), result.tokens.size()));
         }
     }
 
@@ -2840,6 +3008,11 @@ bool common_speculative_commit(
     std::vector<float> mtp_hidden_state_pre;
 
     common_speculative_accept(spec, n_accepted);
+    spec->pmin_auto.n_tokens = (int) ids.size();
+    if (n_draft < spec->pmin_auto.n_rows) { // the caller cut the draft
+        spec->pmin_auto.n_rows = n_draft;
+        spec->pmin_auto.conf.resize(n_draft);
+    }
 
     if (common_speculative_has_target_features(spec) &&
             any_rejected &&
@@ -3651,7 +3824,7 @@ common_speculative_round_result common_speculative_run_round(
     auto & draft = draft_result.tokens;
     auto & proposal_dists = draft_result.proposal_dists;
     const int min_usable_draft = params.get_min_usable_stage_n_min();
-    if ((int) draft.size() < min_usable_draft || (draft.empty() && !draft_result.target_only)) {
+    if (((int) draft.size() < min_usable_draft && (params.autotune || !draft_result.target_only)) || (draft.empty() && !draft_result.target_only)) {
         return result;
     }
 

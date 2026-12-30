@@ -1031,7 +1031,7 @@ int main(int argc, char ** argv) {
                 }
 
                 const int min_usable_draft = params.speculative.get_min_usable_stage_n_min();
-                if ((int) draft.size() >= min_usable_draft && (!draft.empty() || n_predict_budget > 1)) {
+                if (((int) draft.size() >= min_usable_draft || (draft_result.target_only && !params.speculative.autotune)) && (!draft.empty() || n_predict_budget > 1)) {
                     if (common_speculative_needs_checkpoint(model)) {
                         if (!common_speculative_before_draft(
                             spec,

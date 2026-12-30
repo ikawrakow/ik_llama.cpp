@@ -118,6 +118,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
     bool ready = false;
 
     std::vector<common_speculative_token_dist> proposal_dists;
+    std::vector<float> draft_conf;
     std::mt19937 selector_rng;
     uint32_t selector_seed = LLAMA_DEFAULT_SEED;
     bool selector_rng_initialized = false;
@@ -328,6 +329,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         result.clear();
         proposal_dists.clear();
+        draft_conf.clear();
         if (!ready || target_window_rows <= 0) {
             return;
         }
@@ -412,20 +414,29 @@ struct common_speculative_state_dflash : public common_speculative_state {
                 selector_rng_initialized = true;
             }
 
+            const auto confidence = [selector_top_k](const float * path, const float * best) {
+                float sum = 0.0f;
+                for (int32_t k = 0; k < selector_top_k; ++k) {
+                    sum += std::exp(path[k] - *best);
+                }
+                return 1.0f / sum;
+            };
+            // not the sampled path: auto cuts rows after the draft is sampled, and a cut that depends on the sampled tokens changes the output distribution
+            for (int32_t pos = 1, top = 0; params.p_min_auto && pos < n_positions_used; ++pos) {
+                const float * path = scores.data() + ((size_t) pos * selector_top_k + top) * selector_top_k;
+                const float * best = std::max_element(path, path + selector_top_k);
+                draft_conf.push_back(confidence(path, best));
+                top = (int32_t) std::distance(path, best);
+            }
+
             int32_t predecessor = 0;
             for (int32_t pos = 1; pos < n_positions_used; ++pos) {
                 const float * row = scores.data() + (size_t) pos * selector_top_k * selector_top_k;
                 const float * path = row + (size_t) predecessor * selector_top_k;
                 const float * best = std::max_element(path, path + selector_top_k);
 
-                if (pos > std::max(1, params.n_min) && params.p_min > 0.0f) {
-                    float sum = 0.0f;
-                    for (int32_t k = 0; k < selector_top_k; ++k) {
-                        sum += std::exp(path[k] - *best);
-                    }
-                    if (1.0f / sum < params.p_min) {
-                        break;
-                    }
+                if (pos > std::max(1, params.n_min) && params.p_min > 0.0f && confidence(path, best) < params.p_min) {
+                    break;
                 }
 
                 common_speculative_token_dist dist;

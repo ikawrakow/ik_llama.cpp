@@ -174,6 +174,7 @@ common_params_speculative common_params_speculative::with_stage_overrides(const 
     }
     if (stage.has_p_min_override()) {
         result.p_min = stage.p_min;
+        result.p_min_auto = stage.p_min_auto;
     }
     if (stage.has_mtp_heads_override()) {
         result.mtp_heads = stage.mtp_heads;
@@ -1155,7 +1156,11 @@ static void common_speculative_stage_apply_kv(
         return;
     }
     if (key == "p_min") {
-        stage.p_min = std::stof(value_raw);
+        stage.p_min_auto = value_raw == "auto";
+        if (stage.p_min_auto && stage.type != COMMON_SPECULATIVE_TYPE_DFLASH) {
+            throw std::invalid_argument("speculative stage p_min=auto is supported for DFlash2 only (stage type dflash)");
+        }
+        stage.p_min = stage.p_min_auto ? 0.0f : std::stof(value_raw);
         if (stage.p_min < 0.0f) {
             throw std::invalid_argument("speculative stage p_min must be >= 0");
         }
@@ -1821,6 +1826,11 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
     }
     if (arg == "--spec-autotune") {
         params.speculative.autotune = true;
+        return true;
+    }
+    if (arg == "--spec-max-loss") {
+        CHECK_ARG
+        params.speculative.max_loss = std::stof(argv[i]);
         return true;
     }
     if (arg == "--chunks") {
@@ -3807,10 +3817,12 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                               "if argv is passed directly without shell unescaping, the parser also accepts escaped commas as \\,\n"
                                                               "examples: --spec-type mtp:n_max=1,p_min=0.0\n"
                                                               "          --model-draft draft.gguf --spec-type dflash:n_max=4\n"
+                                                              "          --model-draft dflash2.gguf --spec-type dflash:n_max=7,p_min=auto\n"
                                                               "          --spec-type ngram-mod:n_max=64,n_min=2,ngram_size_n=8 --spec-type mtp:n_max=1,p_min=0.0\n"
                                                               "          --spec-type \"suffix:n_max=16,n_min=2,suffix_min_match_len=5,suffix_max_depth=64,suffix_corpus='/tmp/spec,type-corpus.json'\"\n"
                                                               "legacy --spec-stage, --draft-*, --spec-ngram-*, --suffix-* and -mtp flags are rejected" });
     options.push_back({ "*", "--spec-autotune",          "automatically tune speculative params to maximize tokens/sec" });
+    options.push_back({ "*", "--spec-max-loss F",        "for p_min=auto (DFlash2): budget for the time that drafting may lose against decoding without it, as a fraction, plus one draft call for each request; the first 8 draft calls are not gated (default: 0.01)" });
 
     options.push_back({ "retrieval" });
     options.push_back({ "retrieval",   "       --context-file FNAME",   "file to load context from (repeat to specify multiple files)" });
