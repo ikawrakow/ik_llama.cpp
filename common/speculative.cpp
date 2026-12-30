@@ -302,10 +302,7 @@ struct common_speculative_state_mtp : public common_speculative_state {
         , ctx_mtp(ctx_mtp)
         , constant_draft_positions(constant_draft_positions)
     {
-        struct common_params_sampling sparams;
-        sparams.samplers_sequence = {
-            llama_sampler_type::DIST,
-        };
+        common_params_sampling sparams = { .samplers_sequence = { llama_sampler_type::DIST } };
         smpl = common_sampler_init(llama_get_model(ctx_mtp), sparams);
         llama_set_mtp_target_context(ctx_mtp, ctx_tgt);
         n_embd = llama_mtp_state_n_embd(ctx_mtp);
@@ -426,11 +423,12 @@ struct common_speculative_state_draft : public common_speculative_state {
         batch = llama_batch_init(llama_n_batch(ctx_dft), 0, 1);
         smpl = nullptr;
         {
-            struct common_params_sampling params;
-            params.top_k = 10;
-            params.samplers_sequence = {
-                llama_sampler_type::TOP_K,
-                llama_sampler_type::DIST, // needed to get probabilities
+            common_params_sampling params = {
+                .top_k = 10,
+                .samplers_sequence = {
+                    llama_sampler_type::TOP_K,
+                    llama_sampler_type::DIST, // needed to get probabilities
+                },
             };
             smpl = common_sampler_init(llama_get_model(ctx_dft), params);
         }
