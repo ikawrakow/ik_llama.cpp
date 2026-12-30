@@ -3520,10 +3520,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
                 mapper = std::make_unique<common_chat_peg_gemma4_mapper>(msg);
             } else if (params.format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
                 mapper = std::make_unique<common_chat_peg_minimax_m3_mapper>(msg);
-            } else if (params.format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER) {
-                mapper = std::make_unique<common_chat_peg_mapper>(msg, /* trim_string_values = */ false);
             } else {
-                mapper = std::make_unique<common_chat_peg_mapper>(msg);
+                mapper = std::make_unique<common_chat_peg_mapper>(msg, /* trim_string_values = */ false);
             }
             mapper->from_ast(ctx.ast, result);
 
@@ -3545,10 +3543,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         mapper = std::make_unique<common_chat_peg_gemma4_mapper>(msg);
     } else if (params.format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
         mapper = std::make_unique<common_chat_peg_minimax_m3_mapper>(msg);
-    } else if (params.format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER) {
-        mapper = std::make_unique<common_chat_peg_mapper>(msg, /* trim_string_values = */ false);
     } else {
-        mapper = std::make_unique<common_chat_peg_mapper>(msg);
+        mapper = std::make_unique<common_chat_peg_mapper>(msg, /* trim_string_values = */ false);
     }
     mapper->from_ast(ctx.ast, result);
 

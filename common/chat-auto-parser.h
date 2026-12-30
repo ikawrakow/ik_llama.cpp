@@ -201,6 +201,7 @@ struct tool_arguments_analysis {
     std::string name_suffix;   // e.g., ">", "</arg_key>", "\":"
     std::string value_prefix;  // e.g., "", "<arg_value>", ""
     std::string value_suffix;  // e.g., "</param>", "</arg_value>", ""
+    std::string value_end_space;  // whitespace between a value and value_suffix, e.g., "\n", ""
     std::string separator;     // e.g., "", "\n", ","
 };
 

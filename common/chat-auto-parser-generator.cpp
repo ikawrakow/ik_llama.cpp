@@ -358,6 +358,11 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
     if (trimmed_suffix != arguments.value_suffix && !arguments.name_prefix.empty()) {
         value_end.push_back(trimmed_suffix + arguments.name_prefix);
     }
+    if (!arguments.value_end_space.empty()) {
+        for (size_t i = 0, n = value_end.size(); i < n; i++) {
+            value_end.push_back(arguments.value_end_space + value_end[i]);
+        }
+    }
     auto until_suffix = p.rule("until-suffix", p.until_one_of(value_end));
 
     common_peg_parser tool_choice = p.choice();
@@ -392,7 +397,7 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
                                     p.json(), "tool-" + name + "-arg-" + param_name + "-schema",
                                     common_schema_with_root(param_schema, params), false)) +
                                     p.space()) +
-                           p.tool_arg_close(p.optspace(arguments.value_suffix)));
+                           p.tool_arg_close(p.optspace(arguments.value_end_space + arguments.value_suffix)));
 
             auto named_arg = p.rule("tool-" + name + "-arg-" + param_name, arg);
             if (is_required) {
