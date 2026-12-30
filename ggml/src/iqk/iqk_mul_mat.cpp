@@ -2040,7 +2040,7 @@ IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repea
 
     const float scale = 1.0f / sqrtf((float) head_dim);
 
-    float S[head_dim*kRows];
+    alignas(32) float S[head_dim*kRows];
 
     for (int task = first; task < last; ++task) {
         const int h_idx = task / nblock;
