@@ -1009,6 +1009,124 @@ json oaicompat_chat_params_parse(
 // tokenizer and input processing utils
 //
 
+void server_validate_completion_params(json & data) {
+    if (!data.is_object()) {
+        throw std::invalid_argument("request body must be a JSON object");
+    }
+    // the slot launch reads some of these with find()/contains() and would
+    // choke on an explicit null: drop them, null means "not set"
+    for (const char * key : { "repeat_last_n", "dry_penalty_last_n", "grammar_lazy", "preserved_tokens",
+                              "grammar_triggers", "chat_format", "reasoning_format", "chat_parser", "system_prompt" }) {
+        const auto it = data.find(key);
+        if (it != data.end() && it->is_null()) {
+            data.erase(it);
+        }
+    }
+    auto field = [&data](const char * key) -> const json * {
+        const auto it = data.find(key);
+        return it == data.end() || it->is_null() ? nullptr : &*it;
+    };
+    auto fail = [](const std::string & msg) {
+        throw std::invalid_argument("Invalid request parameter: " + msg);
+    };
+
+    // a non-string would silently become "" and clear the server's system prompt
+    if (const json * v = field("system_prompt")) {
+        if (!v->is_string()) {
+            fail("\"system_prompt\" must be a string");
+        }
+    }
+
+    for (const char * key : { "repeat_last_n", "dry_penalty_last_n" }) {
+        if (const json * v = field(key)) {
+            // any JSON number, like the other sampling fields: 32.0 is read as 32
+            if (!v->is_number()) {
+                fail(std::string("\"") + key + "\" must be a number");
+            }
+            const double n = v->get<double>();
+            if (n < -1 || n > INT32_MAX) {
+                fail(std::string("\"") + key + "\" must be >= -1 (-1 = context size, 0 = disabled)");
+            }
+        }
+    }
+
+    const json * lazy = field("grammar_lazy");
+    if (lazy && !lazy->is_boolean()) {
+        fail("\"grammar_lazy\" must be a boolean");
+    }
+
+    if (const json * v = field("preserved_tokens")) {
+        if (!v->is_array()) {
+            fail("\"preserved_tokens\" must be an array of strings");
+        }
+        for (const auto & t : *v) {
+            if (!t.is_string()) {
+                fail("\"preserved_tokens\" must be an array of strings");
+            }
+        }
+    }
+
+    const json * triggers = field("grammar_triggers");
+    if (triggers) {
+        if (!triggers->is_array()) {
+            fail("\"grammar_triggers\" must be an array of {\"type\": int, \"value\": string} objects");
+        }
+        for (const auto & t : *triggers) {
+            if (!t.is_object()) {
+                fail("\"grammar_triggers\" entries must be objects");
+            }
+            const auto type = t.find("type");
+            if (type == t.end() || !type->is_number_integer()) {
+                fail("\"grammar_triggers\" entry \"type\" must be an integer");
+            }
+            const int64_t ty = type->get<int64_t>();
+            // token triggers are derived by the server from words; a request may
+            // only pass word (1), pattern (2) or pattern_full (3)
+            if (ty != COMMON_GRAMMAR_TRIGGER_TYPE_WORD &&
+                ty != COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN && ty != COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL) {
+                fail("\"grammar_triggers\" entry \"type\" must be 1 (word), 2 (pattern) or 3 (pattern_full), got " + std::to_string(ty));
+            }
+            const auto value = t.find("value");
+            if (value == t.end() || !value->is_string()) {
+                fail("\"grammar_triggers\" entry \"value\" must be a string");
+            }
+        }
+    }
+
+    // grammar_lazy is read only when the grammar is not derived from json_schema
+    const bool uses_schema = field("json_schema") != nullptr && field("grammar") == nullptr;
+    if (!uses_schema && lazy && lazy->get<bool>() && (!triggers || triggers->empty())) {
+        fail("\"grammar_lazy\" is true but \"grammar_triggers\" is empty");
+    }
+
+    if (const json * v = field("chat_format")) {
+        if (!v->is_number_integer()) {
+            fail("\"chat_format\" must be an integer");
+        }
+        const int64_t f = v->get<int64_t>();
+        if (f < 0 || f >= COMMON_CHAT_FORMAT_COUNT) {
+            fail("\"chat_format\" out of range: " + std::to_string(f));
+        }
+    }
+
+    if (const json * v = field("reasoning_format")) {
+        if (!v->is_string()) {
+            fail("\"reasoning_format\" must be a string");
+        }
+        try {
+            common_reasoning_format_from_name(v->get<std::string>());
+        } catch (const std::exception &) {
+            fail("\"reasoning_format\" must be one of none, auto, deepseek, deepseek-legacy");
+        }
+    }
+
+    if (const json * v = field("chat_parser")) {
+        if (!v->is_string()) {
+            fail("\"chat_parser\" must be a string");
+        }
+    }
+}
+
 bool json_is_array_of_numbers(const json& data) {
     if (data.is_array()) {
         for (const auto& e : data) {
