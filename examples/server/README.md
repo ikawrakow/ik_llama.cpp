@@ -213,6 +213,8 @@ model:
       --spec-type SPEC[:k=v,...]
                 canonical speculative stage entry; repeat for a supported two-stage chain
                 examples: --spec-type mtp:n_max=1,p_min=0.0
+                --model-draft draft.gguf --spec-type dflash:n_max=4
+                --model-draft dflash2.gguf --spec-type dflash:n_max=7,p_min=auto
                 --spec-type ngram-mod:n_max=64,n_min=2,ngram_size_n=8 --spec-type mtp:n_max=1,p_min=0.0
   -mu,   --model-url MODEL_URL    model download url (default: unused)
   -hfr,  --hf-repo REPO           Hugging Face model repository (default: unused)

@@ -113,6 +113,8 @@ Each `--spec-type` entry defines one speculative stage. Repeat it to configure t
 |------|-------------|
 | `none` | No speculative decoding |
 | `draft` | Draft-model speculative decoding; pair with `-md/--model-draft` |
+| `dflash` | DFlash or DFlash2 drafter; pair with `-md/--model-draft` |
+| `dspark` | DSpark drafter; pair with `-md/--model-draft` |
 | `mtp` | Embedded or assistant-backed MTP |
 | `ngram-cache` | Use n-gram cache lookup |
 | `ngram-simple` | Use simple n-gram pattern matching |
@@ -125,9 +127,9 @@ Canonical stage keys:
 
 | Key | Meaning |
 |-----|---------|
-| `n_max` | Maximum drafted tokens for that stage |
-| `n_min` | Minimum usable drafted tokens for that stage |
-| `p_min` | Minimum speculative probability threshold (0.5 by default for DFlash2) |
+| `n_max` | Maximum drafted tokens for that stage (16 by default) |
+| `n_min` | Minimum usable drafted tokens for that stage (0 by default). For DFlash2 also the number of draft positions that `p_min` does not cut |
+| `p_min` | Minimum speculative probability threshold (0.75 by default, 0.5 for DFlash2). Used by `draft`, `dflash`, `dspark`, `suffix`, and by `mtp` when `n_max` is above 1; the n-gram types ignore it. `auto` (DFlash2 only): the draft length comes from measured times, see `--spec-max-loss` |
 | `heads` | MTP heads to use; `1` is the default, while values above `1` and `0` (all model heads) are experimental |
 | `ngram_size_n` | Lookup n-gram size |
 | `ngram_size_m` | Draft m-gram size |
@@ -161,6 +163,9 @@ Examples:
 
 # Draft-model speculation
 ./llama-server [...] --model-draft draft.gguf --spec-type draft:n_max=4,p_min=0.0
+
+# DFlash2 with automatic draft length
+./llama-server [...] --model-draft dflash2.gguf --spec-type dflash:n_max=7,p_min=auto
 
 # Two-stage self-spec -> MTP fallback
 ./llama-server [...] \
