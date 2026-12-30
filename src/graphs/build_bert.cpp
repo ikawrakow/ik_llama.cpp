@@ -94,7 +94,7 @@ ggml_cgraph * llm_build_context::build_bert() {
 
         if (cparams.flash_attn) {
             // non-causal flash attention: K/V in F16, no transposed V copy, no n_tokens x n_tokens KQ tensor
-            // K/V are padded to the width of the mask (a multiple of 32 tokens), see build_inp_KQ_mask
+            // K/V are padded to the width of the mask (see build_inp_KQ_mask_enc_fa)
             const int n_pad = int(KQ_mask->ne[0] - n_tokens);
             struct ggml_tensor * Vcur3 = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
             if (n_pad > 0) {
