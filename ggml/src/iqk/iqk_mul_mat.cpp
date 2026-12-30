@@ -2032,6 +2032,7 @@ IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repea
         const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
         const float * state_in, float * out_data, float * state_out, int ith, int nth) {
     constexpr int kRows = 32;
+    static_assert(kRows == 32);
     static_assert(head_dim % kRows == 0);
     constexpr int nblock = head_dim/kRows;
     const int ntask = n_heads * n_seqs * nblock;
@@ -2041,9 +2042,7 @@ IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repea
 
     const float scale = 1.0f / sqrtf((float) head_dim);
 
-    float S[head_dim*kRows];
-    float v_new_buf[kRows];
-    float v_prime[kRows], out_val[kRows];
+    alignas(32) float S[head_dim*kRows];
 
     for (int task = first; task < last; ++task) {
         const int h_idx = task / nblock;
@@ -2086,38 +2085,49 @@ IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repea
 
             float * out_t = out_data + out_head_offset + t * out_token_stride;
 
-            std::memset(v_prime, 0, kRows*sizeof(float));
-            std::memset(out_val, 0, kRows*sizeof(float));
+            __m256 vp0 = _mm256_setzero_ps(), vp1 = _mm256_setzero_ps(), vp2 = _mm256_setzero_ps(), vp3 = _mm256_setzero_ps();
+            __m256 ov0 = _mm256_setzero_ps(), ov1 = _mm256_setzero_ps(), ov2 = _mm256_setzero_ps(), ov3 = _mm256_setzero_ps();
             for (int col = 0; col < head_dim; ++col) {
-                const float k_col = k_t[col];
-                const float q_col = q_t[col];
-                for (int row = 0; row < kRows; ++row) {
-                    const float s = S[row + col * kRows];
-                    v_prime[row] += s * k_col;
-                    out_val[row] += s * q_col;
-                }
-            }
-            for (int row = 0; row < kRows; ++row) {
-                const float v_new = v_t[row] * beta_val - v_prime[row] * beta_val * decay;
-                v_new_buf[row] = v_new;
-                out_t[row] = out_val[row] * decay * scale + v_new * attn_score;
+                const float * sc = S + col * kRows;
+                const auto vk = _mm256_set1_ps(k_t[col]);
+                const auto vq = _mm256_set1_ps(q_t[col]);
+                const auto s0 = _mm256_loadu_ps(sc +  0);
+                const auto s1 = _mm256_loadu_ps(sc +  8);
+                const auto s2 = _mm256_loadu_ps(sc + 16);
+                const auto s3 = _mm256_loadu_ps(sc + 24);
+                vp0 = _mm256_fmadd_ps(s0, vk, vp0); ov0 = _mm256_fmadd_ps(s0, vq, ov0);
+                vp1 = _mm256_fmadd_ps(s1, vk, vp1); ov1 = _mm256_fmadd_ps(s1, vq, ov1);
+                vp2 = _mm256_fmadd_ps(s2, vk, vp2); ov2 = _mm256_fmadd_ps(s2, vq, ov2);
+                vp3 = _mm256_fmadd_ps(s3, vk, vp3); ov3 = _mm256_fmadd_ps(s3, vq, ov3);
             }
 
-            auto vd = _mm256_set1_ps(decay);
-            auto vmin = _mm256_set1_ps(-1e6f);
-            auto vmax = _mm256_set1_ps( 1e6f);
+            const auto vbeta = _mm256_set1_ps(beta_val);
+            const auto vbd   = _mm256_set1_ps(beta_val * decay);
+            const auto vds   = _mm256_set1_ps(decay * scale);
+            const auto vattn = _mm256_set1_ps(attn_score);
+            const auto vn0 = _mm256_fnmadd_ps(vp0, vbd, _mm256_mul_ps(_mm256_loadu_ps(v_t +  0), vbeta));
+            const auto vn1 = _mm256_fnmadd_ps(vp1, vbd, _mm256_mul_ps(_mm256_loadu_ps(v_t +  8), vbeta));
+            const auto vn2 = _mm256_fnmadd_ps(vp2, vbd, _mm256_mul_ps(_mm256_loadu_ps(v_t + 16), vbeta));
+            const auto vn3 = _mm256_fnmadd_ps(vp3, vbd, _mm256_mul_ps(_mm256_loadu_ps(v_t + 24), vbeta));
+            _mm256_storeu_ps(out_t +  0, _mm256_fmadd_ps(vn0, vattn, _mm256_mul_ps(ov0, vds)));
+            _mm256_storeu_ps(out_t +  8, _mm256_fmadd_ps(vn1, vattn, _mm256_mul_ps(ov1, vds)));
+            _mm256_storeu_ps(out_t + 16, _mm256_fmadd_ps(vn2, vattn, _mm256_mul_ps(ov2, vds)));
+            _mm256_storeu_ps(out_t + 24, _mm256_fmadd_ps(vn3, vattn, _mm256_mul_ps(ov3, vds)));
+
+            const auto vd   = _mm256_set1_ps(decay);
+            const auto vmin = _mm256_set1_ps(-1e6f);
+            const auto vmax = _mm256_set1_ps( 1e6f);
             for (int col = 0; col < head_dim; ++col) {
-                auto vk = _mm256_set1_ps(k_t[col]);
-                for (int row = 0; row < kRows; row += 8) {
-                    auto vs = _mm256_loadu_ps(S + col * kRows + row);
-                    auto vn = _mm256_loadu_ps(v_new_buf + row);
-                    vs = _mm256_fmadd_ps(vn, vk, _mm256_mul_ps(vs, vd));
-                    auto mask_l = _mm256_cmp_ps(vs, vmin, _CMP_LT_OQ);
-                    auto mask_u = _mm256_cmp_ps(vs, vmax, _CMP_GT_OQ);
-                    vs = _mm256_or_ps(_mm256_and_ps(mask_l, vmin), _mm256_andnot_ps(mask_l, vs));
-                    vs = _mm256_or_ps(_mm256_and_ps(mask_u, vmax), _mm256_andnot_ps(mask_u, vs));
-                    _mm256_storeu_ps(S + col * kRows + row, vs);
-                }
+                const auto vk = _mm256_set1_ps(k_t[col]);
+                float * sc = S + col * kRows;
+                const auto vs0 = _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(_mm256_loadu_ps(sc +  0), vd));
+                const auto vs1 = _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(_mm256_loadu_ps(sc +  8), vd));
+                const auto vs2 = _mm256_fmadd_ps(vn2, vk, _mm256_mul_ps(_mm256_loadu_ps(sc + 16), vd));
+                const auto vs3 = _mm256_fmadd_ps(vn3, vk, _mm256_mul_ps(_mm256_loadu_ps(sc + 24), vd));
+                _mm256_storeu_ps(sc +  0, _mm256_min_ps(vmax, _mm256_max_ps(vmin, vs0)));
+                _mm256_storeu_ps(sc +  8, _mm256_min_ps(vmax, _mm256_max_ps(vmin, vs1)));
+                _mm256_storeu_ps(sc + 16, _mm256_min_ps(vmax, _mm256_max_ps(vmin, vs2)));
+                _mm256_storeu_ps(sc + 24, _mm256_min_ps(vmax, _mm256_max_ps(vmin, vs3)));
             }
         }
 
@@ -2294,6 +2304,45 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
                     _mm512_storeu_ps(state + col * head_dim + 16*j, vs);
                 }
             }
+#elif defined __AVX2__
+            static_assert(head_dim % 16 == 0);
+            std::memset(v_prime, 0, head_dim*sizeof(float));
+            std::memset(out_val, 0, head_dim*sizeof(float));
+            for (int col = 0; col < head_dim; ++col) {
+                const auto vk = _mm256_set1_ps(k_t[col]);
+                const auto vq = _mm256_set1_ps(q_t[col]);
+                const float * sc = state + col * head_dim;
+                for (int row = 0; row < head_dim; row += 16) {
+                    const auto s0 = _mm256_loadu_ps(sc + row + 0);
+                    const auto s1 = _mm256_loadu_ps(sc + row + 8);
+                    _mm256_storeu_ps(v_prime + row + 0, _mm256_fmadd_ps(s0, vk, _mm256_loadu_ps(v_prime + row + 0)));
+                    _mm256_storeu_ps(v_prime + row + 8, _mm256_fmadd_ps(s1, vk, _mm256_loadu_ps(v_prime + row + 8)));
+                    _mm256_storeu_ps(out_val + row + 0, _mm256_fmadd_ps(s0, vq, _mm256_loadu_ps(out_val + row + 0)));
+                    _mm256_storeu_ps(out_val + row + 8, _mm256_fmadd_ps(s1, vq, _mm256_loadu_ps(out_val + row + 8)));
+                }
+            }
+            const auto vbeta = _mm256_set1_ps(beta_val);
+            const auto vbd   = _mm256_set1_ps(beta_val * decay);
+            const auto vds   = _mm256_set1_ps(decay * scale);
+            const auto vattn = _mm256_set1_ps(attn_score);
+            for (int row = 0; row < head_dim; row += 8) {
+                const auto vn = _mm256_fnmadd_ps(_mm256_loadu_ps(v_prime + row), vbd, _mm256_mul_ps(_mm256_loadu_ps(v_t + row), vbeta));
+                _mm256_storeu_ps(v_new_buf + row, vn);
+                _mm256_storeu_ps(out_t + row, _mm256_fmadd_ps(vn, vattn, _mm256_mul_ps(_mm256_loadu_ps(out_val + row), vds)));
+            }
+            const auto vd   = _mm256_set1_ps(decay);
+            const auto vmin = _mm256_set1_ps(-1e6f);
+            const auto vmax = _mm256_set1_ps( 1e6f);
+            for (int col = 0; col < head_dim; ++col) {
+                const auto vk = _mm256_set1_ps(k_t[col]);
+                float * sc = state + col * head_dim;
+                for (int row = 0; row < head_dim; row += 16) {
+                    const auto vs0 = _mm256_fmadd_ps(_mm256_loadu_ps(v_new_buf + row + 0), vk, _mm256_mul_ps(_mm256_loadu_ps(sc + row + 0), vd));
+                    const auto vs1 = _mm256_fmadd_ps(_mm256_loadu_ps(v_new_buf + row + 8), vk, _mm256_mul_ps(_mm256_loadu_ps(sc + row + 8), vd));
+                    _mm256_storeu_ps(sc + row + 0, _mm256_min_ps(vmax, _mm256_max_ps(vmin, vs0)));
+                    _mm256_storeu_ps(sc + row + 8, _mm256_min_ps(vmax, _mm256_max_ps(vmin, vs1)));
+                }
+            }
 #else
             std::memset(v_prime, 0, head_dim*sizeof(float));
             std::memset(out_val, 0, head_dim*sizeof(float));
@@ -2311,25 +2360,6 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
                 v_new_buf[row] = v_new;
                 out_t[row] = out_val[row] * decay * scale + v_new * attn_score;
             }
-
-#ifdef __AVX2__
-            auto vd = _mm256_set1_ps(decay);
-            auto vmin = _mm256_set1_ps(-1e6f);
-            auto vmax = _mm256_set1_ps( 1e6f);
-            for (int col = 0; col < head_dim; ++col) {
-                auto vk = _mm256_set1_ps(k_t[col]);
-                for (int row = 0; row < head_dim; row += 8) {
-                    auto vs = _mm256_loadu_ps(state + col * head_dim + row);
-                    auto vn = _mm256_loadu_ps(v_new_buf + row);
-                    vs = _mm256_fmadd_ps(vn, vk, _mm256_mul_ps(vs, vd));
-                    auto mask_l = _mm256_cmp_ps(vs, vmin, _CMP_LT_OQ);
-                    auto mask_u = _mm256_cmp_ps(vs, vmax, _CMP_GT_OQ);
-                    vs = _mm256_or_ps(_mm256_and_ps(mask_l, vmin), _mm256_andnot_ps(mask_l, vs));
-                    vs = _mm256_or_ps(_mm256_and_ps(mask_u, vmax), _mm256_andnot_ps(mask_u, vs));
-                    _mm256_storeu_ps(state + col * head_dim + row, vs);
-                }
-            }
-#else
             for (int col = 0; col < head_dim; ++col) {
                 const float k_col = k_t[col];
                 for (int row = 0; row < head_dim; ++row) {
@@ -2338,7 +2368,6 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
                     state[row + col * head_dim] = fminf(fmaxf(s, -1e6f), 1e6f);
                 }
             }
-#endif
 #endif
 
             if (saved_steps && t + 1 < n_tokens) {
