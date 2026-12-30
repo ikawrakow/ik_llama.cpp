@@ -21,6 +21,10 @@
 #include <algorithm>
 #include <numeric>
 
+#if defined __linux__
+#include <unistd.h>
+#endif
+
 #include "ggml-impl.h"
 #include "ggml-quants.h"
 #include "iqk_mul_mat.h"
@@ -63,11 +67,11 @@ namespace {
 struct MulMat {
     std::array<mul_mat_t, IQK_MAX_NY> funcs = {};
     mul_mat_t func16 = nullptr;
-    inline void mul_mat_NxM(int n, const void * vx, size_t bx, DataInfo& info, int nrc_x, int nrc_y) {
+    inline void mul_mat_NxM(int n, const void * vx, size_t bx, DataInfo& info, int nrc_x, int nrc_y, int x_step = 0) {
 #ifdef __aarch64__
-        constexpr int k_x_step = 64; //8192; // Tiling does not seem to help on my M2 Max (but difference to tiling is small)
+        const int k_x_step = x_step > 0 ? x_step : 64; //8192; // Tiling does not seem to help on my M2 Max (but difference to tiling is small)
 #else
-        constexpr int k_x_step = 64; // This works best on my Ryzen-7950X (but differences to other tile size are small)
+        const int k_x_step = x_step > 0 ? x_step : 64; // This works best on my Ryzen-7950X (but differences to other tile size are small)
 #endif
         if (func16 && nrc_y >= 16) {
             int n_step = (nrc_y - info.cur_y)/16;
@@ -702,6 +706,23 @@ static void convert_f8_q80(ggml_type type, int typeA, int n, const void * vx, si
     }
 }
 
+static size_t get_l2_cache_size() {
+#if defined __linux__ && defined _SC_LEVEL2_CACHE_SIZE
+    static const long size = sysconf(_SC_LEVEL2_CACHE_SIZE);
+    return size > 0 ? size : 0;
+#else
+    return 0;
+#endif
+}
+
+static int repacked_x_step(size_t row_size_qx, size_t size_y) {
+    constexpr int k_x_step = 32;
+    const size_t l2_size = get_l2_cache_size();
+    if (l2_size == 0 || size_y <= l2_size) return k_x_step;
+    const int nblock = (l2_size/4/row_size_qx + k_x_step/2)/k_x_step;
+    return k_x_step*std::max(1, nblock);
+}
+
 static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -808,12 +829,11 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
              dequant_type != etypeA && MulMat::prepare(dequant_type, typeB, ne00, mm, Ny) &&
              Nx%MulMat::num_rows(ggml_type(dequant_type)) == 0) {
 
-        constexpr int k_x_step = 32;
-
         auto num_rows = MulMat::num_rows(ggml_type(dequant_type));
         GGML_ASSERT(Nx%num_rows == 0);
         size_t row_size_qx = ggml_row_size(dequant_type, ne00);
         size_t row_size_qy = strideB;
+        const int k_x_step = repacked_x_step(row_size_qx, Ny*row_size_qy);
 
         auto& f = thread_local_work_buffer();
 
@@ -830,7 +850,7 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
                 mul_mat_f8_ks_repacked(mm, ne00, f.data(), row_size_qx,
                         (const char *)A + ix*strideA, strideA, info, nrc_x, last_y);
             } else {
-                mm.mul_mat_NxM(ne00, f.data(), row_size_qx, info, nrc_x, last_y);
+                mm.mul_mat_NxM(ne00, f.data(), row_size_qx, info, nrc_x, last_y, nrc_x);
             }
         });
 
