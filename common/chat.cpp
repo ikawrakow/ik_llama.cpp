@@ -520,118 +520,32 @@ std::string common_chat_format_single(const struct common_chat_templates * tmpls
     // format chat with new_msg
     inputs.add_generation_prompt = add_ass;
     auto fmt_new_msg             = common_chat_templates_apply(tmpls, inputs).prompt;
-
-    size_t prefix_len = 0;
-    if (!past_msg.empty()) {
-        if (fmt_new_msg.size() >= fmt_past_msg.size() &&
-            fmt_new_msg.compare(0, fmt_past_msg.size(), fmt_past_msg) == 0) {
-            prefix_len = fmt_past_msg.size();
-        } else {
-            // Some Jinja templates strip earlier thinking blocks once a follow-up turn is appended,
-            // or append a trailing prompt even when add_generation_prompt is false.
-            // Measure the boundary using sentinels while preserving past_msg roles so templates
-            // that require a user turn (e.g. Qwen3.5) do not throw.
-            const std::string prev_sentinel = "__IK_CHAT_PREV_SENTINEL_4C8E2A__";
-            const std::string new_sentinel  = "__IK_CHAT_FORMAT_SINGLE_SENTINEL_9F3A7C__";
-
-            common_chat_templates_inputs marker_inputs;
-            marker_inputs.use_jinja             = use_jinja;
-            marker_inputs.add_bos               = tmpls->add_bos;
-            marker_inputs.add_eos               = tmpls->add_eos;
-            marker_inputs.messages              = past_msg;
-            common_chat_msg marker_msg          = new_msg;
-            marker_msg.content                  = new_sentinel;
-            marker_inputs.messages.push_back(marker_msg);
-            marker_inputs.add_generation_prompt = false;
-            const auto fmt_marker   = common_chat_templates_apply(tmpls, marker_inputs).prompt;
-            const auto sentinel_pos = fmt_marker.find(new_sentinel);
-
-            auto lcp_len = [](const std::string & a, const std::string & b) {
-                const size_t n = std::min(a.size(), b.size());
-                size_t k = 0;
-                while (k < n && a[k] == b[k]) {
-                    k++;
-                }
-                return k;
-            };
-            auto lcs_len = [](const std::string & a, const std::string & b) {
-                const size_t n = std::min(a.size(), b.size());
-                size_t k = 0;
-                while (k < n && a[a.size() - 1 - k] == b[b.size() - 1 - k]) {
-                    k++;
-                }
-                return k;
-            };
-
-            bool resolved = false;
-            if (sentinel_pos != std::string::npos) {
-                std::vector<common_chat_msg> probe_msgs = past_msg;
-                probe_msgs.back().content = prev_sentinel;
-                probe_msgs.back().reasoning_content.clear();
-                common_chat_templates_inputs probe_inputs;
-                probe_inputs.use_jinja             = use_jinja;
-                probe_inputs.add_bos               = tmpls->add_bos;
-                probe_inputs.add_eos               = tmpls->add_eos;
-                probe_inputs.add_generation_prompt = false;
-                probe_inputs.messages              = probe_msgs;
-                const auto fmt_p_only = common_chat_templates_apply(tmpls, probe_inputs).prompt;
-                probe_inputs.messages.push_back(marker_msg);
-                const auto fmt_p_both = common_chat_templates_apply(tmpls, probe_inputs).prompt;
-                const auto p_pos_only = fmt_p_only.find(prev_sentinel);
-                const auto p_pos_both = fmt_p_both.find(prev_sentinel);
-                const auto n_pos_both = fmt_p_both.find(new_sentinel);
-                if (p_pos_only != std::string::npos && p_pos_both != std::string::npos &&
-                    n_pos_both != std::string::npos && n_pos_both >= p_pos_both + prev_sentinel.size()) {
-                    const std::string past_tail = fmt_p_only.substr(p_pos_only + prev_sentinel.size());
-                    const std::string bridge    = fmt_p_both.substr(p_pos_both + prev_sentinel.size(),
-                                                                    n_pos_both - (p_pos_both + prev_sentinel.size()));
-                    size_t turn_open_len = 0;
-                    if (bridge.size() >= past_tail.size() && bridge.compare(0, past_tail.size(), past_tail) == 0) {
-                        turn_open_len = bridge.size() - past_tail.size();
-                    } else {
-                        try {
-                            common_chat_templates_inputs single_inputs;
-                            single_inputs.use_jinja             = use_jinja;
-                            single_inputs.add_bos               = false;
-                            single_inputs.add_eos               = false;
-                            single_inputs.add_generation_prompt = false;
-                            single_inputs.messages.push_back(marker_msg);
-                            const auto fmt_single = common_chat_templates_apply(tmpls, single_inputs).prompt;
-                            const auto s_pos      = fmt_single.find(new_sentinel);
-                            if (s_pos != std::string::npos) {
-                                turn_open_len = lcs_len(bridge, fmt_single.substr(0, s_pos));
-                            }
-                        } catch (const std::exception &) {
-                        }
-                        if (turn_open_len == 0) {
-                            turn_open_len = bridge.size() - lcp_len(past_tail, bridge);
-                        }
-                    }
-                    if (sentinel_pos >= turn_open_len && fmt_new_msg.size() >= sentinel_pos - turn_open_len) {
-                        prefix_len = sentinel_pos - turn_open_len;
-                        resolved   = true;
-                    }
-                }
-            }
-            if (!resolved) {
-                if (fmt_new_msg.size() < fmt_past_msg.size()) {
-                    LOG_ERR("============================================ Oops: new message is of length %zu, past message is %zu\n", fmt_new_msg.size(), fmt_past_msg.size());
-                    LOG_ERR("=== past message: <%s>\n", fmt_past_msg.c_str());
-                    LOG_ERR("=== new  message: <%s>\n", fmt_new_msg.c_str());
-                    throw std::runtime_error("Failed to apply chat template");
-                }
-                prefix_len = fmt_past_msg.size();
-            }
+    size_t pos = std::mismatch(fmt_past_msg.begin(), fmt_past_msg.end(), fmt_new_msg.begin(), fmt_new_msg.end()).first - fmt_past_msg.begin();
+    if (pos < fmt_past_msg.size()) {
+        // The template changed the last turn of the history (e.g. removed its thinking). Format again with a
+        // marker as the content of that turn: the history ends where the text after the marker ends.
+        const std::string marker = "__COMMON_CHAT_FORMAT_SINGLE__";
+        inputs.messages.pop_back();
+        inputs.messages.back().content = marker;
+        inputs.messages.back().content_parts.clear();
+        inputs.add_generation_prompt = false;
+        const auto past = common_chat_templates_apply(tmpls, inputs).prompt;
+        inputs.messages.push_back(new_msg);
+        inputs.add_generation_prompt = add_ass;
+        const auto next = common_chat_templates_apply(tmpls, inputs).prompt;
+        const size_t a = past.find(marker), b = next.find(marker);
+        if (a != std::string::npos && b != std::string::npos && next.compare(b, past.size() - a, past, a, std::string::npos) == 0) {
+            pos         = b + past.size() - a;
+            fmt_new_msg = next;
         }
     }
-
     std::ostringstream ss;
     // if the past_msg ends with a newline, we must preserve it in the formatted version
-    if (add_ass && prefix_len > 0 && fmt_new_msg[prefix_len - 1] == '\n') {
+    if (add_ass && pos > 0 && fmt_new_msg[pos - 1] == '\n') {
         ss << "\n";
     }
     // get the diff part
-    ss << fmt_new_msg.substr(prefix_len);
+    ss << fmt_new_msg.substr(pos);
     return ss.str();
 }
 
@@ -1237,10 +1151,44 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.prefix(inputs.generation_prompt, "<|channel>"));
 
+        // With tools, the model may start a tool call without closing the thought channel. A thought
+        // that is closed later keeps everything before <channel|> as reasoning, tool call syntax
+        // included. While streaming, the text from an unclosed "<|tool_call>call:" on is held back
+        // until <channel|> arrives or the generation ends, so a call quoted in the thought is never
+        // reported as a tool call.
+        const bool allow_unclosed_call = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && !has_response_format;
+        auto thought_body = [&](const std::function<common_peg_parser(const common_peg_parser &)> & tag) {
+            if (!allow_unclosed_call) {
+                return tag(p.until("<channel|>")) + p.literal("<channel|>");
+            }
+            const std::string call_open = "<|tool_call>call:";
+            // <channel|> comes later: in a partial parse the end of the input means "maybe later", so
+            // the quoted call waits; in the final parse (FINAL_INPUT) it means "never"
+            auto closed_later = p.peek(p.until("<channel|>") + p.negate(p.end()) + p.literal("<channel|>"));
+            auto quoted_call  = closed_later + tag(p.literal(call_open) + p.until_one_of({"<channel|>", call_open}));
+            // a complete, well-formed call of one of the tools (the arguments are checked with the
+            // same rule as the tool call itself)
+            auto known_call = p.choice();
+            foreach_function(inputs.tools, [&](const json & tool) {
+                // <tool_call|> must be present first: the parser is lenient at the end of the input,
+                // so a call cut off inside its arguments would otherwise ask for more input
+                const std::string open = call_open + tool.at("function").at("name").get<std::string>() + "{";
+                known_call |= p.peek(p.literal(open) + p.until("<tool_call|>") + p.negate(p.end()) + p.literal("<tool_call|>")) +
+                              p.literal(open.substr(0, open.size() - 1)) + p.ref("gemma4-dict") + p.literal("<tool_call|>");
+            });
+            // the thought ends at a call only if nothing but calls follows it up to the end of the
+            // output; a call mentioned while thinking, or a malformed one, stays reasoning
+            auto calls = inputs.parallel_tool_calls ? p.one_or_more(known_call) : known_call;
+            auto unclosed_call = p.peek(calls + p.space() + p.end());
+            // a call cut off at the end of the output (token limit) stays reasoning, as before
+            auto cut_off = tag(p.until("<channel|>")) + p.end();
+            return tag(p.until_one_of({"<channel|>", call_open})) + p.zero_or_more(quoted_call) +
+                   (p.literal("<channel|>") | unclosed_call | cut_off);
+        };
         if (extract_reasoning) {
-            p.rule("thought", p.literal("<|channel>thought") + p.space() + p.reasoning(p.until("<channel|>")) + p.literal("<channel|>"));
+            p.rule("thought", p.literal("<|channel>thought") + p.space() + thought_body([&](const common_peg_parser & x) { return p.reasoning(x); }));
         } else {
-            p.rule("thought", p.content(p.literal("<|channel>thought") + p.space() + p.until("<channel|>") + p.literal("<channel|>")));
+            p.rule("thought", p.content(p.literal("<|channel>thought") + p.space() + thought_body([](const common_peg_parser & x) { return x; })));
         }
 
         auto consume_empty_channels = p.gbnf(p.zero_or_more(p.literal("<|channel>") + p.negate(p.literal("thought"))), "");
@@ -3591,7 +3539,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.c_str());
 
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
-    if (!is_partial && params.format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER) {
+    if (!is_partial && (params.format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER || params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4)) {
         flags |= COMMON_PEG_PARSE_FLAG_FINAL_INPUT;
     }
     if (params.debug) {
