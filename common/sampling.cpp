@@ -837,6 +837,10 @@ static llama_token_data_array llama_sampling_prepare_impl(
 
     const bool    penalize_nl     = params.penalize_nl;
 
+    // an expiring bias can change the penalties in params below: that takes effect from the next token on
+    const bool    no_penalty               = !sampling_has_penalties(params);
+    const int     penalty_tokens_used_size = sampling_penalty_window_size(ctx_sampling);
+
     auto & prev = ctx_sampling->prev;
     auto & cur  = ctx_sampling->cur;
 
@@ -881,7 +885,6 @@ static llama_token_data_array llama_sampling_prepare_impl(
 
     // apply penalties
     const auto& penalty_tokens = params.use_penalty_prompt_tokens ? params.penalty_prompt_tokens : prev;
-    const int penalty_tokens_used_size = sampling_penalty_window_size(ctx_sampling);
     if (penalty_tokens_used_size) {
         // llama_token_nl() can legitimately return LLAMA_TOKEN_NULL (-1). Some vocabs (e.g. Falcon3's
         // BPE tokenizer) tokenize "\n" to zero tokens, and the loader's fallback
@@ -897,7 +900,6 @@ static llama_token_data_array llama_sampling_prepare_impl(
         // token of the vocabulary. With neutral penalties (the call returns at once) or a window
         // that is not shorter than the vocabulary, the plain call does no more work than that.
         const llama_token * last_tokens = penalty_tokens.data() + penalty_tokens.size() - penalty_tokens_used_size;
-        const bool no_penalty = !sampling_has_penalties(params);
         if (no_penalty || penalty_tokens_used_size >= n_vocab) {
             llama_sample_repetition_penalties(ctx_main, &cur_p, last_tokens, penalty_tokens_used_size,
                     penalty_repeat, penalty_freq, penalty_present);
