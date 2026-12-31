@@ -32,6 +32,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdalign.h>
 #include <stdint.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -3265,17 +3266,19 @@ struct ggml_compute_state_shared {
     int n_threads;
     int n_batch;
 
+    enum ggml_status ec;
+    bool owns_numa_barrier;
+
     // synchronization primitives
-    atomic_int n_barrier;
-    atomic_int n_barrier_passed;
+    alignas(CACHE_LINE_SIZE) atomic_int n_barrier;
+    alignas(CACHE_LINE_SIZE) atomic_int n_barrier_passed;
 
     ggml_abort_callback abort_callback; // abort ggml_graph_compute when true
     void * abort_callback_data;
 
-    atomic_int current_chunk; // currently processing chunk during mul_mat, shared between all the threads
-
-    enum ggml_status ec;
-    bool owns_numa_barrier;
+    // Waiting threads spin on n_barrier_passed, put current_chunk in next
+    // cache line to avoid conflicts/invalidation.
+    alignas(CACHE_LINE_SIZE) atomic_int current_chunk; // currently processing chunk during mul_mat, shared between all the threads
 
 #ifdef GGML_NUMA_SHARD
     // per-node chunk counters for node-owned expert rows (--numa shard), one cache line each
@@ -32542,13 +32545,13 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.cgraph_plan             =*/ cplan,
         /*.n_threads               =*/ n_threads,
         /*.n_batch                 =*/ cgraph->n_batch,
+        /*.ec                      =*/ GGML_STATUS_SUCCESS,
+        /*.owns_numa_barrier       =*/ false,
         /*.n_barrier               =*/ 0,
         /*.n_barrier_passed        =*/ 0,
         /*.abort_callback          =*/ NULL,
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
-        /*.ec                      =*/ GGML_STATUS_SUCCESS,
-        /*.owns_numa_barrier       =*/ false,
 #ifdef GGML_NUMA_SHARD
         /*.node_chunk              =*/ {{ 0 }},
 #endif
