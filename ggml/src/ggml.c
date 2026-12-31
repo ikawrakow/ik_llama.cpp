@@ -13729,20 +13729,19 @@ static void ggml_compute_forward_dup_f32(
             } else if (type_traits[dst->type].from_float) {
                 ggml_from_float_t const quantize_row_q = type_traits[dst->type].from_float;
 
-                size_t id = 0;
                 size_t rs = ggml_row_size(dst->type, ne00); //nb0 * (ne00 / ggml_blck_size(dst->type));
                 char * dst_ptr = (char *) dst->data;
 
-                for (int i03 = 0; i03 < ne03; i03++) {
-                    for (int i02 = 0; i02 < ne02; i02++) {
-                        id += rs * ir0;
-                        for (int i01 = ir0; i01 < ir1; i01 += n_packed) {
-                            const float * src0_ptr = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
-                            quantize_row_q(src0_ptr, dst_ptr + id, ne00*n_packed);
-                            id += rs*n_packed;
-                        }
-                        id += rs * (ne01 - ir1);
-                    }
+                const int64_t nrows = ggml_nrows(src0);
+                const int64_t n_per_thread = n_packed*((nrows/n_packed + nth - 1)/nth);
+                const int64_t last_row = MIN(n_per_thread*ith + n_per_thread, nrows);
+
+                for (int64_t ir = n_per_thread*ith; ir < last_row; ir += n_packed) {
+                    const int64_t i03 = ir/(ne01*ne02);
+                    const int64_t i02 = (ir - i03*ne01*ne02)/ne01;
+                    const int64_t i01 = ir - i03*ne01*ne02 - i02*ne01;
+                    const float * src0_ptr = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+                    quantize_row_q(src0_ptr, dst_ptr + ir*rs, ne00*n_packed);
                 }
             } else {
                 GGML_ABORT("fatal error"); // TODO: implement
