@@ -30208,8 +30208,18 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                     cgraph->nodes[i+3]->op == GGML_OP_ARGSORT &&
                     cgraph->nodes[i+4]->op == GGML_OP_VIEW &&
                     cgraph->nodes[i+5]->op == GGML_OP_GET_ROWS) {
-                    iqk_glm45moe_experts(cgraph->nodes[i+5], cgraph->nodes[i+4], params->ith, params->nth);
-                    i += 5;
+                    if (i + 10 < cgraph->n_nodes &&
+                        cgraph->nodes[i+6]->op == GGML_OP_RESHAPE && cgraph->nodes[i+6]->src[0] == cgraph->nodes[i+5] &&
+                        cgraph->nodes[i+7]->op == GGML_OP_SUM_ROWS && cgraph->nodes[i+7]->src[0] == cgraph->nodes[i+6] &&
+                        cgraph->nodes[i+8]->op == GGML_OP_DIV && cgraph->nodes[i+8]->src[1] == cgraph->nodes[i+7] &&
+                        cgraph->nodes[i+9]->op == GGML_OP_RESHAPE && cgraph->nodes[i+9]->src[0] == cgraph->nodes[i+8] &&
+                        cgraph->nodes[i+10]->op == GGML_OP_SCALE && cgraph->nodes[i+10]->src[0] == cgraph->nodes[i+9]) {
+                        iqk_nemochonk_experts(cgraph->nodes[i+10], cgraph->nodes[i+4], params->ith, params->nth);
+                        i += 10;
+                    } else {
+                        iqk_glm45moe_experts(cgraph->nodes[i+5], cgraph->nodes[i+4], params->ith, params->nth);
+                        i += 5;
+                    }
                 }
                 else if (fusion && unary_op == GGML_UNARY_OP_SIGMOID && i + 4 < cgraph->n_nodes &&
                     cgraph->nodes[i+1]->op == GGML_OP_RESHAPE &&

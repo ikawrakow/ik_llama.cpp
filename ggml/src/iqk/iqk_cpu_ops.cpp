@@ -385,6 +385,64 @@ void iqk_glm45moe_experts(struct ggml_tensor * dst, struct ggml_tensor * topk_vi
     }
 }
 
+void iqk_nemochonk_experts(struct ggml_tensor * dst, struct ggml_tensor * topk_view, int ith, int nth) {
+    GGML_ASSERT(topk_view->op == GGML_OP_VIEW);
+    GGML_ASSERT(dst->op == GGML_OP_SCALE);
+    auto topk     = topk_view->src[0];
+    auto topk_src = topk->src[0];
+    auto probs    = topk_src->src[0]->src[0];
+    auto t_bias   = topk_src->src[1];
+
+    auto nrows = ggml_nrows(probs);
+    auto npt   = (nrows + nth - 1)/nth;
+    auto first = npt*ith;
+    auto last  = std::min(first + npt, nrows);
+    if (last <= first) return;
+
+    int ne00 = probs->ne[0];
+    int ne0  = topk_view->ne[0];
+    GGML_ASSERT(ggml_is_contiguous(probs));
+    GGML_ASSERT(t_bias->ne[1] == 1);
+    GGML_ASSERT(t_bias->ne[0] == probs->ne[0]);
+    GGML_ASSERT(ne0 == dst->ne[1]);
+    GGML_ASSERT(ne0 <= ne00);
+
+    size_t work_size = 2*ne00;
+    auto& aux = get_work_buffer(work_size);
+
+    auto biased_values = (float *)(aux.data() + ne00);
+
+    auto bias = (const float *)t_bias->data;
+
+    float scale, b;
+    std::memcpy(&scale, dst->op_params, sizeof(scale));
+    std::memcpy(&b, dst->op_params + 1, sizeof(b));
+
+    for (int ir = first; ir < last; ++ir) {
+        auto data = (const float *)((const char *)probs->data + ir*probs->nb[1]);
+        //biased_sigmoid(ne00, data, bias, biased_values, values);
+        biased_sigmoid(ne00, data, bias, biased_values);
+        auto weights = (float *)((char *)dst->data + ir*dst->nb[2]);
+        auto ids = (int32_t *)((char *)topk->data + ir*topk->nb[1]);
+        for (int j = 0; j < ne00; ++j) aux[j] = { biased_values[j], j };
+        if (ne0 < ne00) {
+            std::partial_sort(aux.begin(), aux.begin() + ne0, aux.begin() + ne00, std::greater<std::pair<float,int>>{});
+        } else {
+            std::sort(aux.begin(), aux.begin() + ne00, std::greater<std::pair<float,int>>{});
+        }
+        float sum = 0;
+        for (int j = 0; j < ne0; ++j) {
+            weights[j] = 1/(1 + expf(-data[aux[j].second]));
+            ids[j]     = aux[j].second;
+            sum += weights[j];
+        }
+        float norm = scale/sum;
+        for (int j = 0; j < ne0; ++j) {
+            weights[j] = norm*weights[j] + b;
+        }
+    }
+}
+
 void iqk_openai_experts(struct ggml_tensor * topk, struct ggml_tensor * softmax, int ith, int nth) {
 
     auto probs    = topk->src[0];
