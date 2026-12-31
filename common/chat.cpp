@@ -527,38 +527,86 @@ std::string common_chat_format_single(const struct common_chat_templates * tmpls
             fmt_new_msg.compare(0, fmt_past_msg.size(), fmt_past_msg) == 0) {
             prefix_len = fmt_past_msg.size();
         } else {
-            // Some Jinja templates strip earlier thinking blocks once a follow-up turn is appended.
-            // Measure the formatted past prefix with a unique sentinel in new_msg and subtract its opening tag.
-            const std::string sentinel = "__IK_CHAT_FORMAT_SINGLE_SENTINEL_9F3A7C__";
+            // Some Jinja templates strip earlier thinking blocks once a follow-up turn is appended,
+            // or append a trailing prompt even when add_generation_prompt is false.
+            // Measure the boundary using sentinels while preserving past_msg roles so templates
+            // that require a user turn (e.g. Qwen3.5) do not throw.
+            const std::string prev_sentinel = "__IK_CHAT_PREV_SENTINEL_4C8E2A__";
+            const std::string new_sentinel  = "__IK_CHAT_FORMAT_SINGLE_SENTINEL_9F3A7C__";
+
             common_chat_templates_inputs marker_inputs;
             marker_inputs.use_jinja             = use_jinja;
             marker_inputs.add_bos               = tmpls->add_bos;
             marker_inputs.add_eos               = tmpls->add_eos;
             marker_inputs.messages              = past_msg;
             common_chat_msg marker_msg          = new_msg;
-            marker_msg.content                  = sentinel;
+            marker_msg.content                  = new_sentinel;
             marker_inputs.messages.push_back(marker_msg);
             marker_inputs.add_generation_prompt = false;
             const auto fmt_marker   = common_chat_templates_apply(tmpls, marker_inputs).prompt;
-            const auto sentinel_pos = fmt_marker.find(sentinel);
+            const auto sentinel_pos = fmt_marker.find(new_sentinel);
+
+            auto lcp_len = [](const std::string & a, const std::string & b) {
+                const size_t n = std::min(a.size(), b.size());
+                size_t k = 0;
+                while (k < n && a[k] == b[k]) {
+                    k++;
+                }
+                return k;
+            };
+            auto lcs_len = [](const std::string & a, const std::string & b) {
+                const size_t n = std::min(a.size(), b.size());
+                size_t k = 0;
+                while (k < n && a[a.size() - 1 - k] == b[b.size() - 1 - k]) {
+                    k++;
+                }
+                return k;
+            };
 
             bool resolved = false;
             if (sentinel_pos != std::string::npos) {
+                std::vector<common_chat_msg> probe_msgs = past_msg;
+                probe_msgs.back().content = prev_sentinel;
+                probe_msgs.back().reasoning_content.clear();
                 common_chat_templates_inputs probe_inputs;
                 probe_inputs.use_jinja             = use_jinja;
-                probe_inputs.add_bos               = false;
-                probe_inputs.add_eos               = false;
+                probe_inputs.add_bos               = tmpls->add_bos;
+                probe_inputs.add_eos               = tmpls->add_eos;
                 probe_inputs.add_generation_prompt = false;
-                common_chat_msg prev_stub;
-                prev_stub.role    = past_msg.back().role;
-                prev_stub.content = "x";
-                probe_inputs.messages.push_back(prev_stub);
-                const auto fmt_prev = common_chat_templates_apply(tmpls, probe_inputs).prompt;
+                probe_inputs.messages              = probe_msgs;
+                const auto fmt_p_only = common_chat_templates_apply(tmpls, probe_inputs).prompt;
                 probe_inputs.messages.push_back(marker_msg);
-                const auto fmt_pair = common_chat_templates_apply(tmpls, probe_inputs).prompt;
-                const auto pair_pos = fmt_pair.find(sentinel);
-                if (pair_pos != std::string::npos && pair_pos >= fmt_prev.size()) {
-                    const size_t turn_open_len = pair_pos - fmt_prev.size();
+                const auto fmt_p_both = common_chat_templates_apply(tmpls, probe_inputs).prompt;
+                const auto p_pos_only = fmt_p_only.find(prev_sentinel);
+                const auto p_pos_both = fmt_p_both.find(prev_sentinel);
+                const auto n_pos_both = fmt_p_both.find(new_sentinel);
+                if (p_pos_only != std::string::npos && p_pos_both != std::string::npos &&
+                    n_pos_both != std::string::npos && n_pos_both >= p_pos_both + prev_sentinel.size()) {
+                    const std::string past_tail = fmt_p_only.substr(p_pos_only + prev_sentinel.size());
+                    const std::string bridge    = fmt_p_both.substr(p_pos_both + prev_sentinel.size(),
+                                                                    n_pos_both - (p_pos_both + prev_sentinel.size()));
+                    size_t turn_open_len = 0;
+                    if (bridge.size() >= past_tail.size() && bridge.compare(0, past_tail.size(), past_tail) == 0) {
+                        turn_open_len = bridge.size() - past_tail.size();
+                    } else {
+                        try {
+                            common_chat_templates_inputs single_inputs;
+                            single_inputs.use_jinja             = use_jinja;
+                            single_inputs.add_bos               = false;
+                            single_inputs.add_eos               = false;
+                            single_inputs.add_generation_prompt = false;
+                            single_inputs.messages.push_back(marker_msg);
+                            const auto fmt_single = common_chat_templates_apply(tmpls, single_inputs).prompt;
+                            const auto s_pos      = fmt_single.find(new_sentinel);
+                            if (s_pos != std::string::npos) {
+                                turn_open_len = lcs_len(bridge, fmt_single.substr(0, s_pos));
+                            }
+                        } catch (const std::exception &) {
+                        }
+                        if (turn_open_len == 0) {
+                            turn_open_len = bridge.size() - lcp_len(past_tail, bridge);
+                        }
+                    }
                     if (sentinel_pos >= turn_open_len && fmt_new_msg.size() >= sentinel_pos - turn_open_len) {
                         prefix_len = sentinel_pos - turn_open_len;
                         resolved   = true;
