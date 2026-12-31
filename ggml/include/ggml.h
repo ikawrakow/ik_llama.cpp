@@ -498,6 +498,7 @@ extern "C" {
         GGML_TYPE_IQ4_XS_R8  = 223,
         GGML_TYPE_IQ1_M_R4   = 229,
         GGML_TYPE_BF16_R16   = 230,
+        GGML_TYPE_F16_R8     = 231,
         GGML_TYPE_Q6_0_R4    = 233,
         GGML_TYPE_IQ2_BN_R4  = 335,
         GGML_TYPE_IQ2_K_R4   = 337,

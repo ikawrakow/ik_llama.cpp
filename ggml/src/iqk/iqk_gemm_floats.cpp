@@ -692,8 +692,55 @@ bool iqk_convert_bf16_r16(int n, const void * vx, size_t bx, void * vy, int nrc_
 }
 #endif
 
+template <int nrc_y>
+void mul_mat_f16_r8_f32(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    constexpr int k_step = 8;
+    GGML_ASSERT(nrc_x % 16 == 0);
+    GGML_ASSERT(n % k_step == 0);
+    int nb = n/k_step;
+    QFT<float, nrc_y> y(info);
+
+    QFBase::Acc acc[2*nrc_y] = {};
+
+    for (int ix = 0; ix < nrc_x; ix += 16) {
+        auto cx1 = (const char *)vx + (ix + 0)*bx;
+        auto cx2 = (const char *)vx + (ix + 8)*bx;
+        for (int i = 0; i < nb; ++i) {
+            _Pragma("GCC unroll 8")
+            for (int k = 0; k < 8; ++k) {
+                auto val1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)cx1 + 8*i + k));
+                auto val2 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)cx2 + 8*i + k));
+                _Pragma("GCC unroll 8")
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    auto fy = _mm256_broadcast_ss(y.y[iy] + 8*i + k);
+                    acc[2*iy+0] = _mm256_fmadd_ps(val1, fy, acc[2*iy+0]);
+                    acc[2*iy+1] = _mm256_fmadd_ps(val2, fy, acc[2*iy+1]);
+                }
+            }
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            info.store(ix+0, iy, acc[2*iy+0]);
+            info.store(ix+8, iy, acc[2*iy+1]);
+            acc[2*iy] = acc[2*iy+1] = _mm256_setzero_ps();
+        }
+    }
+}
+
 bool iqk_set_kernels_float(int ne00, int typeA, int typeB, std::array<mul_mat_t, IQK_MAX_NY>& kernels) {
 
+    if (typeA == GGML_TYPE_F16_R8) {
+        if (typeB == GGML_TYPE_F32 && ne00 % 8 == 0) {
+            kernels[0] = mul_mat_f16_r8_f32<1>;
+            kernels[1] = mul_mat_f16_r8_f32<2>;
+            kernels[2] = mul_mat_f16_r8_f32<3>;
+            kernels[3] = mul_mat_f16_r8_f32<4>;
+            kernels[4] = mul_mat_f16_r8_f32<5>;
+            kernels[5] = mul_mat_f16_r8_f32<6>;
+            kernels[6] = kernels[7] = nullptr;
+            return true;
+        }
+        return false;
+    }
     if (typeA == GGML_TYPE_BF16) {
         if (ne00 % 8 || ne00 < QFBase::k_step) return false;
         switch (typeB) {
