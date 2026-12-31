@@ -270,7 +270,7 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
         size_t result_size = (V->ne[0] + 16)*rk2*sizeof(float)*Q->ne[1];
         return size + nstep_k*result_size;
     }
-    if (Q->ne[1] == 1 && Q->ne[3] == 1 && Q->ne[2]/K->ne[2] > 1 && nth >= 1 && (K->ne[1]/32 > 1 || dst->src[6])) {
+    if (Q->ne[1] == 1 && Q->ne[3] == 1 && Q->ne[2]/K->ne[2] > 1 && nth >= 1) {
         if (K->ne[2] > 1) {
             // Cover any nek1 that iqk_flash_attn_noalibi narrows to at run time.
             int nstep_k = iqk_fa_split_k_max_steps(K->ne[1], K->ne[2], nth);
@@ -280,7 +280,7 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
         }
         // With nth >= rk2 the consumer can fall through to the chunked loop, which uses up to 4*nth slots.
         int nstep_k = nth;
-        if (nth >= rk2 || (dst->src[6] && dst->src[4])) {
+        if (nth >= rk2 || K->ne[1]/32 <= 1 || (dst->src[6] && dst->src[4])) {
             nstep_k = (K->ne[1] + 31)/32;
             if (nstep_k > 4*nth) nstep_k = 4*nth;
             if (nstep_k < nth) nstep_k = nth;
