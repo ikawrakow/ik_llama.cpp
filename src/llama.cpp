@@ -15509,6 +15509,11 @@ void llama_set_abort_callback(struct llama_context * ctx, bool (*abort_callback)
 }
 
 void llama_set_embeddings(struct llama_context * ctx, bool embeddings) {
+    if (ctx->cparams.embeddings != embeddings) {
+        // the graphs of the two modes end differently (pooling or the LM head): do not reuse the previous one
+        ctx->prev.reset();
+        ctx->prev_mtp.reset();
+    }
     ctx->cparams.embeddings = embeddings;
 }
 
