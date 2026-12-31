@@ -1144,10 +1144,44 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.prefix(inputs.generation_prompt, "<|channel>"));
 
+        // With tools, the model may start a tool call without closing the thought channel. A thought
+        // that is closed later keeps everything before <channel|> as reasoning, tool call syntax
+        // included. While streaming, the text from an unclosed "<|tool_call>call:" on is held back
+        // until <channel|> arrives or the generation ends, so a call quoted in the thought is never
+        // reported as a tool call.
+        const bool allow_unclosed_call = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && !has_response_format;
+        auto thought_body = [&](const std::function<common_peg_parser(const common_peg_parser &)> & tag) {
+            if (!allow_unclosed_call) {
+                return tag(p.until("<channel|>")) + p.literal("<channel|>");
+            }
+            const std::string call_open = "<|tool_call>call:";
+            // <channel|> comes later: in a partial parse the end of the input means "maybe later", so
+            // the quoted call waits; in the final parse (FINAL_INPUT) it means "never"
+            auto closed_later = p.peek(p.until("<channel|>") + p.negate(p.end()) + p.literal("<channel|>"));
+            auto quoted_call  = closed_later + tag(p.literal(call_open) + p.until_one_of({"<channel|>", call_open}));
+            // a complete, well-formed call of one of the tools (the arguments are checked with the
+            // same rule as the tool call itself)
+            auto known_call = p.choice();
+            foreach_function(inputs.tools, [&](const json & tool) {
+                // <tool_call|> must be present first: the parser is lenient at the end of the input,
+                // so a call cut off inside its arguments would otherwise ask for more input
+                const std::string open = call_open + tool.at("function").at("name").get<std::string>() + "{";
+                known_call |= p.peek(p.literal(open) + p.until("<tool_call|>") + p.negate(p.end()) + p.literal("<tool_call|>")) +
+                              p.literal(open.substr(0, open.size() - 1)) + p.ref("gemma4-dict") + p.literal("<tool_call|>");
+            });
+            // the thought ends at a call only if nothing but calls follows it up to the end of the
+            // output; a call mentioned while thinking, or a malformed one, stays reasoning
+            auto calls = inputs.parallel_tool_calls ? p.one_or_more(known_call) : known_call;
+            auto unclosed_call = p.peek(calls + p.space() + p.end());
+            // a call cut off at the end of the output (token limit) stays reasoning, as before
+            auto cut_off = tag(p.until("<channel|>")) + p.end();
+            return tag(p.until_one_of({"<channel|>", call_open})) + p.zero_or_more(quoted_call) +
+                   (p.literal("<channel|>") | unclosed_call | cut_off);
+        };
         if (extract_reasoning) {
-            p.rule("thought", p.literal("<|channel>thought") + p.space() + p.reasoning(p.until("<channel|>")) + p.literal("<channel|>"));
+            p.rule("thought", p.literal("<|channel>thought") + p.space() + thought_body([&](const common_peg_parser & x) { return p.reasoning(x); }));
         } else {
-            p.rule("thought", p.content(p.literal("<|channel>thought") + p.space() + p.until("<channel|>") + p.literal("<channel|>")));
+            p.rule("thought", p.content(p.literal("<|channel>thought") + p.space() + thought_body([](const common_peg_parser & x) { return x; })));
         }
 
         auto consume_empty_channels = p.gbnf(p.zero_or_more(p.literal("<|channel>") + p.negate(p.literal("thought"))), "");
@@ -3498,7 +3532,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.c_str());
 
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
-    if (!is_partial && params.format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER) {
+    if (!is_partial && (params.format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER || params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4)) {
         flags |= COMMON_PEG_PARSE_FLAG_FINAL_INPUT;
     }
     if (params.debug) {

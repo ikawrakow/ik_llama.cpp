@@ -811,7 +811,7 @@ struct parser_executor {
             last_valid_pos = pos;
         }
 
-        if (last_valid_pos == ctx.input.size() && ctx.is_lenient()) {
+        if (last_valid_pos == ctx.input.size() && ctx.is_lenient() && !(ctx.flags & COMMON_PEG_PARSE_FLAG_FINAL_INPUT)) {
             // Reached the end of a partial stream, there might still be more input that we need to consume.
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, last_valid_pos);
         }
