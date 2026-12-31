@@ -71,7 +71,6 @@ static __global__ void f8_lt_scale(const char * weight, const float * scales, co
 
 static __device__ __forceinline__ float f8_lt_value(float x) { return x; }
 static __device__ __forceinline__ float f8_lt_value(nv_bfloat16 x) { return __bfloat162float(x); }
-static __device__ __forceinline__ float2 f8_lt_value(nv_bfloat162 x) { return make_float2(__bfloat162float(x.x), __bfloat162float(x.y)); }
 
 template <typename T>
 static __global__ void f8_lt_scale_add(const char * weight, const float * scales, const float * ref, const T * product, const float * other,
@@ -91,7 +90,13 @@ static __global__ void f8_lt_scale_add(const char * weight, const float * scales
             p = *(const float4 *)(product + offset);
         } else {
             const uint2 h = *(const uint2 *)(product + offset);
-            const float2 a = f8_lt_value(*(const nv_bfloat162 *)&h.x), b = f8_lt_value(*(const nv_bfloat162 *)&h.y);
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            // CUDA 12.0 has no __bfloat1622float2() for architectures older than sm_80
+            const nv_bfloat162 ha = *(const nv_bfloat162 *)&h.x, hb = *(const nv_bfloat162 *)&h.y;
+            const float2 a = make_float2(__bfloat162float(ha.x), __bfloat162float(ha.y)), b = make_float2(__bfloat162float(hb.x), __bfloat162float(hb.y));
+#else
+            const float2 a = __bfloat1622float2(*(const nv_bfloat162 *)&h.x), b = __bfloat1622float2(*(const nv_bfloat162 *)&h.y);
+#endif
             p = make_float4(a.x, a.y, b.x, b.y);
         }
         const float4 o = *(const float4 *)(other + offset);
