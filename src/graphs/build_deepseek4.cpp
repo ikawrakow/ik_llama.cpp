@@ -45,6 +45,7 @@ struct dsv4_mask_view {
     int64_t n_kv, n_tokens, n_stream;
     int64_t stream; // >= 0: the slice of a single stream
     ggml_tensor * view;
+    int64_t win_first = 0, win_rows = 0; // win_rows > 0: only the rows the sliding window reads
 };
 
 // Cache graph tensors, not their contents. The scheduler still copies updated inputs on every execution.
@@ -67,7 +68,8 @@ static ggml_tensor * dsv4_get_mask_view(
 
     // Only a handful of layouts per graph.
     for (const auto & entry : mask_views) {
-        if (entry.mask == mask && entry.n_kv == n_kv && entry.n_tokens == n_tokens && entry.n_stream == n_stream && entry.stream < 0) {
+        if (entry.mask == mask && entry.n_kv == n_kv && entry.n_tokens == n_tokens && entry.n_stream == n_stream && entry.stream < 0 &&
+                entry.win_rows == 0) {
             return entry.view;
         }
     }
@@ -108,6 +110,29 @@ static ggml_tensor * dsv4_get_mask_stream(
     auto view = ggml_view_2d(ctx, mask, mask->ne[0], n_tokens, mask->nb[1], s*n_tokens*mask->nb[1]);
     ggml_format_name(view, "%s_s%d", mask->name, (int) s);
     mask_views.push_back({mask, mask->ne[0], n_tokens, 1, s, view});
+    return view;
+}
+
+// Rows [first, first + n_rows) of stream s in the raw K read indices, shared across layers like
+// the views above: every view of an input is one more input of the scheduler split that reads it.
+static ggml_tensor * dsv4_get_read_idxs_window(
+        ggml_context * ctx,
+        std::vector<dsv4_mask_view> & mask_views,
+        ggml_tensor * idxs,
+        int64_t n_rows_stream,
+        int64_t s,
+        int64_t first,
+        int64_t n_rows) {
+    for (const auto & entry : mask_views) {
+        if (entry.mask == idxs && entry.n_kv == n_rows_stream && entry.stream == s &&
+                entry.win_first == first && entry.win_rows == n_rows) {
+            return entry.view;
+        }
+    }
+
+    auto view = ggml_view_1d(ctx, idxs, n_rows, (s*n_rows_stream + first)*ggml_element_size(idxs));
+    ggml_format_name(view, "%s_w%d", idxs->name, (int) s);
+    mask_views.push_back({idxs, n_rows_stream, 0, 1, s, view, first, n_rows});
     return view;
 }
 
@@ -287,7 +312,9 @@ static ggml_tensor * dsv4_build_raw_mask_view(
         int64_t        n_kv,
         int64_t        n_tokens,
         int64_t        n_stream,
-        const llm_build_cb & cb, int il) {
+        const llm_build_cb & cb, int il,
+        int64_t        win_first = 0,
+        int64_t        win_rows  = 0) {
     ggml_context * ctx = llm.ctx0;
     const int64_t n_tokens_stream = n_stream > 0 ? n_tokens/n_stream : n_tokens;
     const int64_t n_rows_stream = GGML_PAD(n_kv, 256);
@@ -307,6 +334,7 @@ static ggml_tensor * dsv4_build_raw_mask_view(
     }
 
     if (n_stream <= 0 || n_tokens % n_stream != 0 || raw_k_read_idxs->ne[0] < n_rows_stream*n_stream) {
+        GGML_ASSERT(win_rows == 0);
         ggml_tensor * base = ggml_cont(ctx, ggml_view_2d(ctx, mask, n_kv, n_tokens, mask->nb[1], 0));
         cb(base, "mask_base1", il);
         return dsv4_build_mask_stream_view(ctx, base, std::max<int64_t>(1, n_stream), n_tokens);
@@ -314,21 +342,45 @@ static ggml_tensor * dsv4_build_raw_mask_view(
 
     if (n_stream == 1 && mask->ne[0] == raw_k_read_idxs->ne[0] &&
             dsv4_raw_plain_view_ok(llm.lctx, raw_k_read_idxs->ne[0])) {
+        GGML_ASSERT(win_rows == 0);
         return mask;
     }
 
-    ggml_tensor * mask_t = ggml_cont(ctx, ggml_transpose(ctx, mask));
+    // With a window only rows [win_first, win_first + win_rows) of each stream are gathered, once
+    // per graph: the window is the same in every layer. For one token per stream they are taken
+    // straight from the token's mask column, which leaves the transposed copy of the whole mask out.
+    if (win_rows > 0) {
+        for (const auto & entry : mask_views) {
+            if (entry.mask == mask && entry.n_kv == n_kv && entry.n_tokens == n_tokens && entry.n_stream == n_stream &&
+                    entry.stream < 0 && entry.win_first == win_first && entry.win_rows == win_rows) {
+                return entry.view;
+            }
+        }
+    }
+    const int64_t n_rows = win_rows > 0 ? win_rows : n_rows_stream;
+    const bool by_column = win_rows > 0 && n_tokens_stream == 1 && mask->type == GGML_TYPE_F16;
+    ggml_tensor * mask_t = by_column ? nullptr : ggml_cont(ctx, ggml_transpose(ctx, mask));
     ggml_tensor * result = nullptr;
     for (int64_t s = 0; s < n_stream; ++s) {
-        ggml_tensor * idxs = ggml_view_1d(ctx, raw_k_read_idxs, n_rows_stream,
-                s*n_rows_stream*ggml_element_size(raw_k_read_idxs));
-        ggml_tensor * mask_s = ggml_view_2d(ctx, mask_t, n_tokens_stream, mask->ne[0], mask_t->nb[1],
-                s*n_tokens_stream*mask_t->nb[0]);
-        ggml_tensor * rows = ggml_get_rows(ctx, mask_s, idxs);
-        ggml_tensor * stream = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_transpose(ctx, rows)),
-                n_rows_stream, n_tokens_stream, 1, 1);
+        ggml_tensor * idxs = win_rows > 0
+                ? dsv4_get_read_idxs_window(ctx, mask_views, raw_k_read_idxs, n_rows_stream, s, win_first, win_rows)
+                : ggml_view_1d(ctx, raw_k_read_idxs, n_rows_stream, s*n_rows_stream*ggml_element_size(raw_k_read_idxs));
+        ggml_tensor * stream = nullptr;
+        if (by_column) {
+            ggml_tensor * mask_s = ggml_view_2d(ctx, mask, mask->ne[0], 1, mask->nb[1], s*mask->nb[1]);
+            stream = ggml_get_rows_ext(ctx, mask_s, idxs, true, true);
+        } else {
+            ggml_tensor * mask_s = ggml_view_2d(ctx, mask_t, n_tokens_stream, mask->ne[0], mask_t->nb[1],
+                    s*n_tokens_stream*mask_t->nb[0]);
+            ggml_tensor * rows = ggml_get_rows(ctx, mask_s, idxs);
+            stream = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_transpose(ctx, rows)),
+                    n_rows, n_tokens_stream, 1, 1);
+        }
         result = result == nullptr ? stream : ggml_concat(ctx, result, stream, 3);
         cb(result, "raw_mask_view", s);
+    }
+    if (win_rows > 0) {
+        mask_views.push_back({mask, n_kv, n_tokens, n_stream, -1, result, win_first, win_rows});
     }
     return result;
 }
@@ -474,12 +526,33 @@ static ggml_tensor * dsv4_cache_stream_view_4d(
             offset);
 }
 
+// Rows per stream that dsv4_raw_get_k and dsv4_build_raw_mask_view gather for this batch,
+// 0 when the rows are not gathered (plain view, or no raw rows at all).
+static int64_t dsv4_raw_gather_rows(
+        const llama_context & lctx,
+        const ggml_tensor   * cache,
+        const ggml_tensor   * raw_k_read_idxs,
+        int64_t               n_tokens) {
+    const auto & raw = lctx.dsv4.raw;
+    const int64_t n_stream = (int64_t) raw.sinfo_read.n_stream();
+    if (cache == nullptr || raw_k_read_idxs == nullptr || raw.n_kv <= 0 || n_stream <= 0 || n_tokens % n_stream != 0) {
+        return 0;
+    }
+    if (n_stream == 1 && dsv4_raw_plain_view_ok(lctx, raw_k_read_idxs->ne[0])) {
+        return 0;
+    }
+    return std::max<int64_t>(256, GGML_PAD(raw.n_kv, 256));
+}
+
 static ggml_tensor * dsv4_raw_get_k(
         llama_context * lctx,
         ggml_context  * ctx,
         ggml_tensor   * cache,
         ggml_tensor   * raw_k_read_idxs,
-        int64_t         n_embd_head, const llm_build_cb & cb, [[maybe_unused]] int il) {
+        int64_t         n_embd_head, const llm_build_cb & cb, [[maybe_unused]] int il,
+        int64_t         win_first = 0,
+        int64_t         win_rows  = 0,
+        std::vector<dsv4_mask_view> * mask_views = nullptr) {
     if (cache == nullptr) {
         return nullptr;
     }
@@ -507,6 +580,7 @@ static ggml_tensor * dsv4_raw_get_k(
     const int64_t n_head_kv = n_embd_gqa/n_embd_head;
 
     if (n_stream == 1 && dsv4_raw_plain_view_ok(*lctx, raw_k_read_idxs->ne[0])) {
+        GGML_ASSERT(win_rows == 0);
         return ggml_view_3d(ctx, cache, n_embd_head, n_head_kv, n_kv,
                 ggml_row_size(cache->type, n_embd_head),
                 ggml_row_size(cache->type, n_embd_head)*n_head_kv, 0);
@@ -519,15 +593,29 @@ static ggml_tensor * dsv4_raw_get_k(
     ggml_tensor * cache_2d = dsv4_cache_view_2d(ctx, cache, n_embd_gqa, cache->ne[1]);
     ggml_tensor * idxs = raw_k_read_idxs->type == GGML_TYPE_I32
             ? raw_k_read_idxs : ggml_cast(ctx, raw_k_read_idxs, GGML_TYPE_I32);
-    ggml_tensor * rows = ggml_get_rows(ctx, cache_2d, idxs);
-    cb(rows, "raw_k", il);
-    if (ggml_is_quantized(cache->type) && rows->type != GGML_TYPE_F32) {
-        rows = ggml_cast(ctx, rows, GGML_TYPE_F32);
-    } else if (rows->type != cache->type && !ggml_is_quantized(cache->type)) {
-        rows = ggml_cast(ctx, rows, cache->type);
+    auto gather = [&] (ggml_tensor * row_idxs, int64_t n_rows, int64_t n_strm) {
+        ggml_tensor * rows = ggml_get_rows(ctx, cache_2d, row_idxs);
+        cb(rows, "raw_k", il);
+        if (ggml_is_quantized(cache->type) && rows->type != GGML_TYPE_F32) {
+            rows = ggml_cast(ctx, rows, GGML_TYPE_F32);
+        } else if (rows->type != cache->type && !ggml_is_quantized(cache->type)) {
+            rows = ggml_cast(ctx, rows, cache->type);
+        }
+        return ggml_reshape_4d(ctx, rows, n_embd_head, n_head_kv, n_rows, n_strm);
+    };
+
+    if (win_rows <= 0) {
+        return gather(idxs, n_kv, n_stream);
     }
 
-    ggml_tensor * raw_k = ggml_reshape_4d(ctx, rows, n_embd_head, n_head_kv, n_kv, n_stream);
+    // only rows [win_first, win_first + win_rows) of each stream
+    GGML_ASSERT(mask_views != nullptr);
+    ggml_tensor * raw_k = nullptr;
+    for (int64_t s = 0; s < n_stream; ++s) {
+        ggml_tensor * idxs_s = dsv4_get_read_idxs_window(ctx, *mask_views, idxs, n_kv, s, win_first, win_rows);
+        ggml_tensor * raw_k_s = gather(idxs_s, win_rows, 1);
+        raw_k = raw_k == nullptr ? raw_k_s : ggml_concat(ctx, raw_k, raw_k_s, 3);
+    }
 
     return raw_k;
 }
@@ -2401,8 +2489,26 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
 
     ggml_tensor * const read_idxs = plan_addressed ? lctx.dsv4.inputs.raw_k_read_idxs : nullptr;
 
+    // rows [first, first + nton) of each stream are the ones the sliding window reads
+    auto swa_window = [&] (int64_t n_rows, int64_t n_strm, int64_t & first, int64_t & nton) {
+        constexpr int k_fa_chunk = 256;
+        const int n_swa = hparams.n_swa;
+        const int ntokens = std::max(k_fa_chunk, int(q->ne[2]));
+        nton  = k_fa_chunk*((ntokens + n_swa + k_fa_chunk - 1)/k_fa_chunk);
+        first = n_rows - nton;
+        const int64_t n_valid = n_strm > 1
+                ? n_rows
+                : (lctx.dsv4.raw.n_kv > 0 ? lctx.dsv4.raw.n_kv : n_rows);
+
+        const int64_t first_min = std::max<int64_t>(0, n_valid - (int64_t) q->ne[2] - (int64_t) n_swa);
+        if (first > first_min) { first = first_min; }
+        return first > 0;
+    };
+
     ggml_tensor * raw_k = nullptr;
     ggml_tensor * raw_mask = nullptr;
+    int64_t win_first = 0;
+    int64_t win_rows  = 0;
     if (raw_compacted) {
         GGML_ASSERT(hparams.n_head_kv(il) == 1 && KQ_mask_swa_win != nullptr && lctx.swa_window_view.active);
         const size_t row_size = ggml_row_size(kv_self.k_l[il]->type, n_embd_head);
@@ -2411,7 +2517,15 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
                 row_size, row_size, row_size*(size_t) lctx.swa_window_view.win_off);
         raw_mask = KQ_mask_swa_win;
     } else if (hparams.n_head_kv(il) == 1 && read_idxs != nullptr) {
-        raw_k = dsv4_raw_get_k(&lctx, ctx0, kv_self.k_l[il], read_idxs, n_embd_head, cb, il);
+        // When the rows have to be gathered, gather only the ones the sliding window reads:
+        // gathering all of them and viewing the window afterwards copies every raw K row of
+        // the sequence, for each layer of each step.
+        const int64_t n_gather = cparams.flash_attn && hparams.n_swa > 0
+                ? dsv4_raw_gather_rows(lctx, kv_self.k_l[il], read_idxs, n_tokens) : 0;
+        if (n_gather <= 0 || !swa_window(n_gather, (int64_t) lctx.dsv4.raw.sinfo_read.n_stream(), win_first, win_rows)) {
+            win_first = win_rows = 0;
+        }
+        raw_k = dsv4_raw_get_k(&lctx, ctx0, kv_self.k_l[il], read_idxs, n_embd_head, cb, il, win_first, win_rows, &mask_views);
     }
     if (raw_k == nullptr) {
         raw_k = ggml_view_3d(ctx0, kv_self.k_l[il],
@@ -2428,32 +2542,25 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         : (raw_k != nullptr ? raw_k->ne[2] * raw_k->ne[3] : n_kv);
     const int64_t raw_attn_n_kv = raw_compacted ? lctx.swa_window_view.w_view
         : raw_kq_n_kv > 0 ? std::max<int64_t>(256, GGML_PAD(raw_kq_n_kv, 256)) : raw_kq_n_kv;
-    if (!raw_compacted && raw_k->ne[3] == 1) {
+    if (!raw_compacted && raw_k->ne[3] == 1 && win_rows == 0) {
         raw_k = dsv4_pad_raw_k_to(ctx0, raw_k, raw_attn_n_kv);
     }
     if (raw_mask == nullptr) {
         raw_mask = dsv4_build_raw_mask_view(llm, mask_views, KQ_mask,
-                read_idxs, raw_kq_n_kv, n_tokens, raw_k->ne[3], cb, il);
+                read_idxs, raw_kq_n_kv, n_tokens, raw_k->ne[3], cb, il, win_first, win_rows);
         cb(raw_mask, "raw_mask_view", il);
         raw_mask = dsv4_pad_mask_tokens(ctx0, raw_mask, n_tokens);
-        raw_mask = dsv4_pad_raw_mask_to(ctx0, raw_mask, raw_attn_n_kv, n_tokens);
+        if (win_rows == 0) {
+            raw_mask = dsv4_pad_raw_mask_to(ctx0, raw_mask, raw_attn_n_kv, n_tokens);
+        }
     }
     cb(raw_mask, "dsv4_raw_mask_padded", il);
     ggml_tensor * attn = nullptr;
 
-    if (hparams.n_swa > 0 && !raw_compacted) {
-        constexpr int k_fa_chunk = 256;
-        int n_swa = hparams.n_swa;
-        int ntokens = std::max(k_fa_chunk, int(q->ne[2]));
-        int nton = k_fa_chunk*((ntokens + n_swa + k_fa_chunk - 1)/k_fa_chunk);
-        int first = raw_k->ne[2] - nton;
-        const int64_t n_valid = raw_k->ne[3] > 1
-                ? raw_k->ne[2]
-                : (lctx.dsv4.raw.n_kv > 0 ? lctx.dsv4.raw.n_kv : raw_k->ne[2]);
-
-        const int64_t first_min = std::max<int64_t>(0, n_valid - (int64_t) q->ne[2] - (int64_t) n_swa);
-        if (first > first_min) { first = (int) first_min; }
-        if (first > 0) {
+    if (hparams.n_swa > 0 && !raw_compacted && win_rows == 0) {
+        int64_t first = 0;
+        int64_t nton  = 0;
+        if (swa_window(raw_k->ne[2], raw_k->ne[3], first, nton)) {
             raw_k = ggml_view_4d(ctx0, raw_k, raw_k->ne[0], raw_k->ne[1], nton, raw_k->ne[3],
                     raw_k->nb[1], raw_k->nb[2], raw_k->nb[3], raw_k->nb[2]*first);
             raw_mask = ggml_view_4d(ctx0, raw_mask, nton, raw_mask->ne[1], raw_mask->ne[2], raw_mask->ne[3],
