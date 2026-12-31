@@ -511,13 +511,27 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
     return true;
 }
 
-// A temp == 0 pick is the argmax of the logit row unless one of the steps below is active. They are
-// all the steps of llama_sampling_prepare_impl() and llama_sampling_sample_impl() that, on such a
-// call, change the logit row (params.logit_bias apart) or the candidates, or leave the candidates
-// to the caller. A new step of that kind has to be added here.
+// the number of tokens at the end of the penalty tokens (the history or params.penalty_prompt_tokens) that are penalized
+static int sampling_penalty_window_size(const struct common_sampler * ctx_sampling) {
+    const common_params_sampling & params = ctx_sampling->params;
+    const int32_t penalty_last_n = params.penalty_last_n < 0 ? params.n_prev : params.penalty_last_n;
+    const auto  & tokens         = params.use_penalty_prompt_tokens ? params.penalty_prompt_tokens : ctx_sampling->prev;
+    return std::min((int) tokens.size(), penalty_last_n);
+}
+
+static bool sampling_has_penalties(const common_params_sampling & params) {
+    return params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f;
+}
+
+// A temp == 0 pick is the argmax of the logit row, with the penalties applied to the tokens in their
+// window, unless one of the steps below is active. They are all the steps of llama_sampling_prepare_impl()
+// and llama_sampling_sample_impl() that, on such a call, change the logit row (params.logit_bias and the
+// penalties apart) or the candidates, or leave the candidates to the caller. A new step of that kind has
+// to be added here.
 static bool llama_sampling_greedy_from_logits(
                   const struct common_sampler * ctx_sampling,
                   const struct llama_context * ctx_cfg,
+                  int n_vocab,
                   bool grammar_first) {
     const common_params_sampling & params = ctx_sampling->params;
 
@@ -533,8 +547,8 @@ static bool llama_sampling_greedy_from_logits(
     if (ctx_sampling->server_biases != nullptr) {
         return false; // server biases, added to the candidates
     }
-    if (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f) {
-        return false; // penalties
+    if (sampling_has_penalties(params) && sampling_penalty_window_size(ctx_sampling) >= n_vocab) {
+        return false; // for a window that is not shorter than the vocabulary the candidates cost less than copies of its tokens
     }
     if (ctx_sampling->grammar != nullptr) {
         return false; // the grammar masks the candidates, or checks the pick and resamples
@@ -639,6 +653,45 @@ static llama_token_data_array llama_sampling_prepare_impl(
                   std::vector<float> * original_logits,
                   bool for_sampling);
 
+// the tokens in the penalty window (one entry for each occurrence) with their logits after the penalties
+static std::vector<llama_token_data> sampling_penalty_window(
+                  const struct common_sampler * ctx_sampling,
+                  struct llama_context * ctx_main,
+                  const float * logits) {
+    const common_params_sampling & params = ctx_sampling->params;
+
+    std::vector<llama_token_data> window;
+    const int n_tokens = sampling_has_penalties(params) ? sampling_penalty_window_size(ctx_sampling) : 0;
+    if (n_tokens <= 0) {
+        return window;
+    }
+
+    const int32_t n_vocab = llama_n_vocab(llama_get_model(ctx_main));
+    const auto  & tokens  = params.use_penalty_prompt_tokens ? params.penalty_prompt_tokens : ctx_sampling->prev;
+
+    const llama_token * last_tokens = tokens.data() + tokens.size() - n_tokens;
+    window.reserve(n_tokens);
+    for (int i = 0; i < n_tokens; ++i) {
+        const llama_token id = last_tokens[i];
+        if (id >= 0 && id < n_vocab) {
+            window.push_back(llama_token_data{id, logits[id], 0.0f});
+        }
+    }
+    llama_token_data_array window_p = { window.data(), window.size(), false };
+    llama_sample_repetition_penalties(ctx_main, &window_p, last_tokens, n_tokens,
+            params.penalty_repeat, params.penalty_freq, params.penalty_present);
+
+    if (!params.penalize_nl) {
+        const llama_token nl_token = llama_token_nl(llama_get_model(ctx_main));
+        for (auto & td : window) {
+            if (td.id == nl_token) {
+                td.logit = logits[nl_token];
+            }
+        }
+    }
+    return window;
+}
+
 static llama_token llama_sampling_sample_impl(
                   struct common_sampler * ctx_sampling,
                   struct llama_context * ctx_main,
@@ -647,18 +700,35 @@ static llama_token llama_sampling_sample_impl(
                   bool grammar_first) {
     const common_params_sampling & params = ctx_sampling->params;
 
-    if (llama_sampling_greedy_from_logits(ctx_sampling, ctx_cfg, grammar_first)) {
+    const int n_vocab = llama_n_vocab(llama_get_model(ctx_main));
+    if (llama_sampling_greedy_from_logits(ctx_sampling, ctx_cfg, n_vocab, grammar_first)) {
         // the logit bias is added in place, as llama_sampling_prepare_impl() does it; the
         // n_vocab candidates are not built
         float * logits = llama_get_logits_ith(ctx_main, idx);
         for (auto it = params.logit_bias.begin(); it != params.logit_bias.end(); it++) {
             logits[it->first] += it->second;
         }
-        const llama_token id = llama_sample_token_greedy_logits(ctx_main, logits, llama_n_vocab(llama_get_model(ctx_main)));
+
+        // the penalties change only the logits of the tokens in their window: put them in the row for the pick
+        const std::vector<llama_token_data> window = sampling_penalty_window(ctx_sampling, ctx_main, logits);
+        std::vector<float> saved(window.size());
+        for (size_t i = 0; i < window.size(); ++i) {
+            saved[i] = logits[window[i].id];
+        }
+        for (const auto & td : window) {
+            logits[td.id] = td.logit;
+        }
+        const llama_token id = llama_sample_token_greedy_logits(ctx_main, logits, n_vocab);
 
         // leave the pick as the only candidate, not the candidates of an earlier call
         ctx_sampling->cur.assign(1, llama_token_data{id, logits[id], 0.0f});
         ctx_sampling->cur_p = { ctx_sampling->cur.data(), ctx_sampling->cur.size(), false };
+        ctx_sampling->n_valid = 0; // no probabilities, as on the path below
+
+        // the row is read again when the token is sampled again or its probabilities are requested
+        for (size_t i = 0; i < window.size(); ++i) {
+            logits[window[i].id] = saved[i];
+        }
 
         return id;
     }
@@ -761,12 +831,15 @@ static llama_token_data_array llama_sampling_prepare_impl(
 
     const int n_vocab = llama_n_vocab(llama_get_model(ctx_main));
 
-    const int32_t penalty_last_n  = params.penalty_last_n < 0 ? params.n_prev : params.penalty_last_n;
     const float   penalty_repeat  = params.penalty_repeat;
     const float   penalty_freq    = params.penalty_freq;
     const float   penalty_present = params.penalty_present;
 
     const bool    penalize_nl     = params.penalize_nl;
+
+    // an expiring bias can change the penalties in params below: that takes effect from the next token on
+    const bool    no_penalty               = !sampling_has_penalties(params);
+    const int     penalty_tokens_used_size = sampling_penalty_window_size(ctx_sampling);
 
     auto & prev = ctx_sampling->prev;
     auto & cur  = ctx_sampling->cur;
@@ -812,7 +885,6 @@ static llama_token_data_array llama_sampling_prepare_impl(
 
     // apply penalties
     const auto& penalty_tokens = params.use_penalty_prompt_tokens ? params.penalty_prompt_tokens : prev;
-    const int penalty_tokens_used_size = std::min((int)penalty_tokens.size(), penalty_last_n);
     if (penalty_tokens_used_size) {
         // llama_token_nl() can legitimately return LLAMA_TOKEN_NULL (-1). Some vocabs (e.g. Falcon3's
         // BPE tokenizer) tokenize "\n" to zero tokens, and the loader's fallback
@@ -828,7 +900,6 @@ static llama_token_data_array llama_sampling_prepare_impl(
         // token of the vocabulary. With neutral penalties (the call returns at once) or a window
         // that is not shorter than the vocabulary, the plain call does no more work than that.
         const llama_token * last_tokens = penalty_tokens.data() + penalty_tokens.size() - penalty_tokens_used_size;
-        const bool no_penalty = penalty_repeat == 1.0f && penalty_freq == 0.0f && penalty_present == 0.0f;
         if (no_penalty || penalty_tokens_used_size >= n_vocab) {
             llama_sample_repetition_penalties(ctx_main, &cur_p, last_tokens, penalty_tokens_used_size,
                     penalty_repeat, penalty_freq, penalty_present);
