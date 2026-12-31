@@ -44,6 +44,24 @@ void llama_reset_dflash_kv_cache_state(struct llama_context * ctx) {
     }
 }
 
+void llama_trim_dflash_kv_cache(struct llama_context * ctx, int32_t n_drop, int32_t n_keep) {
+    auto & kv = ctx->dflash.kv;
+    if (n_keep <= 0 || n_drop >= kv.cache_n_filled) {
+        llama_reset_dflash_kv_cache_state(ctx);
+        return;
+    }
+
+    const int32_t n_slots = (int32_t) kv.cache_slot_valid.size();
+    kv.cache_write_pos = (kv.cache_write_pos + n_slots - n_drop) % n_slots;
+    kv.cache_n_filled = std::min(kv.cache_n_filled - n_drop, n_keep);
+    std::fill(kv.cache_slot_valid.begin(), kv.cache_slot_valid.end(), 0);
+    for (int32_t i = 1; i <= kv.cache_n_filled; ++i) {
+        kv.cache_slot_valid[(size_t) ((kv.cache_write_pos + n_slots - i) % n_slots)] = 1;
+    }
+    ctx->dflash.target.features_n_rows = kv.cache_n_filled;
+    ctx->dflash.target.positions_n = (size_t) kv.cache_n_filled;
+}
+
 llama_dflash_kv_cache_transition llama_plan_dflash_kv_cache_transition_for_ctx(
         const struct llama_context * ctx,
         const llama_dflash_window_update & window_update,

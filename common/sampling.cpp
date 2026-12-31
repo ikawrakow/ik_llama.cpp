@@ -544,7 +544,7 @@ static bool llama_sampling_greedy_from_logits(
         return false; // the reasoning budget masks the candidates while it forces its message
     }
     // the callers that read the candidates after the call: the token probabilities, and the
-    // speculative paths, which ask for the grammar first
+    // speculative paths that ask for the grammar first
     return params.n_probs == 0 && !grammar_first;
 }
 
@@ -1013,6 +1013,49 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return result;
 
 }
+
+// same distribution as plain decode: the grammar goes first only when the token sampled without it is invalid
+static llama_token sampling_sample_verify_row(struct common_sampler * gsmpl, struct llama_context * ctx, int idx) {
+    if (!grammar_should_apply(gsmpl)) {
+        return common_sampler_sample(gsmpl, ctx, idx, false);
+    }
+
+    float * logits = llama_get_logits_ith(ctx, idx);
+    const std::vector<float> original_logits(logits, logits + llama_n_vocab(llama_get_model(ctx)));
+
+    llama_grammar * grammar = gsmpl->grammar;
+    gsmpl->grammar = nullptr;
+    const llama_token id = common_sampler_sample(gsmpl, ctx, idx, false);
+    gsmpl->grammar = grammar;
+
+    auto & cur_p = gsmpl->cur_p;
+    std::vector<llama_token_data> checked(cur_p.data, cur_p.data + cur_p.size);
+    llama_token_data_array checked_p = { checked.data(), checked.size(), false };
+    llama_grammar_apply(grammar, ctx, &checked_p);
+
+    bool id_valid = false;
+    float p_valid = 0.0f;
+    int32_t n_valid = 0;
+    for (int32_t j = 0; j < (int32_t) cur_p.size; ++j) {
+        if (checked[j].logit == -INFINITY) {
+            continue;
+        }
+        id_valid = id_valid || cur_p.data[j].id == id;
+        p_valid += cur_p.data[j].p;
+        cur_p.data[n_valid++] = cur_p.data[j];
+    }
+    if (!id_valid) {
+        std::copy(original_logits.begin(), original_logits.end(), logits);
+        return common_sampler_sample(gsmpl, ctx, idx, true);
+    }
+
+    cur_p.size = n_valid;
+    for (int32_t j = 0; j < n_valid; ++j) {
+        cur_p.data[j].p /= p_valid;
+    }
+    return id;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(
         struct common_sampler * gsmpl,
         struct llama_context * ctx,
@@ -1036,7 +1079,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(
     size_t i = 0;
     for (; i < draft.size(); ++i) {
         update_logit_bias(gsmpl, positional_ban, i);
-        const llama_token fallback = common_sampler_sample(gsmpl, ctx, idxs[i], true);
+        const llama_token fallback = sampling_sample_verify_row(gsmpl, ctx, idxs[i]);
         const auto & q = dists[i];
         GGML_ASSERT(q.ids.size() == q.probs.size());
 

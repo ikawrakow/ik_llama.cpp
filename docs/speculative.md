@@ -127,7 +127,7 @@ Canonical stage keys:
 |-----|---------|
 | `n_max` | Maximum drafted tokens for that stage |
 | `n_min` | Minimum usable drafted tokens for that stage |
-| `p_min` | Minimum speculative probability threshold |
+| `p_min` | Minimum speculative probability threshold (0.5 by default for DFlash2) |
 | `heads` | MTP heads to use; `1` is the default, while values above `1` and `0` (all model heads) are experimental |
 | `ngram_size_n` | Lookup n-gram size |
 | `ngram_size_m` | Draft m-gram size |

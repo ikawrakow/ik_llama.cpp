@@ -81,14 +81,20 @@ static bool common_speculative_are_dflash_compatible(
     return true;
 }
 
+static bool common_speculative_is_dflash2(const llama_model * model_dft) {
+    char selector_top_k[32] = {};
+    return llama_model_meta_val_str(model_dft, "dflash.selector_top_k", selector_top_k, sizeof(selector_top_k)) >= 0
+        && std::atoi(selector_top_k) > 0;
+}
+
 struct common_speculative_state_dflash;
 struct dflash_target_window_span {
     const float * features = nullptr;
     size_t n_floats = 0;
 };
-static dflash_target_window_span dflash_get_target_window_span(common_speculative_state_dflash & state);
+static bool dflash_set_target_features(common_speculative_state_dflash & state, const llama_dflash_kv_cache_transition & plan);
+static llama_dflash_kv_cache_transition dflash_plan_window_update(const common_speculative_state_dflash & state);
 static void dflash_project_prompt_kv_cache(common_speculative_state_dflash & state);
-static void dflash_materialize_target_window_features(common_speculative_state_dflash & state);
 static void dflash_record_window_update(common_speculative_state_dflash & state,
         int32_t keep_rows, int32_t append_rows, bool replace);
 
@@ -121,7 +127,6 @@ struct common_speculative_state_dflash : public common_speculative_state {
     std::vector<llama_pos> target_window_pos;
     std::vector<llama_pos> target_window_pos_stage;
     std::vector<float> target_window_ring;
-    std::vector<float> target_window_append_features;
     int32_t target_window_rows = 0;
     int32_t target_window_ring_write_pos = 0;
     int32_t target_window_ring_filled = 0;
@@ -154,10 +159,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         is_dspark = type == COMMON_SPECULATIVE_TYPE_DSPARK;
         is_dsv4_dspark = is_dspark && llama_model_is_deepseek4(model_tgt);
-        char selector_top_k[32] = {};
-        if (llama_model_meta_val_str(model_dft, "dflash.selector_top_k", selector_top_k, sizeof(selector_top_k)) >= 0) {
-            is_dflash2 = std::atoi(selector_top_k) > 0;
-        }
+        is_dflash2 = common_speculative_is_dflash2(model_dft);
         const bool has_dspark_head = llama_model_dflash_has_dspark_head(model_dft);
         if (is_dspark != has_dspark_head) {
             LOG_ERR("%s: %s stage requires %s DSpark Markov tensors\n", __func__,
@@ -304,7 +306,6 @@ struct common_speculative_state_dflash : public common_speculative_state {
     void begin(const llama_tokens & prompt) override {
         GGML_UNUSED(prompt);
         llama_kv_cache_clear(ctx_dft);
-        llama_reset_dflash_kv_cache_state(ctx_dft);
         proposal_dists.clear();
         selector_rng_initialized = false;
         rebuild_count = 0;
@@ -344,36 +345,14 @@ struct common_speculative_state_dflash : public common_speculative_state {
             return;
         }
 
-        const float * target_features = nullptr;
-        size_t target_feature_floats = 0;
         const int32_t batch_len = is_dspark ? n_keep : n_keep + 1;
-        llama_dflash_window_update window_update = {
-            target_window_version,
-            target_window_keep_rows,
-            target_window_append_rows,
-            target_window_replace,
-            target_window_append_features.empty() ? nullptr : target_window_append_features.data(),
-            target_window_append_features.size(),
-        };
-        const llama_dflash_kv_cache_transition cache_plan =
-                llama_plan_dflash_kv_cache_transition_for_ctx(ctx_dft, window_update, target_window_rows);
+        const llama_dflash_kv_cache_transition cache_plan = dflash_plan_window_update(*this);
 
         const bool cache_needs_update = !cache_plan.cache_up_to_date;
         const int64_t rebuild_start_us = cache_plan.rebuild_cache && cache_needs_update ? ggml_time_us() : 0;
-        if (cache_needs_update) {
-            if (cache_plan.rebuild_cache) {
-                const dflash_target_window_span span = dflash_get_target_window_span(*this);
-                target_features = span.features;
-                target_feature_floats = span.n_floats;
-                window_update.append_features = target_features;
-                window_update.append_floats = target_feature_floats;
-                window_update.append_rows = target_window_rows;
-            }
-
-            if (!llama_set_dflash_target_features_view(ctx_dft, target_features, target_feature_floats, target_window_rows, target_window_pos.data(), &window_update)) {
-                LOG_ERR("%s: failed to set DFlash target features\n", __func__);
-                return;
-            }
+        if (cache_needs_update && !dflash_set_target_features(*this, cache_plan)) {
+            LOG_ERR("%s: failed to set DFlash target features\n", __func__);
+            return;
         }
 
         llama_kv_cache_clear(ctx_dft);
@@ -398,9 +377,9 @@ struct common_speculative_state_dflash : public common_speculative_state {
             rebuild_count++;
             rebuild_rows += (uint64_t) target_window_rows;
             rebuild_decode_time_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - rebuild_start_us);
-            std::vector<float>().swap(target_window);
-            target_window_materialized = false;
         }
+        std::vector<float>().swap(target_window);
+        target_window_materialized = false;
         if (decode_status != 0) {
             LOG_ERR("%s: DFlash draft decode failed (status=%d local_pos=%d history_rows=%d capacity=%d)\n",
                     __func__, decode_status, (int) draft_pos_base,
@@ -437,16 +416,26 @@ struct common_speculative_state_dflash : public common_speculative_state {
             for (int32_t pos = 1; pos < n_positions_used; ++pos) {
                 const float * row = scores.data() + (size_t) pos * selector_top_k * selector_top_k;
                 const float * path = row + (size_t) predecessor * selector_top_k;
+                const float * best = std::max_element(path, path + selector_top_k);
+
+                if (pos > std::max(1, params.n_min) && params.p_min > 0.0f) {
+                    float sum = 0.0f;
+                    for (int32_t k = 0; k < selector_top_k; ++k) {
+                        sum += std::exp(path[k] - *best);
+                    }
+                    if (1.0f / sum < params.p_min) {
+                        break;
+                    }
+                }
 
                 common_speculative_token_dist dist;
                 if (temperature > 0.0f) {
                     dist.ids.resize(selector_top_k);
                     dist.probs.resize(selector_top_k);
-                    const float max_score = *std::max_element(path, path + selector_top_k);
                     float sum = 0.0f;
                     for (int32_t k = 0; k < selector_top_k; ++k) {
                         dist.ids[(size_t) k] = (llama_token) ids[(size_t) pos * selector_top_k + k];
-                        dist.probs[(size_t) k] = std::exp((path[k] - max_score) / temperature);
+                        dist.probs[(size_t) k] = std::exp((path[k] - *best) / temperature);
                         sum += dist.probs[(size_t) k];
                     }
                     if (!(sum > 0.0f) || !std::isfinite(sum)) {
@@ -463,8 +452,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
                     result.push_back(dist.ids[(size_t) predecessor]);
                     proposal_dists.push_back(std::move(dist));
                 } else {
-                    predecessor = (int32_t) std::distance(path,
-                            std::max_element(path, path + selector_top_k));
+                    predecessor = (int32_t) std::distance(path, best);
                     result.push_back((llama_token) ids[(size_t) pos * selector_top_k + predecessor]);
                 }
             }
@@ -508,6 +496,12 @@ static void dflash_record_window_update(
         int32_t keep_rows,
         int32_t append_rows,
         bool replace) {
+    if (!replace && !dflash_plan_window_update(state).cache_up_to_date) {
+        // the drafter has not read the previous update yet
+        replace = state.target_window_replace;
+        append_rows = std::min(append_rows + state.target_window_append_rows, state.target_window_rows);
+        keep_rows = state.target_window_rows - append_rows;
+    }
     state.target_window_keep_rows = std::max<int32_t>(0, keep_rows);
     state.target_window_append_rows = std::max<int32_t>(0, append_rows);
     state.target_window_replace = replace;
@@ -568,23 +562,23 @@ static void dflash_ring_append_rows(
     state.target_window_materialized = false;
 }
 
-static void dflash_materialize_target_window_features(common_speculative_state_dflash & state) {
+static void dflash_materialize_target_window_features(common_speculative_state_dflash & state, int32_t n_rows) {
     if (state.target_window_materialized || state.target_window_rows <= 0) {
         return;
     }
 
     const size_t row_width = (size_t) state.n_target_features;
-    const size_t window_elements = (size_t) state.target_window_rows * row_width;
+    const size_t window_elements = (size_t) n_rows * row_width;
     state.target_window.resize(window_elements);
 
-    const int32_t read_start = (state.target_window_ring_write_pos - state.target_window_rows + state.cross_ctx) % state.cross_ctx;
-    const int32_t first_rows = std::min<int32_t>(state.target_window_rows, state.cross_ctx - read_start);
+    const int32_t read_start = (state.target_window_ring_write_pos - n_rows + state.cross_ctx) % state.cross_ctx;
+    const int32_t first_rows = std::min<int32_t>(n_rows, state.cross_ctx - read_start);
     std::memcpy(
             state.target_window.data(),
             state.target_window_ring.data() + (size_t) read_start * row_width,
             (size_t) first_rows * row_width * sizeof(float));
 
-    const int32_t second_rows = state.target_window_rows - first_rows;
+    const int32_t second_rows = n_rows - first_rows;
     if (second_rows > 0) {
         std::memcpy(
                 state.target_window.data() + (size_t) first_rows * row_width,
@@ -592,22 +586,43 @@ static void dflash_materialize_target_window_features(common_speculative_state_d
                 (size_t) second_rows * row_width * sizeof(float));
     }
 
-    state.target_window_materialized = true;
+    state.target_window_materialized = n_rows == state.target_window_rows;
 }
 
-static dflash_target_window_span dflash_get_target_window_span(common_speculative_state_dflash & state) {
+static dflash_target_window_span dflash_get_target_window_span(common_speculative_state_dflash & state, int32_t n_rows) {
     const size_t row_width = (size_t) state.n_target_features;
-    const int32_t read_start = (state.target_window_ring_write_pos - state.target_window_rows + state.cross_ctx) % state.cross_ctx;
-    const int32_t first_rows = std::min<int32_t>(state.target_window_rows, state.cross_ctx - read_start);
-    if (first_rows == state.target_window_rows) {
-        return {
-            state.target_window_ring.data() + (size_t) read_start * row_width,
-            (size_t) state.target_window_rows * row_width,
-        };
+    const int32_t read_start = (state.target_window_ring_write_pos - n_rows + state.cross_ctx) % state.cross_ctx;
+    if (read_start + n_rows <= state.cross_ctx) {
+        return { state.target_window_ring.data() + (size_t) read_start * row_width, (size_t) n_rows * row_width };
     }
 
-    dflash_materialize_target_window_features(state);
-    return { state.target_window.data(), state.target_window.size() };
+    dflash_materialize_target_window_features(state, n_rows);
+    return { state.target_window.data() + state.target_window.size() - (size_t) n_rows * row_width, (size_t) n_rows * row_width };
+}
+
+static llama_dflash_kv_cache_transition dflash_plan_window_update(const common_speculative_state_dflash & state) {
+    const llama_dflash_window_update window_update = {
+        state.target_window_version,
+        state.target_window_keep_rows,
+        state.target_window_append_rows,
+        state.target_window_replace,
+    };
+    return llama_plan_dflash_kv_cache_transition_for_ctx(state.ctx_dft, window_update, state.target_window_rows);
+}
+
+static bool dflash_set_target_features(common_speculative_state_dflash & state, const llama_dflash_kv_cache_transition & plan) {
+    const int32_t n_update = plan.rebuild_cache ? state.target_window_rows : plan.append_rows;
+    const dflash_target_window_span span = dflash_get_target_window_span(state, n_update);
+    const llama_dflash_window_update window_update = {
+        state.target_window_version,
+        state.target_window_rows - n_update,
+        n_update,
+        plan.rebuild_cache,
+        span.features,
+        span.n_floats,
+    };
+    return llama_set_dflash_target_features_view(
+            state.ctx_dft, nullptr, 0, state.target_window_rows, state.target_window_pos.data(), &window_update);
 }
 
 static void dflash_project_prompt_kv_cache(common_speculative_state_dflash & state) {
@@ -615,20 +630,13 @@ static void dflash_project_prompt_kv_cache(common_speculative_state_dflash & sta
         return;
     }
 
-    const int64_t rebuild_start_us = ggml_time_us();
-    const dflash_target_window_span span = dflash_get_target_window_span(state);
+    const llama_dflash_kv_cache_transition plan = dflash_plan_window_update(state);
+    if (plan.cache_up_to_date) {
+        return;
+    }
 
-    const llama_dflash_window_update window_update = {
-        state.target_window_version,
-        state.target_window_keep_rows,
-        state.target_window_append_rows,
-        state.target_window_replace,
-        state.target_window_append_features.empty() ? nullptr : state.target_window_append_features.data(),
-        state.target_window_append_features.size(),
-    };
-    if (!llama_set_dflash_target_features_view(
-                state.ctx_dft, span.features, span.n_floats, state.target_window_rows,
-                state.target_window_pos.data(), &window_update)) {
+    const int64_t rebuild_start_us = ggml_time_us();
+    if (!dflash_set_target_features(state, plan)) {
         LOG_ERR("%s: failed to set prompt DFlash target features\n", __func__);
         return;
     }
@@ -637,9 +645,11 @@ static void dflash_project_prompt_kv_cache(common_speculative_state_dflash & sta
         return;
     }
 
-    state.rebuild_count++;
-    state.rebuild_rows += (uint64_t) state.target_window_rows;
-    state.rebuild_decode_time_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - rebuild_start_us);
+    if (plan.rebuild_cache) {
+        state.rebuild_count++;
+        state.rebuild_rows += (uint64_t) state.target_window_rows;
+        state.rebuild_decode_time_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - rebuild_start_us);
+    }
     std::vector<float>().swap(state.target_window);
     state.target_window_materialized = false;
 }
@@ -696,7 +706,6 @@ static bool dflash_append_target_features(
     if (n_rows >= state.cross_ctx) {
         const int32_t keep_from = n_rows - state.cross_ctx;
         state.target_window_pos.assign(new_positions.begin() + keep_from, new_positions.end());
-        std::vector<float>().swap(state.target_window_append_features);
         dflash_ring_reset_rows(
                 state,
                 row_data + (size_t) keep_from * row_width,
@@ -713,7 +722,7 @@ static bool dflash_append_target_features(
     const auto overlap = std::lower_bound(
             state.target_window_pos.begin(), state.target_window_pos.end(), new_positions.front());
     if (overlap != state.target_window_pos.end()) {
-        dflash_materialize_target_window_features(state);
+        dflash_materialize_target_window_features(state, state.target_window_rows);
 
         const int32_t prefix_rows = (int32_t) (overlap - state.target_window_pos.begin());
         const int32_t keep_old_rows = std::min<int32_t>(prefix_rows, state.cross_ctx - n_rows);
@@ -760,8 +769,7 @@ static bool dflash_append_target_features(
         std::copy(state.target_window_pos.end() - keep_old_rows, state.target_window_pos.end(), next_window_pos.begin());
     }
 
-    state.target_window_append_features.assign(row_data, row_data + (size_t) n_rows * row_width);
-    dflash_ring_append_rows(state, state.target_window_append_features.data(), n_rows);
+    dflash_ring_append_rows(state, row_data, n_rows);
     std::copy(new_positions.begin(), new_positions.end(), next_window_pos.begin() + keep_old_rows);
 
     state.target_window_pos.swap(next_window_pos);
@@ -777,7 +785,6 @@ static void dflash_clear_target_features(common_speculative_state_dflash & state
     state.target_window.clear();
     state.target_window_pos.clear();
     state.target_window_pos_stage.clear();
-    state.target_window_append_features.clear();
     state.target_window_rows = 0;
     state.target_window_ring_write_pos = 0;
     state.target_window_ring_filled = 0;
@@ -793,6 +800,31 @@ static void dflash_clear_target_features(common_speculative_state_dflash & state
     llama_reset_dflash_kv_cache_state(state.ctx_dft);
 }
 
+static void dflash_trim_target_window(common_speculative_state_dflash & state, llama_pos pos_begin) {
+    auto & window_pos = state.target_window_pos;
+    const int32_t n_rows = (int32_t) (std::lower_bound(window_pos.begin(), window_pos.end(), pos_begin) - window_pos.begin());
+    const int32_t n_drop = state.target_window_rows - n_rows;
+    if (n_rows == 0) {
+        dflash_clear_target_features(state);
+        return;
+    }
+    if (n_drop == 0) {
+        return;
+    }
+
+    const int32_t n_unread = dflash_plan_window_update(state).cache_up_to_date ? 0 : state.target_window_append_rows;
+    const int32_t n_drop_unread = std::min(n_unread, n_drop);
+    state.target_window_append_rows -= n_drop_unread;
+    llama_trim_dflash_kv_cache(state.ctx_dft, n_drop - n_drop_unread, n_rows - (n_unread - n_drop_unread));
+
+    window_pos.resize((size_t) n_rows);
+    state.target_window_rows = n_rows;
+    state.target_window_ring_filled = n_rows;
+    state.target_window_ring_write_pos = (state.target_window_ring_write_pos - n_drop + state.cross_ctx) % state.cross_ctx;
+    state.target_window_materialized = false;
+    state.last_target_pos = window_pos.back();
+}
+
 static void dflash_context_shift(
         common_speculative_state_dflash & state,
         llama_pos kv_keep,
@@ -802,7 +834,7 @@ static void dflash_context_shift(
         return;
     }
 
-    dflash_materialize_target_window_features(state);
+    dflash_materialize_target_window_features(state, state.target_window_rows);
 
     const size_t row_width = (size_t) state.n_target_features;
     const llama_pos discard_begin = kv_keep;

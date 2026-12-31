@@ -632,7 +632,7 @@ void server_slot::reset() {
     do_checkpoint_lcp = false;
     do_rewind_chekpoint = false;
     if (spec != nullptr) {
-        common_speculative_clear_sequence(spec, id);
+        common_speculative_clear_sequence(spec, id, false, true);
     }
     positional_bans.clear();
     ban_phrases.clear();
@@ -1213,6 +1213,10 @@ server_slot* server_context::get_available_slot(const server_task& task) {
             ret->prompt_load(*prompt_cache, task.tokens, cache_ram_similarity, params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP);
             prompt_cache->update();
 
+            // a loaded state replaces the KV cells that the DFlash window belongs to
+            if (tokens.empty() || tokens.get_common_prefix_exact(ret->server_cached_prompt.tokens) < tokens.size()) {
+                common_speculative_clear_sequence_hidden(ret->spec, ret->id);
+            }
             ret->cache_tokens = ret->server_cached_prompt.tokens.clone(); // recover cache tokens
             ret->n_discarded_prompt = ret->server_cached_prompt.n_discarded_prompt;
             ret->n_kept_prompt = ret->server_cached_prompt.n_kept_prompt;
@@ -3792,6 +3796,7 @@ void server_context::process_single_task(server_task&& task) {
             break;
         }
         slot->lora = lora;
+        common_speculative_clear_sequence_hidden(slot->spec, slot->id);
         size_t loaded = load_checkpoints_from_file(filepath + ".checkpoints", slot->server_cached_prompt.checkpoints);
 
         const int64_t t_end = ggml_time_us();
@@ -5778,6 +5783,7 @@ bool server_context::rewind_context(server_slot& slot, int32_t ban_pos) {
         // Remove from KV cache
         llama_kv_cache_seq_rm(slot.ctx, slot.id, slot.cache_tokens.pos_next(slot.n_past), -1);
     }
+    common_speculative_trim_dflash_window(slot.spec, slot.cache_tokens.pos_next(slot.n_past));
 
     // Truncate buffer
     slot.token_buffer.resize(n_keep_buffer);
