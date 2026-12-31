@@ -3384,7 +3384,13 @@ static __global__ void k_simple_gemm_T(int n, int nx, const src_t * x, const flo
         auto y2 = (const float2 *)y;
         float2 sum2 = {};
         for (int j = threadIdx.x; j < n/2; j += blockDim.x) {
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            // CUDA 12.0 has no __bfloat1622float2() for architectures older than sm_80
+            const nv_bfloat162 x2j = x2[j];
+            float2 val = make_float2(__bfloat162float(x2j.x), __bfloat162float(x2j.y));
+#else
             float2 val = __bfloat1622float2(x2[j]);
+#endif
             sum2.x = fmaf(val.x, y2[j].x, sum2.x);
             sum2.y = fmaf(val.y, y2[j].y, sum2.y);
         }
