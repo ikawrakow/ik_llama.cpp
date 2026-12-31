@@ -125,6 +125,8 @@ void common_speculative_prepare_dflash_prefill(
         const common_params_speculative & params,
         int32_t n_draft_max);
 
+bool common_speculative_has_dflash2(const common_speculative * spec);
+
 // apply per-request runtime parameters before prompt warmup can touch companion state
 void common_speculative_prepare_request(common_speculative * spec, common_params_speculative & params);
 

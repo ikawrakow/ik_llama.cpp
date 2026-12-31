@@ -145,8 +145,9 @@ Check the details [here](./speculative.md).
 | `-ctkd, --cache-type-k-draft TYPE` | KV cache data type for K for the draft model | - | For draft model, see: `-ctk` |
 | `-ctvd, --cache-type-v-draft TYPE` | KV cache data type for V for the draft model | - | For draft model, see: `-ctk` |
 | `-draft, --draft-params` | Comma-separated list of draft model parameters | - | May also carry CPU affinity options for the draft/speculative model; by default the draft inherits the target model's affinity. [PR 2588](https://github.com/ikawrakow/ik_llama.cpp/pull/2588). Since [PR 2838](https://github.com/ikawrakow/ik_llama.cpp/pull/2838) MoE draft weights are kept on the GPU instead of being split between GPU and host, previously done only for MTP, now for every speculative type; pass draft offload parameters here to override. |
-| `--spec-type SPEC[:k=v,...]` | Canonical speculative stage entry; repeat to configure the supported two-stage chain | - | Types: `none`, `draft`, `dflash`, `dspark`, `mtp`, `ngram-cache`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, `suffix`. Canonical keys include `n_max`, `n_min`, `p_min`, `heads`, `ngram_size_n`, `ngram_size_m`, `ngram_min_hits`, `suffix_min_match_len`, `suffix_max_depth`, `suffix_corpus`. For MTP, `heads=1` is the default; values above `1` and `heads=0` (all model heads) are experimental. String values may escape commas as `\,` or quote the value inside the stage payload. Examples: `--spec-type ngram-mod:n_max=64,n_min=2,ngram_size_n=8 --spec-type mtp:n_max=1,p_min=0.0`, `--model-draft draft.gguf --spec-type dflash:n_max=4` |
+| `--spec-type SPEC[:k=v,...]` | Canonical speculative stage entry; repeat to configure the supported two-stage chain | - | Types: `none`, `draft`, `dflash`, `dspark`, `mtp`, `ngram-cache`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, `suffix`. Canonical keys include `n_max`, `n_min`, `p_min`, `heads`, `ngram_size_n`, `ngram_size_m`, `ngram_min_hits`, `suffix_min_match_len`, `suffix_max_depth`, `suffix_corpus`. For MTP, `heads=1` is the default; values above `1` and `heads=0` (all model heads) are experimental. String values may escape commas as `\,` or quote the value inside the stage payload. Examples: `--spec-type ngram-mod:n_max=64,n_min=2,ngram_size_n=8 --spec-type mtp:n_max=1,p_min=0.0`, `--model-draft draft.gguf --spec-type dflash:n_max=4`, `--model-draft dflash2.gguf --spec-type dflash:n_max=7,p_min=auto` |
 | `--spec-autotune` | Automatically tune speculative params to maximize tokens/sec | - | Automatically determines the near-optimal arguments for the type of speculation being performed [PR 1595](https://github.com/ikawrakow/ik_llama.cpp/pull/1595) |
+| `--spec-max-loss F` | With `p_min=auto` (DFlash2): budget for the time that drafting may lose against decoding without it, as a fraction. Each request can also lose the time of one draft call. The first 8 draft calls are not gated | 0.01 | |
 | `--spec-ckpt-mode MODE` (deprecated alias: `--recurrent-ckpt-mode MODE`) | Checkpoint strategy for speculative decoding | auto | One of: - `auto` choose direct per-step, then device fallback, then host fallback - `per-step` save architecture state per draft step; no re-decode on rejection - `gpu-fallback` copy architecture state to a device buffer; re-decode on rejection - `cpu` serialize architecture state in host storage; re-decode on rejection [PR 1669](https://github.com/ikawrakow/ik_llama.cpp/pull/1669) [PR 1774](https://github.com/ikawrakow/ik_llama.cpp/pull/1774) |
 
 Notes:
@@ -407,7 +408,7 @@ WIP
 | `--check-tensors` | Check model tensor data for invalid values | false |  |
 | `--override-kv KEY=TYPE:VALUE` | Override model metadata by key | - | Advanced option to override model metadata by key. May be specified multiple times. types: int, float, bool, str. Example: `--override-kv tokenizer.ggml.add_bos_token=bool:false` |
 | `-m, --model FNAME` | Model path | models/$filename | Mandatory, the GGUF model file to be served. |
-| `-md, --model-draft FNAME` | Draft model for speculative decoding | unused | Required when an explicit `draft` stage is used. |
+| `-md, --model-draft FNAME` | Draft model for speculative decoding | unused | Required for a `draft`, `dflash` or `dspark` stage. |
 | `--spec-type SPEC[:k=v,...]` | Canonical speculative stage entry; repeat for the supported two-stage chain | none | Use stage-local keys like `n_max`, `n_min`, `p_min`, `heads`, `ngram_size_n`, `ngram_size_m`, `ngram_min_hits`, `suffix_min_match_len`, `suffix_max_depth`, and `suffix_corpus`. For MTP, `heads=1` is the default; values above `1` and `heads=0` (all model heads) are experimental. |
 
 ### Request-Level Speculative Overrides
@@ -416,14 +417,15 @@ When the server is started with speculative decoding enabled, request JSON may o
 
 - `speculative.n_max`
 - `speculative.n_min`
-- `speculative.p_min`
+- `speculative.p_min` (a number, or `"auto"` with a DFlash2 drafter)
+- `speculative.max_loss`
 - `speculative.stages`
 
 Request-level `speculative.stages` is constrained:
 
 - The number of stages must match the stage chain configured at server startup.
 - Each request stage must keep the same `type` as the corresponding startup stage.
-- Only `type`, `n_max`, `n_min`, and `p_min` are accepted per request.
+- Only `type`, `n_max`, `n_min`, `p_min`, and `heads` are accepted per request.
 - Structural stage parameters such as ngram sizes, ngram hit thresholds, and suffix depth remain startup-only.
 
 ## Server Options

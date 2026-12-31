@@ -190,6 +190,7 @@ struct common_speculative_stage_params {
     int32_t n_max = -1;
     int32_t n_min = -1;
     float   p_min = -1.0f;
+    bool    p_min_auto = false;
     int32_t mtp_heads = -1;
 
     uint16_t ngram_size_n = 0;
@@ -203,6 +204,7 @@ struct common_speculative_stage_params {
     bool has_n_max_override() const { return n_max >= 0; }
     bool has_n_min_override() const { return n_min >= 0; }
     bool has_p_min_override() const { return p_min >= 0.0f; }
+    bool has_p_min_auto() const { return has_p_min_override() && p_min_auto; }
     bool has_mtp_heads_override() const { return mtp_heads >= 0; }
     bool has_ngram_size_n_override() const { return ngram_size_n > 0; }
     bool has_ngram_size_m_override() const { return ngram_size_m > 0; }
@@ -285,6 +287,8 @@ struct common_params_speculative {
     std::string cache_type_v = ""; // KV cache data type for V for the draft model
 
     bool autotune = false; // automatically optimize speculative params for max tokens/sec
+    bool  p_min_auto = false;
+    float max_loss = 0.01f; // p_min=auto: fraction of time that drafting may lose against decoding without it
 
     bool has_dft() const {
         // external draft model present only when -md is set

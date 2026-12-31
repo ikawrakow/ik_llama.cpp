@@ -197,7 +197,11 @@ static common_speculative_stage_params server_parse_speculative_stage_json(const
         }
 
         if (item.key() == "p_min") {
-            stage.p_min = item.value().get<float>();
+            stage.p_min_auto = item.value() == "auto";
+            if (stage.p_min_auto && stage.type != COMMON_SPECULATIVE_TYPE_DFLASH) {
+                throw std::runtime_error("Error: speculative.stages[].p_min \"auto\" is supported for DFlash2 only (stage type dflash)");
+            }
+            stage.p_min = stage.p_min_auto ? 0.0f : item.value().get<float>();
             if (stage.p_min < 0.0f) {
                 throw std::runtime_error("Error: speculative.stages[].p_min must be >= 0");
             }
@@ -1353,11 +1357,14 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
         slot.params.speculative = defaults.speculative;
         const bool has_flat_n_max = json_value_ptr(data, "speculative.n_max") != nullptr;
         const bool has_flat_n_min = json_value_ptr(data, "speculative.n_min") != nullptr;
-        const bool has_flat_p_min = json_value_ptr(data, "speculative.p_min") != nullptr;
+        const json * flat_p_min = json_value_ptr(data, "speculative.p_min");
+        const bool has_flat_p_min = flat_p_min != nullptr;
+        const bool flat_p_min_auto = has_flat_p_min && *flat_p_min == "auto";
 
         slot.params.speculative.n_max = json_value(data, "speculative.n_max", params_base.speculative.n_max);
         slot.params.speculative.n_min = json_value(data, "speculative.n_min", params_base.speculative.n_min);
-        slot.params.speculative.p_min = json_value(data, "speculative.p_min", params_base.speculative.p_min);
+        slot.params.speculative.p_min = flat_p_min_auto ? params_base.speculative.p_min : json_value(data, "speculative.p_min", params_base.speculative.p_min);
+        slot.params.speculative.max_loss = json_value(data, "speculative.max_loss", params_base.speculative.max_loss);
 
         server_reject_dead_speculative_request_overrides(data);
 
@@ -1370,8 +1377,9 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
                 if (has_flat_n_min) {
                     stage.n_min = -1;
                 }
-                if (has_flat_p_min) {
-                    stage.p_min = -1.0f;
+                if (has_flat_p_min && (!flat_p_min_auto || stage.type == COMMON_SPECULATIVE_TYPE_DFLASH)) {
+                    stage.p_min = flat_p_min_auto ? 0.0f : -1.0f;
+                    stage.p_min_auto = flat_p_min_auto;
                 }
             }
         }
@@ -1401,6 +1409,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
                 }
                 if (stage_override.has_p_min_override()) {
                     slot.params.speculative.stages[i].p_min = stage_override.p_min;
+                    slot.params.speculative.stages[i].p_min_auto = stage_override.p_min_auto;
                 }
                 if (stage_override.has_mtp_heads_override()) {
                     slot.params.speculative.stages[i].mtp_heads = stage_override.mtp_heads;
@@ -1409,6 +1418,14 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
 
             const auto resolved = slot.params.speculative.get_resolved_stages();
             slot.params.speculative.type = resolved.empty() ? COMMON_SPECULATIVE_TYPE_NONE : resolved.front().type;
+        }
+
+        {
+            const auto resolved = slot.params.speculative.get_resolved_stages();
+            const bool any_auto = std::any_of(resolved.begin(), resolved.end(), [](const common_speculative_stage_params & stage) { return stage.has_p_min_auto(); });
+            if ((flat_p_min_auto || any_auto) && !(any_auto && common_speculative_has_dflash2(slot.spec))) {
+                throw std::runtime_error("Error: speculative p_min \"auto\" needs a DFlash2 stage; with speculative.stages, set it in the stage");
+            }
         }
 
         slot.params.speculative.n_min = std::min(slot.params.speculative.n_max, slot.params.speculative.n_min);
