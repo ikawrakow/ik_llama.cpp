@@ -179,6 +179,37 @@ static __global__ void k_argsort_biased_f32_f32_i32(const float * x, const float
     }
 }
 
+static __global__ void k_argsort_biased_f32_f32_i32_scaled(const float * x, const float * bias, float * weights, int * ids, const int ncols, int ncols_pad, int ntop,
+        size_t nb_ids, float s, float b) {
+    // bitonic sort
+    int col = threadIdx.x;
+    int row = blockIdx.x;
+
+    if (col >= ncols_pad) {
+        return;
+    }
+
+    extern __shared__ int dst_row[];
+    auto x_row = (float *)(dst_row + ncols_pad);
+
+    // initialize indices
+    dst_row[col] = col;
+    x_row[col]   = col < ncols ? 1/(1 + expf(-x[row*ncols + col])) + bias[col] : -INFINITY;
+
+    __syncthreads();
+
+    sort<GGML_SORT_ORDER_DESC>(ncols_pad, ncols, col, x_row, dst_row);
+
+    float w = col < ntop ? 1/(1 + expf(-x[row * ncols + dst_row[col]])) : 0.0f;
+    float sum = warp_reduce_sum(w);
+    w = s/sum * w + b;
+    if (col < ntop) {
+        weights[row * ntop + col] = w;
+        auto row_ids = (int *)((char *)ids + row*nb_ids);
+        row_ids[col] = dst_row[col];
+    }
+}
+
 template<ggml_sort_order order>
 static __global__ void k_openai_f32_f32_i32(const float * x, float * weights, int * ids, const int ncols, int ncols_pad, int ntop,
         size_t nb_ids) {
@@ -398,6 +429,23 @@ static void argsort_biased_f32_f32_i32_cuda(const float * x, const float * bias,
     } else {
         GGML_ABORT("fatal error");
     }
+}
+
+static void argsort_biased_f32_f32_i32_scaled_cuda(const float * x, const float * bias, float * weights, int * ids, const int ncols, const int nrows, int ntop,
+        size_t nb_ids, float s, float b, cudaStream_t stream) {
+    // bitonic sort requires ncols to be power of 2
+    const int ncols_pad = next_power_of_2(ncols);
+
+    const dim3 block_dims(ncols_pad, 1, 1);
+    const dim3 block_nums(nrows, 1, 1);
+    const size_t shared_mem = ncols_pad * (sizeof(int) + sizeof(float));
+
+    // FIXME: this limit could be raised by ~2-4x on Ampere or newer
+    GGML_ASSERT(shared_mem <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+    GGML_ASSERT(ntop <= WARP_SIZE);
+
+    k_argsort_biased_f32_f32_i32_scaled<<<block_nums, block_dims, shared_mem, stream>>>(x, bias, weights, ids,
+                ncols, ncols_pad, ntop, nb_ids, s, b);
 }
 
 static void argsort_openai_f32_f32_i32_cuda(const float * x, float * weights, int * ids, const int ncols, const int nrows, int ntop,
@@ -751,6 +799,7 @@ void cuda_bailingmoev2_experts(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
 void cuda_glm45moe_experts(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * topk_view) {
     GGML_ASSERT(topk_view->op == GGML_OP_VIEW);
+    GGML_ASSERT(dst->op == GGML_OP_GET_ROWS || dst->op == GGML_OP_SCALE);
     auto topk     = topk_view->src[0];
     auto topk_src = topk->src[0];
     auto probs    = topk_src->src[0]->src[0];
@@ -766,8 +815,14 @@ void cuda_glm45moe_experts(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     GGML_ASSERT(ne0 == dst->ne[1]);
     GGML_ASSERT(ne0 <= ne00);
 
-    argsort_biased_f32_f32_i32_cuda((const float *)probs->data, (const float *)bias->data, (float *)dst->data, (int *)topk->data,
-            ne00, nrows, ne0, topk->nb[1], GGML_SORT_ORDER_DESC, ctx.stream());
+    if (dst->op == GGML_OP_SCALE) {
+        auto params = (const float *)dst->op_params;
+        argsort_biased_f32_f32_i32_scaled_cuda((const float *)probs->data, (const float *)bias->data, (float *)dst->data, (int *)topk->data,
+                ne00, nrows, ne0, topk->nb[1], params[0], params[1], ctx.stream());
+    } else {
+        argsort_biased_f32_f32_i32_cuda((const float *)probs->data, (const float *)bias->data, (float *)dst->data, (int *)topk->data,
+                ne00, nrows, ne0, topk->nb[1], GGML_SORT_ORDER_DESC, ctx.stream());
+    }
 
 }
 
