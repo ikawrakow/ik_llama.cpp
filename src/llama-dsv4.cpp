@@ -1249,8 +1249,12 @@ void llama_reset_dsv4_state(llama_context * ctx, int32_t seq_id) {
         return;
     }
 
-    auto clear_tensor = [seq_id, n_stream](ggml_tensor * tensor) {
-        if (tensor == nullptr) {
+    // clear each buffer once (under shared streams the reader layers alias their source), from a
+    // small block of zeros rather than a temporary as large as the stream's rows
+    std::vector<uint8_t> zeros;
+    std::set<const ggml_tensor *> seen;
+    auto clear_tensor = [seq_id, n_stream, &zeros, &seen](ggml_tensor * tensor) {
+        if (tensor == nullptr || !seen.insert(tensor).second) {
             return;
         }
 
@@ -1259,8 +1263,12 @@ void llama_reset_dsv4_state(llama_context * ctx, int32_t seq_id) {
         const size_t rows_per_stream = (size_t) tensor->ne[1] / n_stream;
         const size_t offset = (size_t) seq_id * rows_per_stream * row_bytes;
         const size_t bytes = rows_per_stream * row_bytes;
-        std::vector<uint8_t> zeros(bytes, 0);
-        ggml_backend_tensor_set(tensor, zeros.data(), offset, bytes);
+        if (zeros.empty()) {
+            zeros.resize((size_t) 1 << 20);
+        }
+        for (size_t done = 0; done < bytes; done += zeros.size()) {
+            ggml_backend_tensor_set(tensor, zeros.data(), offset + done, std::min(bytes - done, zeros.size()));
+        }
     };
 
     for (ggml_tensor * tensor : ctx->dsv4.cache.csa_k) clear_tensor(tensor);
