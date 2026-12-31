@@ -513,32 +513,39 @@ std::string common_chat_format_single(const struct common_chat_templates * tmpls
     std::string fmt_past_msg;
     if (!past_msg.empty()) {
         inputs.messages              = past_msg;
-        auto & extra = inputs.messages.emplace_back();
-        extra.role = new_msg.role;
         inputs.add_generation_prompt = false;
         fmt_past_msg                 = common_chat_templates_apply(tmpls, inputs).prompt;
     }
-    std::ostringstream ss;
-    // if the past_msg ends with a newline, we must preserve it in the formatted version
-    if (add_ass && !fmt_past_msg.empty() && fmt_past_msg.back() == '\n') {
-        ss << "\n";
-    }
-    if (inputs.messages.empty()) {
-        inputs.messages.push_back(new_msg);
-    } else {
-        inputs.messages.back() = new_msg;
-    }
+    inputs.messages.push_back(new_msg);
     // format chat with new_msg
     inputs.add_generation_prompt = add_ass;
     auto fmt_new_msg             = common_chat_templates_apply(tmpls, inputs).prompt;
-    if (fmt_new_msg.size() < fmt_past_msg.size()) {
-        LOG_ERR("============================================ Oops: new message is of length %zu, past message is %zu\n", fmt_new_msg.size(), fmt_past_msg.size());
-        LOG_ERR("=== past message: <%s>\n", fmt_past_msg.c_str());
-        LOG_ERR("=== new  message: <%s>\n", fmt_new_msg.c_str());
-        throw std::runtime_error("Failed to apply chat template");
+    size_t pos = std::mismatch(fmt_past_msg.begin(), fmt_past_msg.end(), fmt_new_msg.begin(), fmt_new_msg.end()).first - fmt_past_msg.begin();
+    if (pos < fmt_past_msg.size()) {
+        // The template changed the last turn of the history (e.g. removed its thinking). Format again with a
+        // marker as the content of that turn: the history ends where the text after the marker ends.
+        const std::string marker = "__COMMON_CHAT_FORMAT_SINGLE__";
+        inputs.messages.pop_back();
+        inputs.messages.back().content = marker;
+        inputs.messages.back().content_parts.clear();
+        inputs.add_generation_prompt = false;
+        const auto past = common_chat_templates_apply(tmpls, inputs).prompt;
+        inputs.messages.push_back(new_msg);
+        inputs.add_generation_prompt = add_ass;
+        const auto next = common_chat_templates_apply(tmpls, inputs).prompt;
+        const size_t a = past.find(marker), b = next.find(marker);
+        if (a != std::string::npos && b != std::string::npos && next.compare(b, past.size() - a, past, a, std::string::npos) == 0) {
+            pos         = b + past.size() - a;
+            fmt_new_msg = next;
+        }
+    }
+    std::ostringstream ss;
+    // if the past_msg ends with a newline, we must preserve it in the formatted version
+    if (add_ass && pos > 0 && fmt_new_msg[pos - 1] == '\n') {
+        ss << "\n";
     }
     // get the diff part
-    ss << fmt_new_msg.substr(fmt_past_msg.size(), fmt_new_msg.size() - fmt_past_msg.size());
+    ss << fmt_new_msg.substr(pos);
     return ss.str();
 }
 
