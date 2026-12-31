@@ -5964,9 +5964,17 @@ static bool llm_load_tensors(
         }
 #endif
         else {
+            // OOM swap: give routed-expert tensors their own buffers so that a
+            // downgrade can return their VRAM (the shared buffer cannot shrink).
+            const bool oom_swap = llama_cuda_standalone_tensors_enabled();
+            if (oom_swap) {
+                llama_oom_swap_preallocate_ctx(ctx, buft, model);
+            }
             int ntensor = 0;
             for (auto t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-                ++ntensor;
+                if (!oom_swap || (t->data == NULL && t->view_src == NULL)) {
+                    ++ntensor;
+                }
             }
             if (ntensor > 0) {
                 ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
@@ -5988,9 +5996,20 @@ static bool llm_load_tensors(
         }
 
         if (bufs.empty()) {
-            LLAMA_LOG_WARN("No tensors in buffer type %s\n", ggml_backend_buft_name(buft));
-            continue;
-            //throw std::runtime_error("failed to allocate buffer (1)");
+            // A context whose tensors were all preallocated in their own
+            // buffers (OOM swap) has no shared buffer, but still needs to go
+            // through load_all_data below.
+            bool has_preallocated = false;
+            for (auto t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->data != NULL && t->view_src == NULL) {
+                    has_preallocated = true;
+                    break;
+                }
+            }
+            if (!has_preallocated) {
+                LLAMA_LOG_WARN("No tensors in buffer type %s\n", ggml_backend_buft_name(buft));
+                continue;
+            }
         }
 
         for (auto & buf : bufs) {
@@ -6435,8 +6454,11 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
 
         model.fp8_w8a8 = ml.fp8_w8a8;
         // ---- populate reload registry ONLY when hot-swap is requested ----
-        if (std::getenv("LLAMA_HOTSWAP_ENABLED") != nullptr) {
+        if (std::getenv("LLAMA_HOTSWAP_ENABLED") != nullptr || llama_oom_swap_enabled()) {
             model.reload = std::make_unique<reload_info>(ml);
+        }
+        if (llama_oom_swap_enabled()) {
+            llama_oom_swap_register_hook();
         }
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
@@ -17117,6 +17139,40 @@ bool llama_reload_changed_tensors(struct llama_context * ctx) {
         ctx->prev_mtp.reset();
     }
     return result;
+}
+
+int llama_oom_swap_restore_all(struct llama_context * ctx) {
+    if (!ctx) return -1;
+    llama_model & model = const_cast<llama_model &>(ctx->model);
+    if (!model.reload) return 0;
+    int restored = model.reload->oom_restore_all(model);
+    if (restored > 0) {
+        ctx->prev.reset();
+        ctx->prev_mtp.reset();
+    }
+    return restored;
+}
+
+char * llama_oom_swap_info_json(struct llama_context * ctx) {
+    if (!ctx) return nullptr;
+    const llama_model & model = ctx->model;
+    if (!model.reload) {
+        static const char * empty = "{\"oom_swap_enabled\":false,\"downgraded_count\":0,\"tensors\":[]}";
+        return strdup(empty);
+    }
+    std::string s = model.reload->oom_swap_info_json(model, false);
+    return strdup(s.c_str());
+}
+
+char * llama_oom_swap_tensors_json(struct llama_context * ctx) {
+    if (!ctx) return nullptr;
+    const llama_model & model = ctx->model;
+    if (!model.reload) {
+        static const char * empty = "{\"oom_swap_enabled\":false,\"downgraded_count\":0,\"tensors\":[]}";
+        return strdup(empty);
+    }
+    std::string s = model.reload->oom_swap_info_json(model, true);
+    return strdup(s.c_str());
 }
 
 std::vector<llama_model *> & llama_all_loaded_models() {

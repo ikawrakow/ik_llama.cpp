@@ -1785,6 +1785,18 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
 
     LLAMA_API bool llama_reload_changed_tensors(struct llama_context * ctx);
 
+    // Restore all tensors downgraded by the CUDA OOM hook back to their
+    // original quantization. Returns the number of restored tensors.
+    LLAMA_API int llama_oom_swap_restore_all(struct llama_context * ctx);
+
+    // Returns a newly allocated JSON string describing the OOM-downgraded
+    // tensors (current and original quant). The caller must free() it.
+    LLAMA_API char * llama_oom_swap_info_json(struct llama_context * ctx);
+
+    // Returns a newly allocated JSON string describing all loaded tensors and
+    // their current/original quantization. The caller must free() it.
+    LLAMA_API char * llama_oom_swap_tensors_json(struct llama_context * ctx);
+
     LLAMA_API uint32_t llama_compute_analytical_imatrix(
             const char * fname_inp,
             const char * fname_out,

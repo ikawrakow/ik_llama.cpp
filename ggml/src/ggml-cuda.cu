@@ -201,7 +201,49 @@ static bool ggml_cuda_unified_memory_enabled(int device) {
 }
 #endif // GGML_USE_HIPBLAS
 
-cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+// ---------------------------------------------------------------------------
+// OOM hook: lets the application free memory (e.g. downgrade a large weight
+// tensor to a smaller quantization) when an allocation fails on a device, and
+// retry the allocation.
+// ---------------------------------------------------------------------------
+static std::mutex                              g_oom_hook_mutex;
+static ggml_backend_cuda_oom_hook_t            g_oom_hook     = nullptr;
+static void *                                  g_oom_hook_ud  = nullptr;
+static thread_local bool                       t_in_oom_hook  = false;
+static std::atomic<int>                        g_cuda_capture_depth{0};
+
+GGML_CALL void ggml_backend_cuda_set_oom_hook(ggml_backend_cuda_oom_hook_t hook, void * user_data) {
+    std::lock_guard<std::mutex> lock(g_oom_hook_mutex);
+    g_oom_hook    = hook;
+    g_oom_hook_ud = user_data;
+}
+
+bool ggml_cuda_oom_hook_active() {
+    return g_oom_hook != nullptr;
+}
+
+bool ggml_cuda_invoke_oom_hook(int device, size_t size) {
+    if (!g_oom_hook) return false;
+    if (t_in_oom_hook) return false; // the hook itself hit OOM: do not recurse
+    if (g_cuda_capture_depth.load(std::memory_order_relaxed) > 0) {
+        // cudaMalloc/cudaFree are not allowed while capturing a CUDA graph.
+        return false;
+    }
+    t_in_oom_hook = true;
+    bool released = false;
+    {
+        std::lock_guard<std::mutex> lock(g_oom_hook_mutex);
+        released = g_oom_hook(device, size, g_oom_hook_ud);
+    }
+    t_in_oom_hook = false;
+    // The hook may leave a sticky CUDA error behind; clear it before retrying.
+    cudaGetLastError();
+    return released;
+}
+
+static constexpr int GGML_CUDA_OOM_HOOK_MAX_RETRIES = 256;
+
+static cudaError_t ggml_cuda_device_malloc_raw(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
 #if defined(GGML_USE_HIPBLAS)
     if (ggml_cuda_unified_memory_enabled(device)) {
@@ -244,6 +286,17 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
 #endif // defined(GGML_USE_HIPBLAS)
     return err;
 #endif // !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
+}
+
+cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+    cudaError_t err = ggml_cuda_device_malloc_raw(ptr, size, device);
+    for (int attempt = 0; err == cudaErrorMemoryAllocation && attempt < GGML_CUDA_OOM_HOOK_MAX_RETRIES; ++attempt) {
+        if (!ggml_cuda_invoke_oom_hook(device, size)) {
+            break;
+        }
+        err = ggml_cuda_device_malloc_raw(ptr, size, device);
+    }
+    return err;
 }
 
 static ggml_cuda_device_info ggml_cuda_init() {
@@ -382,6 +435,20 @@ extern "C" void ggml_backend_cuda_invalidate_graphs(const void * model) {
     //        info.all_ctx[i]->cuda_graphs.clear();
     //    }
     //}
+}
+
+/* ---------- hot-swap: invalidate all cached CUDA graphs ---------- */
+extern "C" void ggml_backend_cuda_invalidate_all_graphs(void) {
+#ifdef USE_CUDA_GRAPH
+    auto & info = const_cast<ggml_cuda_device_info &>(ggml_cuda_info());
+    for (auto & kv : info.all_ctx) {
+        for (auto ctx : kv.second) {
+            if (ctx) {
+                ctx->cuda_graphs.clear();
+            }
+        }
+    }
+#endif // USE_CUDA_GRAPH
 }
 
 // #define DEBUG_CUDA_MALLOC
@@ -564,6 +631,12 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                     reserve_size = granularity * ((reserve_size + granularity - 1) / granularity);
                     GGML_ASSERT(pool_size + reserve_size <= CUDA_POOL_VMM_MAX_SIZE);
                     res = cuMemCreate(&handle, reserve_size, &prop, 0);
+                    for (int attempt = 0; res == CUDA_ERROR_OUT_OF_MEMORY && attempt < GGML_CUDA_OOM_HOOK_MAX_RETRIES; ++attempt) {
+                        if (!ggml_cuda_invoke_oom_hook(device, reserve_size)) {
+                            break;
+                        }
+                        res = cuMemCreate(&handle, reserve_size, &prop, 0);
+                    }
                 } else {
                     res = CUDA_SUCCESS;
                 }
@@ -1936,6 +2009,23 @@ GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_split_buffer_type(const f
         /* .context = */ new ggml_backend_cuda_split_buffer_type_context{}, //{tensor_split_arr},
     };
     return &buft;
+}
+
+GGML_CALL bool ggml_backend_cuda_buft_is_cuda(ggml_backend_buffer_type_t buft) {
+    if (!buft) return false;
+    return buft->iface.get_name == ggml_backend_cuda_buffer_type_name ||
+           buft->iface.get_name == ggml_backend_cuda_split_buffer_type_name;
+}
+
+GGML_CALL int ggml_backend_cuda_buft_get_device(ggml_backend_buffer_type_t buft) {
+    if (!buft) return -1;
+    if (buft->iface.get_name == ggml_backend_cuda_buffer_type_name) {
+        return ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    }
+    if (buft->iface.get_name == ggml_backend_cuda_split_buffer_type_name) {
+        return -2;
+    }
+    return -1;
 }
 
 // host buffer type
@@ -3746,10 +3836,37 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     src1_padded_col_size, src0->type, stream);
             CUDA_CHECK(cudaGetLastError());
 
-            ggml_cuda_op_mul_mat_vec_q_id(ctx, src0, &local_src1, ids, &local_dst, nullptr,
-                (const char *)src0->data, nullptr, src1_quantized.get(), (float *)dst->data,
-                0, src0->ne[1], 1, src1_padded_col_size, stream);
-            CUDA_CHECK(cudaGetLastError());
+            // A kernel launch can fail with cudaErrorMemoryAllocation when the
+            // device is exactly full (e.g. --fit-margin 0). Free memory through
+            // the OOM hook (which also leaves a margin) and retry the launch.
+            auto run_mmvq_id = [&](const ggml_tensor * s0, ggml_tensor * d) -> bool {
+                if (!ggml_cuda_oom_hook_active()) {
+                    local_dst.data = d->data;
+                    ggml_cuda_op_mul_mat_vec_q_id(ctx, s0, &local_src1, ids, &local_dst, nullptr,
+                        (const char *)s0->data, nullptr, src1_quantized.get(), (float *)d->data,
+                        0, s0->ne[1], 1, src1_padded_col_size, stream);
+                    CUDA_CHECK(cudaGetLastError());
+                    return true;
+                }
+                for (int attempt = 0; attempt < 16; ++attempt) {
+                    local_dst.data = d->data;
+                    ggml_cuda_op_mul_mat_vec_q_id(ctx, s0, &local_src1, ids, &local_dst, nullptr,
+                        (const char *)s0->data, nullptr, src1_quantized.get(), (float *)d->data,
+                        0, s0->ne[1], 1, src1_padded_col_size, stream);
+                    cudaError_t err = cudaGetLastError();
+                    if (err == cudaSuccess) return true;
+                    if (err != cudaErrorMemoryAllocation) {
+                        ggml_cuda_error("cudaGetLastError()", __func__, __FILE__, __LINE__, cudaGetErrorString(err));
+                    }
+                    if (!ggml_cuda_invoke_oom_hook(device_id, 0)) {
+                        ggml_cuda_error("cudaGetLastError()", __func__, __FILE__, __LINE__, cudaGetErrorString(err));
+                    }
+                }
+                ggml_cuda_error("cudaGetLastError()", __func__, __FILE__, __LINE__, "CUDA out of memory after OOM hook retries");
+                return false;
+            };
+
+            run_mmvq_id(src0, dst);
 
             if (next && next->op == GGML_OP_MUL_MAT_ID && next->src[0]->type == src0->type && src1 == next->src[1] &&
                 ggml_are_same_shape(src0, next->src[0]) &&
@@ -3759,11 +3876,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 ggml_backend_cuda_buffer_context * next_dst_ctx  = (ggml_backend_cuda_buffer_context *) next->buffer->context;
                 if (next_src0_ctx->device == device_id &&
                     next_dst_ctx->device  == device_id) {
-                    local_dst.data = next->data;
-                    ggml_cuda_op_mul_mat_vec_q_id(ctx, next->src[0], &local_src1, ids, &local_dst, nullptr,
-                        (const char *)next->src[0]->data, nullptr, src1_quantized.get(), (float *)next->data,
-                        0, src0->ne[1], 1, src1_padded_col_size, stream);
-                    CUDA_CHECK(cudaGetLastError());
+                    run_mmvq_id(next->src[0], next);
                     return true;
                 }
             }
@@ -6143,6 +6256,7 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
             }
 
             CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &graph->graph));
+            g_cuda_capture_depth.fetch_sub(1, std::memory_order_relaxed);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -6268,6 +6382,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
         }
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+        g_cuda_capture_depth.fetch_add(1, std::memory_order_relaxed);
     }
 
     if (graph && !use_cuda_graph) {
@@ -6292,6 +6407,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             capture_status != cudaStreamCaptureStatusNone) {
             cudaGraph_t captured = nullptr;
             cudaStreamEndCapture(cuda_ctx->stream(), &captured);
+            g_cuda_capture_depth.fetch_sub(1, std::memory_order_relaxed);
             if (captured != nullptr) {
                 cudaGraphDestroy(captured);
             }

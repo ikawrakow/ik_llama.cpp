@@ -863,11 +863,12 @@ int main(int argc, char ** argv) {
                         if (n_processing_slots > 0) {
                             LOG_INFO("hotswap: skipping tensor reload, slots are processing", {{"processing", n_processing_slots}});
                         } else if (llama_reload_changed_tensors(ctx_server.ctx)) {
+                            // Deprecated compatibility path: prefer POST /tensors/reload.
                             // KV cache entries, cached prompts, context checkpoints and the
                             // system prompt KV were computed with the previous weights; drop
                             // them so they cannot be reused.
                             ctx_server.clear_caches_after_reload();
-                            LOG_INFO("hotswap: tensors reloaded; KV cache, cached prompts and checkpoints cleared", {});
+                            LOG_INFO("hotswap: tensors reloaded via deprecated /health hook; KV cache, cached prompts and checkpoints cleared (use POST /tensors/reload)", {});
                         }
                     }
 
@@ -882,6 +883,133 @@ int main(int argc, char ** argv) {
                     res_err(res, format_error_response("Model failed to load", ERROR_TYPE_SERVER));
                 } break;
         }
+    };
+
+
+
+    const auto handle_oom_swap_info = [&](const httplib::Request &, httplib::Response & res) {
+        if (state.load() != SERVER_STATE_READY) {
+            res_err(res, format_error_response("Model not ready", ERROR_TYPE_UNAVAILABLE));
+            return;
+        }
+        char * info = llama_oom_swap_info_json(ctx_server.ctx);
+        if (!info) {
+            res_err(res, format_error_response("Failed to build OOM swap info", ERROR_TYPE_SERVER));
+            return;
+        }
+        res.status = 200;
+        res.set_content(info, "application/json");
+        free(info);
+    };
+
+    const auto handle_oom_swap_tensors = [&](const httplib::Request &, httplib::Response & res) {
+        if (state.load() != SERVER_STATE_READY) {
+            res_err(res, format_error_response("Model not ready", ERROR_TYPE_UNAVAILABLE));
+            return;
+        }
+        char * info = llama_oom_swap_tensors_json(ctx_server.ctx);
+        if (!info) {
+            res_err(res, format_error_response("Failed to build tensor info", ERROR_TYPE_SERVER));
+            return;
+        }
+        res.status = 200;
+        res.set_content(info, "application/json");
+        free(info);
+    };
+
+    const auto handle_oom_swap_restore = [&](const httplib::Request &, httplib::Response & res) {
+        server_state current_state = state.load();
+        if (current_state != SERVER_STATE_READY) {
+            res_err(res, format_error_response("Model not ready", ERROR_TYPE_UNAVAILABLE));
+            return;
+        }
+
+        server_task task;
+        task.id   = ctx_server.queue_tasks.get_new_id();
+        task.type = SERVER_TASK_TYPE_METRICS;
+        task.id_target = -1;
+
+        ctx_server.queue_results.add_waiting_task_id(task.id);
+        ctx_server.queue_tasks.post(std::move(task));
+
+        server_task_result result = ctx_server.queue_results.recv(task.id);
+        ctx_server.queue_results.remove_waiting_task_id(task.id);
+
+        const int n_processing_slots = result.data.at("processing");
+        if (n_processing_slots > 0) {
+            res_err(res, format_error_response("slots are processing; cannot restore while a request is active", ERROR_TYPE_UNAVAILABLE));
+            return;
+        }
+
+        const int restored = llama_oom_swap_restore_all(ctx_server.ctx);
+        if (restored < 0) {
+            res_err(res, format_error_response("OOM swap is not enabled for this model", ERROR_TYPE_NOT_SUPPORTED));
+            return;
+        }
+
+        if (restored > 0) {
+            // KV cache entries, cached prompts, context checkpoints and the
+            // system prompt KV were computed with the downgraded weights.
+            ctx_server.clear_caches_after_reload();
+            LOG_INFO("oom-swap: restored tensors to their original quants; KV cache, cached prompts and checkpoints cleared", {{"restored", restored}});
+        }
+
+        json out = {
+            {"status",   restored > 0 ? "restored" : "noop"},
+            {"restored", restored}
+        };
+        res.status = 200;
+        res.set_content(out.dump(), "application/json");
+    };
+
+    const auto handle_tensors_info = [&](const httplib::Request &, httplib::Response & res) {
+        if (state.load() != SERVER_STATE_READY) {
+            res_err(res, format_error_response("Model not ready", ERROR_TYPE_UNAVAILABLE));
+            return;
+        }
+        char * info = llama_oom_swap_tensors_json(ctx_server.ctx);
+        if (!info) {
+            res_err(res, format_error_response("Failed to build tensor info", ERROR_TYPE_SERVER));
+            return;
+        }
+        res.status = 200;
+        res.set_content(info, "application/json");
+        free(info);
+    };
+
+    const auto handle_tensors_reload = [&](const httplib::Request &, httplib::Response & res) {
+        if (state.load() != SERVER_STATE_READY) {
+            res_err(res, format_error_response("Model not ready", ERROR_TYPE_UNAVAILABLE));
+            return;
+        }
+        if (!std::getenv("LLAMA_HOTSWAP_ENABLED")) {
+            res_err(res, format_error_response("Hot-swap tensor reload is not enabled (set LLAMA_HOTSWAP_ENABLED=1)", ERROR_TYPE_NOT_SUPPORTED));
+            return;
+        }
+        server_task task;
+        task.id   = ctx_server.queue_tasks.get_new_id();
+        task.type = SERVER_TASK_TYPE_METRICS;
+        task.id_target = -1;
+        ctx_server.queue_results.add_waiting_task_id(task.id);
+        ctx_server.queue_tasks.post(std::move(task));
+        server_task_result result = ctx_server.queue_results.recv(task.id);
+        ctx_server.queue_results.remove_waiting_task_id(task.id);
+        const int n_processing_slots = result.data.at("processing");
+        if (n_processing_slots > 0) {
+            res_err(res, format_error_response("slots are processing; cannot reload while a request is active", ERROR_TYPE_UNAVAILABLE));
+            return;
+        }
+        const bool reloaded = llama_reload_changed_tensors(ctx_server.ctx);
+        if (reloaded) {
+            ctx_server.clear_caches_after_reload();
+            LOG_INFO("tensors: reloaded changed tensors from disk; KV cache, cached prompts and checkpoints cleared", {});
+        }
+        json out = {
+            {"status",   reloaded ? "reloaded" : "noop"},
+            {"reloaded", reloaded}
+        };
+        res.status = 200;
+        res.set_content(out.dump(), "application/json");
     };
 
     const auto handle_slots = [&](const httplib::Request &, httplib::Response & res) {
@@ -2382,6 +2510,18 @@ int main(int argc, char ** argv) {
     }
     // register API routes
     svr->Get ("/health",              handle_health);
+    // New, neutral tensor API.  /oom-swap/* routes are deprecated aliases kept
+    // for compatibility; /health tensor reload is deprecated in favour of
+    // POST /tensors/reload.
+    svr->Get ("/tensors/info",        handle_tensors_info);
+    svr->Get ("/tensors/swap",        handle_oom_swap_info);
+    svr->Post("/tensors/reload",      handle_tensors_reload);
+    svr->Post("/tensors/restore",     handle_oom_swap_restore);
+    if (std::getenv("LLAMA_OOM_SWAP_ENABLED") != nullptr) {
+        svr->Get ("/oom-swap/info",       handle_oom_swap_info);
+        svr->Get ("/oom-swap/tensors",    handle_oom_swap_tensors);
+        svr->Post("/oom-swap/restore",    handle_oom_swap_restore);
+    }
     svr->Get ("/metrics",             handle_metrics);
     svr->Get ("/metrics.json",        handle_metrics);
     svr->Get ("/memory",              handle_memory);
