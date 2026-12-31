@@ -8069,6 +8069,10 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     }
                 }
             }
+            if (data_f16) {
+                // the rows after n_tokens: some backends (Metal) read them
+                std::fill(data_f16 + n_tokens*n_stride_f16, data_f16 + ggml_nelements(lctx.inp_KQ_mask), ggml_fp32_to_fp16(-INFINITY));
+            }
 
             } // end else (non-flash or non-causal-model path)
 #if IK_PRINT_TIMING == 2
@@ -10712,6 +10716,42 @@ static void llama_set_op_offload(llama_context & lctx, int op, bool on_or_off) {
     ggml_backend_sched_set_op_offload(lctx.sched, ggml_op(op), on_or_off);
 }
 
+// Flash attention in the BERT encoders is only a gain when the backend of each layer has a kernel for the
+// head size. Without one the scheduler moves the node to the CPU and copies K and V for every layer.
+static bool llama_encoder_fa_supported(const llama_context & ctx) {
+    const auto & hparams = ctx.model.hparams;
+
+    ggml_init_params params = { 32*ggml_tensor_overhead(), nullptr, /*no_alloc=*/ true };
+    ggml_context * ctx0 = ggml_init(params);
+
+    const int64_t n_kv = GGML_PAD(ctx.cparams.n_ubatch, llama_kv_cache::get_padding(/*flash_attn=*/ true));
+
+    bool supported = true;
+    // the CUDA backend can choose another kernel for a few tokens
+    for (const int64_t n_tokens : { int64_t(1), int64_t(ctx.cparams.n_ubatch) }) {
+        // the same types and shapes as in build_bert()
+        ggml_tensor * q    = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, hparams.n_embd_head_k(0), n_tokens, hparams.n_head());
+        ggml_tensor * k    = ggml_new_tensor_3d(ctx0, GGML_TYPE_F16, hparams.n_embd_head_k(0), n_kv,     hparams.n_head_kv());
+        ggml_tensor * v    = ggml_new_tensor_3d(ctx0, GGML_TYPE_F16, hparams.n_embd_head_v(0), n_kv,     hparams.n_head_kv());
+        ggml_tensor * mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, GGML_PAD(n_tokens, GGML_KQ_MASK_PAD));
+        ggml_tensor * fa   = ggml_flash_attn_ext(ctx0, q, k, v, mask, 1.0f, hparams.f_max_alibi_bias, 0.0f);
+        ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
+
+        for (ggml_backend_t backend : ctx.backends) {
+            if (backend == ctx.backend_cpu || ggml_backend_supports_op(backend, fa)) {
+                continue;
+            }
+            for (const auto & layer : ctx.model.buft_layer) {
+                if (ggml_backend_supports_buft(backend, layer.buft)) {
+                    supported = false;
+                }
+            }
+        }
+    }
+    ggml_free(ctx0);
+    return supported;
+}
+
 struct llama_context * llama_init_from_model(
                  struct llama_model * model,
         struct llama_context_params   params) {
@@ -11347,6 +11387,13 @@ struct llama_context * llama_init_from_model(
             return nullptr;
         }
         ctx->backends.push_back(ctx->backend_cpu);
+
+        if (cparams.flash_attn &&
+            (model->arch == LLM_ARCH_BERT || model->arch == LLM_ARCH_NOMIC_BERT || model->arch == LLM_ARCH_JINA_BERT_V2) &&
+            !llama_encoder_fa_supported(*ctx)) {
+            LLAMA_LOG_WARN("%s: the GPU backend has no flash attention kernel for this model, disabling flash attention\n", __func__);
+            cparams.flash_attn = false;
+        }
 
         if (params.cpu_affinity != NULL && params.n_cpu_affinity > 0) {
             llama_set_cpu_affinity(ctx, params.cpu_affinity, params.n_cpu_affinity);
