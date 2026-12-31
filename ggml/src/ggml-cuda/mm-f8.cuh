@@ -37,7 +37,7 @@ template <int G>
 using f8_activation = std::conditional_t<G == 0, half, uint8_t>;
 
 static bool f8_mma_available(int cc) {
-#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12040 // ptxas has the FP8 mma from CUDA 12.4 on
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= CC_ADA_LOVELACE;
 #else
     GGML_UNUSED(cc);
@@ -320,7 +320,7 @@ static __global__ void __launch_bounds__(NW*32, 1) mul_mat_f8_pp(
 #endif
         __syncthreads();
         if constexpr (G != 0) {
-#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= 890
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12040 && __CUDA_ARCH__ >= 890
             int shifts[2][2] = {};
             if constexpr (blocked && !tail) {
 #pragma unroll
@@ -647,7 +647,7 @@ static __global__ void f8_moe_sum(int used, int m, int n, const nv_bfloat16 * __
     dst[i] = residual ? sum + residual[i] : sum;
 }
 
-#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && !defined(GGML_CUDA_NO_VMM) && CUDART_VERSION >= 12000 && !defined(_WIN32)
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && !defined(GGML_CUDA_NO_VMM) && CUDART_VERSION >= 12040 && !defined(_WIN32)
 #define F8_TMA_AVAILABLE
 #include <cuda.h>
 
