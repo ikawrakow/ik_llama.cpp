@@ -933,6 +933,20 @@ ggml_cgraph * llm_build_context::append_pooling(struct ggml_cgraph * gf) {
     GGML_ASSERT(inp != nullptr && "missing result_norm/result_embd tensor");
     const bool is_mtp_hidden = strcmp(inp->name, "result_mtp_embd") == 0;
 
+    // Embeddings do not need the LM head, with or without pooling. In a generative model built in
+    // embedding mode the output projection comes after result_norm and costs n_vocab*n_embd per token
+    // (43% of the time for Qwen3-Embedding-0.6B), so drop the nodes that follow it. Logits are not
+    // extracted in this mode anyway (see llama_decode_internal).
+    if (lctx.cparams.embeddings && !lctx.cparams.mtp && !is_mtp_hidden &&
+        lctx.model.hparams.nextn_predict_layers == 0) {
+        for (int i = gf->n_nodes - 1; i >= 0; --i) {
+            if (gf->nodes[i] == inp) {
+                gf->n_nodes = i + 1;
+                break;
+            }
+        }
+    }
+
     struct ggml_tensor * cur;
 
     switch (pooling_type) {
