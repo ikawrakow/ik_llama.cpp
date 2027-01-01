@@ -2776,6 +2776,11 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.logits_all = true;
         return true;
     }
+    if (arg == "--ppl-state") {
+        CHECK_ARG
+        params.ppl_state_file = argv[i];
+        return true;
+    }
     if (arg == "--ppl-stride") {
         CHECK_ARG
         params.ppl_stride = std::stoi(argv[i]);
@@ -3691,6 +3696,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                                         "number of tasks to use when computing the multiple choice score (default: %zu)", params.multiple_choice_tasks });
     options.push_back({ "perplexity",  "       --kl-divergence",        "computes KL-divergence to logits provided via --kl-divergence-base" });
     options.push_back({ "perplexity",  "       --ppl-stride N",         "stride for perplexity calculation (default: %d)", params.ppl_stride });
+    options.push_back({ "perplexity",  "       --ppl-state FILE",       "save/resume per-chunk perplexity state in FILE" });
     options.push_back({ "perplexity",  "       --ppl-output-type {0,1}",
                                                                         "output type for perplexity calculation (default: %d)", params.ppl_output_type });
 

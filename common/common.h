@@ -428,6 +428,7 @@ struct gpt_params {
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
     int32_t ppl_output_type = 0;     // = 0 -> ppl output is as usual, = 1 -> ppl output is num_tokens, ppl, one per line
+    std::string ppl_state_file = ""; // save/resume per-chunk perplexity state (text file)
                                      //                                       (which is more convenient to use for plotting)
                                      //
     bool   hellaswag        = false; // compute HellaSwag score over random tasks from datafile supplied in prompt
