@@ -857,17 +857,13 @@ int main(int argc, char ** argv) {
 
                     const char * hotswap_env = std::getenv("LLAMA_HOTSWAP_ENABLED");
                     if (hotswap_env) {
-                        // WARNING: llama_reload_changed_tensors is NOT thread-safe with active inference.
-                        // Best effort: only attempt the reload when no slot is processing (a request
-                        // arriving between the metrics snapshot and the reload can still race it).
-                        if (n_processing_slots > 0) {
-                            LOG_INFO("hotswap: skipping tensor reload, slots are processing", {{"processing", n_processing_slots}});
-                        } else if (llama_reload_changed_tensors(ctx_server.ctx)) {
-                            // KV cache entries, cached prompts, context checkpoints and the
-                            // system prompt KV were computed with the previous weights; drop
-                            // them so they cannot be reused.
-                            ctx_server.clear_caches_after_reload();
-                            LOG_INFO("hotswap: tensors reloaded; KV cache, cached prompts and checkpoints cleared", {});
+                        // schedule reload on the inference queue once all slots are idle
+                        if (!ctx_server.reload_pending.exchange(true)) {
+                            server_task task;
+                            task.id   = ctx_server.queue_tasks.get_new_id();
+                            task.type = SERVER_TASK_TYPE_RELOAD_TENSORS;
+                            task.id_target = -1;
+                            ctx_server.queue_tasks.post(std::move(task));
                         }
                     }
 
@@ -1831,6 +1827,7 @@ int main(int argc, char ** argv) {
 
     const auto handle_lora_adapters_list = [&](const httplib::Request & req, httplib::Response & res) {
         json result = json::array();
+        std::lock_guard<std::mutex> lock(ctx_server.lora_adapters_mutex);
         for (size_t i = 0; i < ctx_server.lora_adapters.size(); ++i) {
             auto & la = ctx_server.lora_adapters[i];
             result.push_back({
@@ -2483,7 +2480,15 @@ int main(int argc, char ** argv) {
     });
 
     ctx_server.queue_tasks.on_new_task([&ctx_server](server_task && task) {
-        ctx_server.process_single_task(std::move(task));
+        const int id_task = task.id;
+        const int id_multi = task.id_multi;
+        try {
+            ctx_server.process_single_task(std::move(task));
+        } catch (const std::exception & e) {
+            ctx_server.send_error(id_task, id_multi, e.what(), ERROR_TYPE_INVALID_REQUEST);
+        } catch (...) {
+            ctx_server.send_error(id_task, id_multi, "task processing failed", ERROR_TYPE_SERVER);
+        }
         });
     ctx_server.queue_tasks.on_finish_multitask(std::bind(
         &server_context::on_finish_multitask, &ctx_server, std::placeholders::_1));

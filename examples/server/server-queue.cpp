@@ -107,7 +107,13 @@ void server_queue::start_loop() {
             queue_tasks.pop_front();
             lock.unlock();
             //LOG_VERBOSE("callback_new_task", { {"id_task", task.id} });
-            callback_new_task(std::move(task));
+            try {
+                callback_new_task(std::move(task));
+            } catch (const std::exception & e) {
+                QUE_ERR("task processing failed: %s\n", e.what());
+            } catch (...) {
+                QUE_ERR("task processing failed: %s\n", "unknown error");
+            }
         }
 
         LOG_VERBOSE("update_multitasks", {});
@@ -130,7 +136,13 @@ void server_queue::start_loop() {
         // all tasks in the current loop is processed, slots data is now ready
         LOG_VERBOSE("callback_update_slots", {});
 
-        callback_update_slots();
+        try {
+            callback_update_slots();
+        } catch (const std::exception & e) {
+            QUE_ERR("update_slots failed: %s\n", e.what());
+        } catch (...) {
+            QUE_ERR("update_slots failed: %s\n", "unknown error");
+        }
 
         LOG_VERBOSE("wait for new task", {});
         {

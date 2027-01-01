@@ -5,9 +5,11 @@
 #include "json-schema-to-grammar.h"
 #include <nlohmann/json_fwd.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 
@@ -250,6 +252,7 @@ struct server_context {
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
     std::vector<llama_lora_adapter_container> lora_adapters;
+    mutable std::mutex lora_adapters_mutex;
     std::vector<control_vector_container> control_vectors;
 
     std::vector<float> lora_applied;   // LoRA scales currently set on ctx
@@ -266,6 +269,7 @@ struct server_context {
     llama_batch batch = {};
 
     bool clean_kv_cache = true;
+    std::atomic<bool> reload_pending{false};
     bool add_bos_token = true;
     bool has_eos_token = false;
 

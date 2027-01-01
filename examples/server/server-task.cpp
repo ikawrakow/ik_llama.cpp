@@ -1240,6 +1240,18 @@ server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t st
         }
     }
 
+    if (limit_size > 0) {
+        if (state_size > limit_size) {
+            LLAMA_LOG_INFO(" - prompt cache state (%.3f MiB) exceeds cache limit (%.3f MiB), not caching\n",
+                    state_size / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+            return nullptr;
+        }
+        while (!states.empty() && size() > limit_size - state_size) {
+            LLAMA_LOG_INFO(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+            states.pop_front();
+        }
+    }
+
     std::vector<uint8_t> state_data;
 
     // check if we can allocate enough memory for the new state
@@ -1270,25 +1282,18 @@ server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t st
         /*.lora            =*/ prompt.lora,
     };
 
-    return &cur;
+    update();
+    return states.empty() ? nullptr : &states.back();
 }
 
 
 void server_prompt_cache::update() {
     if (limit_size > 0) {
-        // always keep at least one state, regardless of the limits
         while (states.size() > 1 && size() > limit_size) {
-            if (states.empty()) {
-                break;
-            }
-
             LLAMA_LOG_INFO(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
-
             states.pop_front();
         }
 
-        // Trim checkpoints when the remaining state exceeds the limit. Keep the
-        // prompt-end checkpoint while another checkpoint can be evicted instead.
         for (auto& state : states) {
             while (size() > limit_size && !state.checkpoints.empty()) {
                 auto it = state.checkpoints.begin();
@@ -1299,6 +1304,11 @@ void server_prompt_cache::update() {
                     it->size() / (1024.0 * 1024.0));
                 state.checkpoints.erase(it);
             }
+        }
+
+        while (!states.empty() && size() > limit_size) {
+            LLAMA_LOG_INFO(" - cache size limit reached, removing state (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+            states.pop_front();
         }
     }
 

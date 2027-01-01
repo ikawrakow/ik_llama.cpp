@@ -1781,78 +1781,14 @@ server_tokens server_tokens::get_tokens_exclude_think(const llama_context * ctx,
 }
 
 common_prefix server_tokens::get_common_prefix(const llama_context* ctx, const server_tokens& b, bool exact) const {
+    // reuse only identical token IDs / media chunks
+    (void) ctx;
+    (void) exact;
+    const size_t n = get_common_prefix_exact(b);
     common_prefix token_prefix;
-
-    size_t n = get_common_prefix_exact(b); // strict token match as a starting point
     token_prefix.first = n;
     token_prefix.second = n;
-
-    if (!has_mtmd) {
-        token_prefix = find_common_text_token_prefix(ctx, this->tokens, b.tokens, n, exact);
-        token_prefix.first += n;
-        token_prefix.second += n;
-        return token_prefix;
-    }
-    size_t i = n;
-    size_t j = n;
-    llama_tokens a_list;
-    llama_tokens b_list;
-    while (i < size() && j < b.size()) {
-        llama_token ai = tokens[i];
-        llama_token bi = b.tokens[j];
-        if (ai != LLAMA_TOKEN_NULL) {
-            a_list.push_back(ai);
-            ++i;
-        }
-        if (bi != LLAMA_TOKEN_NULL) {
-            b_list.push_back(bi);
-            ++j;
-        }
-        if (ai == LLAMA_TOKEN_NULL && bi == LLAMA_TOKEN_NULL) {
-            common_prefix prefix = find_common_text_token_prefix(ctx, a_list, b_list, 0, exact);
-            // text match or empty
-            if (prefix.first == a_list.size() && prefix.second == b_list.size()) {
-                a_list.clear();
-                b_list.clear();
-                const auto& a_chunk = find_chunk(i);
-                const auto& b_chunk = b.find_chunk(j);
-
-                GGML_ASSERT(a_chunk && b_chunk);
-
-                const std::string id_ai = mtmd_input_chunk_get_id(a_chunk.get());
-                const std::string id_bi = mtmd_input_chunk_get_id(b_chunk.get());
-
-                const size_t n_tok_a = mtmd_input_chunk_get_n_tokens(a_chunk.get());
-                const size_t n_tok_b = mtmd_input_chunk_get_n_tokens(b_chunk.get());
-
-                // image match
-                if (id_ai == id_bi && n_tok_a == n_tok_b) {
-                    GGML_ASSERT(n_tok_a > 0 && "Invalid media chunk"); // should never happen
-                    i += n_tok_a;
-                    j += n_tok_a;
-                    prefix.first += n_tok_a;
-                    prefix.second += n_tok_a;
-                    token_prefix = common_prefix_add(prefix, token_prefix);
-                }
-                else {
-                    // do no include image token prefix
-                    // only return text token prefix
-                    token_prefix = common_prefix_add(prefix, token_prefix);
-                    return token_prefix;
-                }
-            }
-            else {
-                // text not match
-                token_prefix = common_prefix_add(prefix, token_prefix);
-                return token_prefix;
-            }
-        }
-    }
-    common_prefix prefix = find_common_text_token_prefix(ctx, a_list, b_list, 0, exact);
-    token_prefix = common_prefix_add(prefix, token_prefix);
-
     return token_prefix;
-
 }
 
 // take first n tokens of tokens list a
