@@ -8481,7 +8481,7 @@ static size_t llama_output_reserve(llama_context & lctx, size_t n_outputs) {
     return llama_output_reserve(lctx, n_outputs, n_outputs, n_outputs);
 }
 
-static void llama_graph_compute(
+static ggml_status llama_graph_compute(
         llama_context & lctx,
           ggml_cgraph * gf,
                   int   n_threads,
@@ -8502,11 +8502,15 @@ static void llama_graph_compute(
     if (lctx.moe_cache) lctx.moe_cache->begin_compute(periodic_tg_eligible);
     const ggml_status status = ggml_backend_sched_graph_compute_async(lctx.sched, gf);
     lctx.periodic_tg_completion.arm(periodic_tg_eligible, status == GGML_STATUS_SUCCESS);
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: graph compute failed: %s\n", __func__, ggml_status_to_string(status));
+    }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(lctx.sched));
+    return status;
 }
 
-static void llama_graph_compute_sched(
+static ggml_status llama_graph_compute_sched(
         llama_context & lctx,
         ggml_backend_sched_t sched,
           ggml_cgraph * gf,
@@ -8524,7 +8528,7 @@ static void llama_graph_compute_sched(
     }
 
     if (lctx.moe_cache && sched == lctx.sched) lctx.moe_cache->begin_compute(false);
-    ggml_backend_sched_graph_compute_async(sched, gf);
+    return ggml_backend_sched_graph_compute_async(sched, gf);
 }
 
 static bool prepare_mtp_graph_inputs(
@@ -8672,13 +8676,21 @@ static int llama_decode_internal(
     const auto & hparams = model.hparams;
     const auto & cparams = lctx.cparams;
 
+    if ((!batch_all.token && !batch_all.embd) || (batch_all.token && batch_all.embd)) {
+        LLAMA_LOG_ERROR("%s: exactly one of batch.token and batch.embd must be set\n", __func__);
+        return -1;
+    }
+    if (n_tokens_all > cparams.n_batch) {
+        LLAMA_LOG_ERROR("%s: batch size %u exceeds configured n_batch %u\n", __func__, n_tokens_all, cparams.n_batch);
+        return -1;
+    }
+    if (!cparams.causal_attn && cparams.n_ubatch < n_tokens_all) {
+        LLAMA_LOG_ERROR("%s: non-causal attention requires n_ubatch (%u) >= n_tokens (%u)\n",
+                __func__, cparams.n_ubatch, n_tokens_all);
+        return -1;
+    }
+
     llama_begin_dflash_capture_batch(&lctx, (int32_t) n_tokens_all, true);
-
-    GGML_ASSERT((!batch_all.token && batch_all.embd) || (batch_all.token && !batch_all.embd)); // NOLINT
-
-    GGML_ASSERT(n_tokens_all <= cparams.n_batch);
-
-    GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
 
     if (lctx.t_compute_start_us == 0) {
         lctx.t_compute_start_us = ggml_time_us();
@@ -9103,16 +9115,18 @@ static int llama_decode_internal(
             }
         }
         auto rollback_kv = [&]() {
-            if (kv_self.recurrent) {
-                for (const auto & [sid, pos] : kv_recurrent_before) {
-                    kv_self.cells[sid].pos = pos;
-                }
-            } else {
-                for (uint32_t i = 0; i < n_tokens; ++i) {
-                    auto & cell = kv_self.cells[kv_head_after_find + i];
-                    cell.pos = -1;
-                    cell.tok = -1;
-                    cell.seq_id.clear();
+            if (hparams.causal_attn) {
+                if (kv_self.recurrent) {
+                    for (const auto & [sid, pos] : kv_recurrent_before) {
+                        kv_self.cells[sid].pos = pos;
+                    }
+                } else {
+                    for (uint32_t i = 0; i < n_tokens; ++i) {
+                        auto & cell = kv_self.cells[kv_head_after_find + i];
+                        cell.pos = -1;
+                        cell.tok = -1;
+                        cell.seq_id.clear();
+                    }
                 }
             }
             kv_self.head = kv_head_before;
@@ -9347,8 +9361,9 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
+        ggml_status graph_status = GGML_STATUS_FAILED;
         try {
-            llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
+            graph_status = llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: graph compute failed: %s\n", __func__, e.what());
             // A failure in the middle of the graph may have already updated
@@ -9356,6 +9371,17 @@ static int llama_decode_internal(
             // so do not retry the ubatch. Roll back the cell bookkeeping and report
             // an error to the caller.
             rollback_kv();
+            lctx.n_outputs = 0;
+            lctx.n_outputs_embd = 0;
+            return -1;
+        }
+        if (graph_status != GGML_STATUS_SUCCESS) {
+            rollback_kv();
+            lctx.n_outputs = 0;
+            lctx.n_outputs_embd = 0;
+            if (graph_status == GGML_STATUS_ABORTED) {
+                return -3;
+            }
             return -1;
         }
 
@@ -9666,10 +9692,16 @@ static int llama_encode_internal(
     const auto & hparams = model.hparams;
     const auto & cparams = lctx.cparams;
 
-    GGML_ASSERT((!batch.token && batch.embd) || (batch.token && !batch.embd)); // NOLINT
+    if ((!batch.token && !batch.embd) || (batch.token && batch.embd)) {
+        LLAMA_LOG_ERROR("%s: exactly one of batch.token and batch.embd must be set\n", __func__);
+        return -1;
+    }
 
     // micro-batching is not possible for non-causal encoding, so we process the batch in a single shot
-    GGML_ASSERT(cparams.n_ubatch >= n_tokens && "encoder requires n_ubatch >= n_tokens");
+    if (cparams.n_ubatch < n_tokens) {
+        LLAMA_LOG_ERROR("%s: encoder requires n_ubatch (%u) >= n_tokens (%u)\n", __func__, cparams.n_ubatch, n_tokens);
+        return -1;
+    }
 
     if (lctx.t_compute_start_us == 0) {
         lctx.t_compute_start_us = ggml_time_us();
@@ -9759,7 +9791,13 @@ static int llama_encode_internal(
 
     llama_set_inputs(lctx, batch);
 
-    llama_graph_compute(lctx, gf, n_threads);
+    const ggml_status status = llama_graph_compute(lctx, gf, n_threads);
+    if (status != GGML_STATUS_SUCCESS) {
+        lctx.reset_scheduler();
+        lctx.n_outputs = 0;
+        lctx.n_outputs_embd = 0;
+        return status == GGML_STATUS_ABORTED ? -3 : -1;
+    }
 
     // extract embeddings
     if (embd) {

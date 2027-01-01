@@ -1184,6 +1184,7 @@ struct ggml_backend_sched_split {
     int i_end;
     struct ggml_tensor * inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_inputs;
+    uint32_t deps_mask; // producer backend dependencies
     // graph view of this split
     struct ggml_cgraph graph;
 };
@@ -1882,6 +1883,7 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
         }
         split->i_start = 0;
         split->n_inputs = 0;
+        split->deps_mask = 0;
         int cur_backend_id = split->backend_id;
         std::vector<int> node_split(sched->hash_set.size, -1);
         for (; i < graph->n_nodes; i++) {
@@ -1949,6 +1951,7 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
                 split->backend_id = node_backend_id;
                 split->i_start = i;
                 split->n_inputs = 0;
+                split->deps_mask = 0;
                 cur_backend_id = node_backend_id;
             }
 
@@ -1964,6 +1967,10 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
                 struct ggml_tensor * root = src->view_src ? src->view_src : src;
                 if (const int root_split = node_split[ggml_hash_find(&sched->hash_set, root)]; root_split >= 0 && root_split != i_split) {
                     root->flags |= GGML_TENSOR_FLAG_CROSS_SPLIT;
+                    const int dep_backend_id = sched->splits[root_split].backend_id;
+                    if (dep_backend_id != split->backend_id) {
+                        split->deps_mask |= (1u << dep_backend_id);
+                    }
                 }
 
                 size_t src_id = hash_id(src);
@@ -2247,7 +2254,8 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
             if (sched->only_active_experts && split->graph.n_nodes > 0 &&
                     ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                     ggml_backend_buffer_is_host(input->buffer) &&
-                    (node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_MOE_FUSED_UP_GATE)) {
+                    ((node->op == GGML_OP_MUL_MAT_ID && input == node->src[0]) ||
+                     (node->op == GGML_OP_MOE_FUSED_UP_GATE && (input == node->src[0] || input == node->src[1])))) {
 
                 if (input_backend != last_input_backend) {
                     ggml_backend_synchronize(input_backend);
@@ -2284,7 +2292,10 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
                     std::memset(unique_ids.data(), 0, unique_ids.size()*sizeof(uint32_t));
                     for (int64_t i1 = 0; i1 < ids_tensor->ne[1]; i1++) {
                         for (int64_t i0 = 0; i0 < ids_tensor->ne[0]; i0++) {
-                            int32_t id = ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
+                            const int32_t id = ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
+                            if (id < 0 || id >= n_expert) {
+                                continue;
+                            }
                             unique_ids[id >> 5] |= (1u << (id & 31));
                         }
                     }
@@ -2555,23 +2566,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 int split_backend_id = split->backend_id;
                 ggml_backend_t split_backend = sched->backends[split_backend_id];
 
-                bool needs_barrier = split->n_inputs > 0 || split->graph.nodes[0]->op == GGML_OP_REDUCE;
+                #pragma omp barrier
 
-                if (needs_barrier) {
-                    #pragma omp barrier
-                }
-
-                if (split->n_inputs > 0) {
-                    int copy_thread = last_reduce >= 0 ? last_reduce : 0;
-                    if (ith == copy_thread) {
+                int copy_thread = last_reduce >= 0 ? last_reduce : 0;
+                if (ith == copy_thread) {
+                    for (int b = 0; b < sched->n_backends; ++b) {
+                        if ((split->deps_mask & (1u << b)) && b != split_backend_id) {
+                            ggml_backend_synchronize(sched->backends[b]);
+                        }
+                    }
+                    if (split->n_inputs > 0) {
                         ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
                     }
-                    #pragma omp barrier
                 }
+                #pragma omp barrier
 
                 if (ith == split_backend_id) {
-
-                    sched->statuses[ith] = ggml_backend_sched_eval(sched, split_backend, split);
+                    const ggml_status status = ggml_backend_sched_eval(sched, split_backend, split);
+                    if (sched->statuses[ith] == GGML_STATUS_SUCCESS) {
+                        sched->statuses[ith] = status;
+                    }
 
                     if (split->n_inputs > 0 && !sched->own_cpy[split_backend_id]) {
                         sched->needs_sync[split_backend_id] = true;
@@ -2580,6 +2594,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             if (ggml_backend_buffer_is_host(split->inputs[j]->buffer)) {
                                 sched->needs_sync[split_backend_id] = true;
                             }
+                        }
+                    }
+                    if (split->n_inputs > 0) {
+                        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                            ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
                         }
                     }
                 }
@@ -2596,13 +2615,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         }
                     }
                     #pragma omp barrier
-                }
-
-                // record the event of this copy
-                if (split->n_inputs > 0) {
-                    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-                        ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
-                    }
                 }
             }
         }
@@ -2630,23 +2642,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 int split_backend_id = split->backend_id;
                 ggml_backend_t split_backend = sched->backends[split_backend_id];
 
-                bool needs_barrier = split->n_inputs > 0 || split->graph.nodes[0]->op == GGML_OP_REDUCE;
+                barrier.arrive_and_wait();
 
-                if (needs_barrier) {
-                    barrier.arrive_and_wait();
-                }
-
-                if (split->n_inputs > 0) {
-                    int copy_thread = last_reduce >= 0 ? last_reduce : 0;
-                    if (ith == copy_thread) {
+                int copy_thread = last_reduce >= 0 ? last_reduce : 0;
+                if (ith == copy_thread) {
+                    for (int b = 0; b < sched->n_backends; ++b) {
+                        if ((split->deps_mask & (1u << b)) && b != split_backend_id) {
+                            ggml_backend_synchronize(sched->backends[b]);
+                        }
+                    }
+                    if (split->n_inputs > 0) {
                         ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
                     }
-                    barrier.arrive_and_wait();
                 }
+                barrier.arrive_and_wait();
 
                 if (ith == split_backend_id) {
-
-                    sched->statuses[ith] = ggml_backend_sched_eval(sched, split_backend, split);
+                    const ggml_status status = ggml_backend_sched_eval(sched, split_backend, split);
+                    if (sched->statuses[ith] == GGML_STATUS_SUCCESS) {
+                        sched->statuses[ith] = status;
+                    }
                     if (split->n_inputs > 0 && !sched->own_cpy[split_backend_id]) {
                         sched->needs_sync[split_backend_id] = true;
                     } else {
@@ -2654,6 +2669,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             if (ggml_backend_buffer_is_host(split->inputs[j]->buffer)) {
                                 sched->needs_sync[split_backend_id] = true;
                             }
+                        }
+                    }
+                    if (split->n_inputs > 0) {
+                        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                            ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
                         }
                     }
                 }
@@ -2669,17 +2689,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                                 sched->needs_sync[j] = false;
                             }
                         }
-                    }
-                }
-                //if (needs_barrier) {
-                //    barrier.arrive_and_wait();
-                //}
-
-                // record the event of this copy
-                if (split->n_inputs > 0) {
-                    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-                        printf("Recording event %d, %d\n", split_backend_id, sched->cur_copy);
-                        ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
                     }
                 }
             }
@@ -2783,6 +2792,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // marked for overlap.
     ggml_backend_event_t ovl_event = nullptr;
     int ovl_precopied = -1;
+    int ovl_precopy_backend = -1;
 
     for (int i = 0; i < sched->n_splits; i++) {
 #if IK_PRINT_TIMING
@@ -2806,6 +2816,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     }
                 }
                 moe_enq = k + 1;
+            }
+        }
+
+        // wait for cross-backend producers
+        for (int b = 0; b < sched->n_backends; ++b) {
+            if ((split->deps_mask & (1u << b)) && b != split_backend_id &&
+                    !(i == ovl_precopied && b == ovl_precopy_backend)) {
+                ggml_backend_synchronize(sched->backends[b]);
             }
         }
 
@@ -2905,6 +2923,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
                 ggml_backend_event_record(ovl_event);
                 ovl_precopied = i + 2;
+                ovl_precopy_backend = split_backend_id;
             }
         }
 
