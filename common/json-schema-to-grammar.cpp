@@ -24,6 +24,12 @@ static std::string sanitize_ref_name(const std::string & text) {
 static std::string build_repetition(const std::string & item_rule, int min_items, int max_items, const std::string & separator_rule = "") {
     auto has_max = max_items != std::numeric_limits<int>::max();
 
+    if (min_items < 0 || max_items < 0) {
+        throw std::invalid_argument("repetition bounds must be non-negative");
+    }
+    if (has_max && min_items > max_items) {
+        throw std::invalid_argument("repetition minimum cannot exceed maximum");
+    }
     if (max_items == 0) {
         return "";
     }
@@ -452,6 +458,9 @@ private:
     std::unordered_set<std::string> _refs_being_resolved;
     std::vector<std::string> _errors;
     std::vector<std::string> _warnings;
+    int _visit_depth = 0;
+    static constexpr int MAX_VISIT_DEPTH = 256;
+    static constexpr int MAX_PATTERN_DEPTH = 256;
 
     std::string _add_rule(const std::string & name, const std::string & rule) {
         std::string esc_name = regex_replace(name, INVALID_RULE_CHARS_RE, "-");
@@ -502,9 +511,8 @@ private:
     }
 
     std::string _visit_pattern(const std::string & pattern, const std::string & name) {
-        auto fallback = [&](const char * reason) {
-            _warnings.push_back("Pattern " + pattern + " is not supported (" + reason + "), accepting any string");
-            return _add_rule(name, _add_primitive("string", PRIMITIVE_RULES.at("string")));
+        auto reject = [&](const std::string & reason) -> std::string {
+            throw std::invalid_argument("Pattern " + pattern + " is not supported: " + reason);
         };
 
         // Each top-level alternative may have its own anchors.
@@ -526,7 +534,7 @@ private:
                 body.pop_back();
             }
             if (has_internal_anchor(body)) {
-                return fallback("anchor inside the pattern");
+                return reject("anchor inside the pattern");
             }
             alternatives.push_back({body, alt_start_anchor, alt_end_anchor});
         }
@@ -537,7 +545,7 @@ private:
                 rules.push_back(_pattern_rule(alt.body, name, alt.start_anchor, alt.end_anchor));
             }
         } catch (const std::invalid_argument & e) {
-            return fallback(e.what());
+            return reject(e.what());
         }
         return _add_rule(name, string_join(rules, " | "));
     }
@@ -554,7 +562,10 @@ private:
             auto s = ls.first;
             return is_literal ? "\"" + s + "\"" : s;
         };
-        std::function<literal_or_rule()> transform = [&]() -> literal_or_rule {
+        std::function<literal_or_rule(int)> transform = [&](int depth) -> literal_or_rule {
+            if (depth > MAX_PATTERN_DEPTH) {
+                throw std::invalid_argument("pattern nesting depth exceeds supported limit");
+            }
             size_t start = i;
             std::vector<literal_or_rule> seq;
 
@@ -612,23 +623,10 @@ private:
                         if (i + 1 < length && sub_pattern[i + 1] == ':') {
                             i += 2; // skip "?:" for non-capturing group, treat as regular group
                         } else {
-                            // lookahead/lookbehind (?=, ?!, ?<=, ?<!) - not supported
-                            _warnings.push_back("Unsupported pattern syntax");
-                            // skip to matching ')' to avoid UB on empty seq
-                            int depth = 1;
-                            while (i < length && depth > 0) {
-                                if (sub_pattern[i] == '\\' && i + 1 < length) {
-                                    i += 2; // skip escaped character
-                                } else {
-                                    if (sub_pattern[i] == '(') depth++;
-                                    else if (sub_pattern[i] == ')') depth--;
-                                    i++;
-                                }
-                            }
-                            continue;
+                            throw std::invalid_argument("unsupported group syntax");
                         }
                     }
-                    seq.emplace_back("(" + to_rule(transform()) + ")", false);
+                    seq.emplace_back("(" + to_rule(transform(depth + 1)) + ")", false);
                 } else if (c == ')') {
                     i++;
                     if (start > 0 && sub_pattern[start - 1] != '(' && (start < 2 || sub_pattern[start - 2] != '?' || sub_pattern[start - 1] != ':')) {
@@ -687,6 +685,9 @@ private:
                     seq.emplace_back("|", false);
                     i++;
                 } else if (c == '*' || c == '+' || c == '?') {
+                    if (seq.empty()) {
+                        throw std::invalid_argument("quantifier without preceding item");
+                    }
                     seq.back() = std::make_pair(to_rule(seq.back()) + c, false);
                     i++;
                 } else if (c == '{') {
@@ -701,6 +702,9 @@ private:
                     }
                     curly_brackets += '}';
                     i++;
+                    if (seq.empty()) {
+                        throw std::invalid_argument("quantifier without preceding item");
+                    }
                     auto nums = string_split(curly_brackets.substr(1, curly_brackets.length() - 2), ",");
                     int min_times = 0;
                     int max_times = std::numeric_limits<int>::max();
@@ -717,9 +721,14 @@ private:
                                 max_times = std::stoi(nums[1]);
                             }
                         }
-                    } catch (const std::invalid_argument & e) {
-                        _errors.push_back("Invalid number in curly brackets");
-                        return std::make_pair("", false);
+                    } catch (const std::exception & e) {
+                        throw std::invalid_argument("invalid repetition bounds in pattern");
+                    }
+                    if (min_times < 0 || max_times < 0) {
+                        throw std::invalid_argument("negative repetition bound in pattern");
+                    }
+                    if (max_times != std::numeric_limits<int>::max() && min_times > max_times) {
+                        throw std::invalid_argument("repetition minimum exceeds maximum");
                     }
                     auto &last = seq.back();
                     auto &sub = last.first;
@@ -779,7 +788,7 @@ private:
             }
             return join_seq();
         };
-        return to_rule(transform());
+        return to_rule(transform(0));
     }
 
     /*
@@ -1004,10 +1013,13 @@ public:
         // Rewrite local refs first so that every stored target already carries the
         // namespaced refs, including recursive references inside $defs.
         if (!url.empty()) {
-            std::function<void(json &)> rewrite_refs = [&](json & n) {
+            std::function<void(json &, int)> rewrite_refs = [&](json & n, int depth) {
+                if (depth > MAX_VISIT_DEPTH) {
+                    throw std::invalid_argument("JSON schema nesting exceeds supported depth");
+                }
                 if (n.is_array()) {
                     for (auto & x : n) {
-                        rewrite_refs(x);
+                        rewrite_refs(x, depth + 1);
                     }
                 } else if (n.is_object()) {
                     auto ref_it = n.find("$ref");
@@ -1020,17 +1032,20 @@ public:
                         }
                     }
                     for (auto & kv : n.items()) {
-                        rewrite_refs(kv.value());
+                        rewrite_refs(kv.value(), depth + 1);
                     }
                 }
             };
-            rewrite_refs(schema);
+            rewrite_refs(schema, 0);
         }
 
-        std::function<void(json &)> visit_refs = [&](json & n) {
+        std::function<void(json &, int)> visit_refs = [&](json & n, int depth) {
+            if (depth > MAX_VISIT_DEPTH) {
+                throw std::invalid_argument("JSON schema nesting exceeds supported depth");
+            }
             if (n.is_array()) {
                 for (auto & x : n) {
-                    visit_refs(x);
+                    visit_refs(x, depth + 1);
                 }
             } else if (n.is_object()) {
                 if (n.contains("$ref") && n["$ref"].is_string()) {
@@ -1096,12 +1111,12 @@ public:
                 // A string $ref value itself is a no-op for visit_refs(), while a
                 // property literally named "$ref" may contain nested schemas.
                 for (auto & kv : n.items()) {
-                    visit_refs(kv.value());
+                    visit_refs(kv.value(), depth + 1);
                 }
             }
         };
 
-        visit_refs(schema);
+        visit_refs(schema, 0);
     }
 
     static std::string _generate_constant_rule(const json & value) {
@@ -1109,6 +1124,15 @@ public:
     }
 
     std::string visit(const json & schema, const std::string & name) {
+        struct visit_depth_guard {
+            int & depth;
+            explicit visit_depth_guard(int & d) : depth(d) { ++depth; }
+            ~visit_depth_guard() { --depth; }
+        } depth_guard(_visit_depth);
+        if (_visit_depth > MAX_VISIT_DEPTH) {
+            _errors.push_back("JSON schema nesting exceeds supported depth");
+            return "";
+        }
         json schema_type = schema.contains("type") ? schema["type"] : json();
         std::string schema_format = schema.contains("format") ? schema["format"].get<std::string>() : "";
         std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
@@ -1166,9 +1190,12 @@ public:
             std::vector<std::pair<std::string, json>> properties;
             std::map<std::string, size_t> enum_values;
             const std::string& hybrid_name = name;
-            std::function<void(const json &, bool)> add_component = [&](const json & comp_schema, bool is_required) {
+            std::function<void(const json &, bool, int)> add_component = [&](const json & comp_schema, bool is_required, int depth) {
+                if (depth > MAX_VISIT_DEPTH) {
+                    throw std::invalid_argument("JSON schema nesting exceeds supported depth");
+                }
                 if (comp_schema.contains("$ref")) {
-                    add_component(_refs[comp_schema["$ref"]], is_required);
+                    add_component(_refs[comp_schema["$ref"]], is_required, depth + 1);
                 } else if (comp_schema.contains("properties")) {
                     for (const auto & prop : comp_schema["properties"].items()) {
                         properties.emplace_back(prop.key(), prop.value());
@@ -1191,10 +1218,10 @@ public:
             for (const auto & t : schema["allOf"]) {
                 if (t.contains("anyOf")) {
                     for (const auto & tt : t["anyOf"]) {
-                        add_component(tt, false);
+                        add_component(tt, false, 0);
                     }
                 } else {
-                    add_component(t, true);
+                    add_component(t, true, 0);
                 }
             }
             if (!enum_values.empty()) {
