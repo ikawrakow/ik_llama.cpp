@@ -20,6 +20,10 @@
 #include <numeric>
 #include <fstream>
 #include <filesystem>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
 
 //
 // quantization
@@ -1308,6 +1312,9 @@ static void do_quantize_slabbed(int nthread, const ggml_tensor * tensor, ggml_ty
 
 static void estimate_imatrix_internal(const std::string & fname_inp,
         const llama_model_quantize_params * params, std::unordered_map<std::string, std::vector<float>> & new_imatrix);
+static void estimate_imatrix_sketch_addon(
+        llama_model_loader & ml, int nthread,
+        std::unordered_map<std::string, std::vector<float>> & new_imatrix);
 
 static std::string nt_companion_name(const std::string & name, const char * suffix) {
     const std::string w = ".weight";
@@ -1439,10 +1446,6 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
 
     std::unordered_map<std::string, std::vector<float>> new_imatrix;
     auto the_imatrix = params->imatrix;
-    if (params->estimate_imatrix) {
-        estimate_imatrix_internal(fname_inp, params, new_imatrix);
-        the_imatrix = &new_imatrix;
-    }
 
     switch (ftype) {
         case LLAMA_FTYPE_MOSTLY_Q4_0: default_type = GGML_TYPE_Q4_0; break;
@@ -1579,6 +1582,17 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             /* use_thp */ false, /* merge_qkv */ false, /* merge_up_gate_exps */ false,
             /* defer_experts */ false, kv_overrides, nullptr);
     ml.init_mappings(false); // no prefetching
+
+    if (params->estimate_imatrix) {
+        estimate_imatrix_internal(fname_inp, params, new_imatrix);
+        the_imatrix = &new_imatrix;
+    } else if (params->estimate_sketch && params->imatrix) {
+        new_imatrix = *static_cast<const std::unordered_map<std::string, std::vector<float>> *>(params->imatrix);
+        estimate_imatrix_sketch_addon(ml, params->nthread, new_imatrix);
+        the_imatrix = &new_imatrix;
+    } else if (params->estimate_sketch) {
+        LLAMA_LOG_WARN("%s: --estimate-sketch needs --imatrix or --estimate-imatrix, ignored\n", __func__);
+    }
 
     llama_model model;
     try {
@@ -2390,6 +2404,598 @@ uint32_t llama_model_quantize(
 }
 
 // ==================================================================================
+// Weight-only covariance sketch addon for the estimated importance matrix.
+//
+// Purely tensor-shape / file-order driven (no tensor-name semantics).  From shapes
+// inside one layer group it derives: residual width K (most common 1D tensor
+// length), FFN width F (largest ne0 of 2D [X -> K], X > K), multi-stream residual
+// [hc*K, 2*hc + (hc-1)^2] (disables the hidden ratio), the input embedding (non-
+// layer 2D [K -> V] with the largest V, earliest in file order), per-channel scales
+// (1D [K] tensors all positive; the last one before a block in file order), and the
+// FFN block ([F -> K] down paired with [K -> F] up/gate, or fused [K -> 2*F] with
+// the gate first; two [K -> F] tensors have the gate first in file order).
+//
+// A covariance sketch of the residual stream (k-means directions + diagonal
+// residual) is then propagated through the FFN writes, and ratios against the
+// residual-only diagonal are applied to the estimated values:
+//   - hidden tensors ([K -> X]):  diag(H_sketch) / diag(residual)
+//   - ffn_down:                   1 + (c^2/(a*b)) * (m4/m2 - 1),  a = u^T H u,
+//                                 b = g^T H g, c = u^T H g
+//
+//
+// Enable with --estimate-sketch.
+// ==================================================================================
+static void estimate_imatrix_sketch_addon(
+        llama_model_loader & ml,
+        int nthread,
+        std::unordered_map<std::string, std::vector<float>> & new_imatrix) {
+    const auto t_addon0 = std::chrono::steady_clock::now();
+    bool use_down = true;   // ffn_down coupling ratio
+    bool use_hid  = true;   // hidden diagonal / residual ratio
+    const int k_sk = 64;
+    const int nthreads = std::max(1, std::min(nthread, 64));
+
+    auto lower = [](std::string s) { for (auto & c : s) c = (char)std::tolower((unsigned char)c); return s; };
+
+    // "prefix.<digits>.rest" -> prefix, idx, rest (digits up to 6 chars, delimited by '.')
+    auto split_name = [](const std::string & n, std::string & prefix, int & idx, std::string & rest) {
+        prefix.clear(); idx = -1; rest = n;
+        size_t b = 0;
+        while (b < n.size()) {
+            size_t e = n.find('.', b);
+            if (e == std::string::npos) e = n.size();
+            if (e > b && e - b <= 6) {
+                bool digits = true;
+                for (size_t k = b; k < e; ++k) if (n[k] < '0' || n[k] > '9') { digits = false; break; }
+                if (digits) {
+                    prefix = (b >= 1) ? n.substr(0, b - 1) : std::string();
+                    idx = std::atoi(n.substr(b, e - b).c_str());
+                    rest = (e + 1 <= n.size()) ? n.substr(e + 1) : std::string();
+                    return;
+                }
+            }
+            if (e == n.size()) break;
+            b = e + 1;
+        }
+    };
+
+    auto parallel_for = [&](int64_t n, auto && body) {
+        if (n <= 0) return;
+        const int nt = (int)std::min<int64_t>(nthreads, n);
+        if (nt <= 1) { body(int64_t(0), n); return; }
+        std::vector<std::thread> th;
+        th.reserve(nt - 1);
+        for (int t = 1; t < nt; ++t) {
+            const int64_t i0 = n * t / nt, i1 = n * (t + 1) / nt;
+            th.emplace_back([&, i0, i1]() { body(i0, i1); });
+        }
+        body(int64_t(0), n / nt);
+        for (auto & x : th) x.join();
+    };
+    auto parallel_for_t = [&](int64_t n, auto && body) {
+        if (n <= 0) return;
+        const int nt = (int)std::min<int64_t>(nthreads, n);
+        if (nt <= 1) { body(0, int64_t(0), n); return; }
+        std::vector<std::thread> th;
+        th.reserve(nt - 1);
+        for (int t = 1; t < nt; ++t) {
+            const int64_t i0 = n * t / nt, i1 = n * (t + 1) / nt;
+            th.emplace_back([&, t, i0, i1]() { body(t, i0, i1); });
+        }
+        body(0, int64_t(0), n / nt);
+        for (auto & x : th) x.join();
+    };
+
+    // Gauss-Hermite 16 point quadrature for E[f(N)], N ~ N(0,1)
+    static const float gh_x[16] = {
+        -4.68873894f, -3.86944790f, -3.17699916f, -2.54620216f,
+        -1.95178799f, -1.38025854f, -0.822951449f, -0.273481046f,
+         0.273481046f, 0.822951449f, 1.38025854f, 1.95178799f,
+         2.54620216f, 3.17699916f, 3.86944790f, 4.68873894f };
+    static const float gh_w[16] = {
+        2.65480747e-10f, 2.32098084e-07f, 2.71186009e-05f, 0.000932284009f,
+        0.0128803115f, 0.0838100414f, 0.280647459f, 0.507929479f,
+        0.507929479f, 0.280647459f, 0.0838100414f, 0.0128803115f,
+        0.000932284009f, 2.71186009e-05f, 2.32098084e-07f, 2.65480747e-10f };
+    const float sqrt2 = 1.4142135623730951f;
+    const float inv_sqrt_pi = 0.5641895835477563f;
+    auto silu_moments = [&](float s, float & phi2, float & psi4) {
+        double p2 = 0, p4 = 0;
+        for (int i = 0; i < 16; ++i) {
+            double z = double(s) * double(sqrt2) * double(gh_x[i]);
+            double sig = 1.0 / (1.0 + std::exp(-z));
+            double sl = z * sig;
+            p2 += double(gh_w[i]) * sl*sl;
+            p4 += double(gh_w[i]) * z*z * sl*sl;
+        }
+        phi2 = float(p2 * inv_sqrt_pi);
+        psi4 = float(p4 * inv_sqrt_pi);
+    };
+
+    // ---------- tensor inventory ----------
+    struct TRec {
+        const llama_model_loader::llama_tensor_weight * w;
+        std::string name, prefix, rest, lrest;
+        int idx, nd;
+        int64_t ne[4];
+    };
+    std::vector<TRec> recs;
+    recs.reserve(size_t(ml.n_tensors));
+    for (int i = 0; i < ml.n_tensors; ++i) {
+        auto w = ml.get_weight(i);
+        if (!w || !w->tensor) continue;
+        auto * t = w->tensor;
+        TRec r;
+        r.w = w;
+        r.name = ggml_get_name(t);
+        split_name(r.name, r.prefix, r.idx, r.rest);
+        r.lrest = lower(r.rest);
+        r.nd = ggml_n_dims(t);
+        for (int d = 0; d < 4; ++d) r.ne[d] = t->ne[d];
+        recs.push_back(std::move(r));
+    }
+
+    // layer group = prefix with the most distinct numeric indices
+    std::map<std::string, std::set<int>> pidx;
+    for (auto & r : recs) if (r.idx >= 0) pidx[r.prefix].insert(r.idx);
+    std::string lprefix; int n_layer = 0;
+    for (auto & kv : pidx) if ((int)kv.second.size() > n_layer) { n_layer = (int)kv.second.size(); lprefix = kv.first; }
+    if (n_layer <= 0 || lprefix.empty()) {
+        LLAMA_LOG_WARN("%s: no layered tensors found, sketch addon skipped\n", __func__);
+        return;
+    }
+    std::vector<int> layer_ids(pidx[lprefix].begin(), pidx[lprefix].end());
+
+    // residual width K = most common 1D tensor length inside layers (shape only; ties -> larger)
+    int64_t K = 0;
+    {
+        std::map<int64_t, int> cnt;
+        for (auto & r : recs)
+            if (r.prefix == lprefix && r.nd == 1) cnt[r.ne[0]]++;
+        int best = 0;
+        for (auto & kv : cnt) if (kv.second > best || (kv.second == best && kv.first > K)) { best = kv.second; K = kv.first; }
+    }
+    if (K <= 0) {
+        LLAMA_LOG_WARN("%s: residual width not found, sketch addon skipped\n", __func__);
+        return;
+    }
+
+    // multi-stream residual (hyper-connections): [hc*K, 2*hc + (hc-1)^2]
+    int hc_mult = 0;
+    for (auto & r : recs) {
+        if (r.prefix != lprefix || r.nd != 2 || r.ne[0] <= K || r.ne[0] % K != 0) continue;
+        const int64_t q = r.ne[0] / K;
+        if (q >= 2 && q <= 8 && r.ne[1] == 2*q + (q-1)*(q-1)) { hc_mult = int(q); break; }
+    }
+    if (hc_mult > 0) use_hid = false;
+
+    // FFN width F = largest ne0 of 2D [X -> K] with X > K
+    int64_t F = 0;
+    for (auto & r : recs)
+        if (r.prefix == lprefix && r.nd == 2 && r.ne[1] == K && r.ne[0] > K) F = std::max(F, r.ne[0]);
+
+    // ---------- tensor data through the model loader ----------
+    std::vector<no_init<float>> f32sk;
+    std::vector<no_init<uint8_t>> raw;
+    std::vector<std::thread> workers;
+    workers.reserve(nthreads);
+    auto fetch_f32 = [&](const std::string & tname, std::vector<float> & out) -> bool {
+        const llama_model_loader::llama_tensor_weight * w = nullptr;
+        for (int i = 0; i < ml.n_tensors; ++i) {
+            auto wi = ml.get_weight(i);
+            if (wi && tname == ggml_get_name(wi->tensor)) { w = wi; break; }
+        }
+        if (!w || !w->tensor) return false;
+        auto * t = w->tensor;
+        const size_t n = ggml_nelements(t);
+        std::vector<float> res(n);
+        auto * saved = t->data;
+        if (!ml.use_mmap) {
+            if (raw.size() < ggml_nbytes(t)) raw.resize(ggml_nbytes(t));
+            t->data = raw.data();
+        } else {
+            t->data = nullptr;
+        }
+        bool ok = true;
+        try {
+            ml.load_data_for(t);
+        } catch (const std::exception &) {
+            ok = false;
+        }
+        if (ok) {
+            if (t->type == GGML_TYPE_F32) {
+                std::memcpy(res.data(), t->data, n*sizeof(float));
+            } else if (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16 || ggml_is_quantized(t->type)) {
+                llama_tensor_dequantize_internal(t, f32sk, workers, n, nthread);
+                std::memcpy(res.data(), f32sk.data(), n*sizeof(float));
+            } else {
+                ok = false;
+            }
+        }
+        t->data = saved;
+        if (ok) out = std::move(res);
+        return ok;
+    };
+
+    // ---------- weighted k-means compression of covariance -> (dirs, weights, residual diag) ----------
+    auto compress = [&](const std::vector<std::vector<float>> & vecs,
+                        const std::vector<float> & wts,
+                        int k, int iters,
+                        const std::vector<std::vector<float>> & init,
+                        std::vector<std::vector<float>> & cdir,
+                        std::vector<float> & cw,
+                        std::vector<float> & scatter) {
+        const int n = (int)vecs.size();
+        k = std::min(k, n);
+        cdir.assign(k, std::vector<float>(K, 0.f));
+        cw.assign(k, 0.f);
+        scatter.assign(K, 0.f);
+        if (n == 0) return;
+        for (int r = 0; r < k; ++r) cdir[r] = (r < (int)init.size()) ? init[r] : vecs[r];
+        std::vector<int> assign(n, 0);
+        std::vector<std::vector<double>> sum(k, std::vector<double>(K, 0.0));
+        std::vector<double> mass(k, 0.0);
+        auto assign_all = [&](std::vector<int> & asg) {
+            std::vector<float> cT(size_t(K)*k);
+            parallel_for(K, [&](int64_t j0, int64_t j1) {
+                for (int64_t j = j0; j < j1; ++j) {
+                    float * dst = &cT[size_t(j)*k];
+                    for (int r = 0; r < k; ++r) dst[r] = cdir[r][j];
+                }
+            });
+            std::vector<float> cn2(k, 0.f);
+            for (int r = 0; r < k; ++r) {
+                double s = 0; for (int64_t j = 0; j < K; ++j) s += double(cdir[r][j])*cdir[r][j];
+                cn2[r] = float(s);
+            }
+            const int B = 32;
+            const int nb_blk = (n + B - 1) / B;
+            parallel_for(nb_blk, [&](int64_t b0, int64_t b1) {
+                std::vector<float> acc(size_t(B)*k);
+                std::vector<float> xn2(B);
+                for (int blk = (int)b0; blk < (int)b1; ++blk) {
+                    const int ib = blk*B, nb = std::min(B, n - ib);
+                    std::fill(acc.begin(), acc.begin() + size_t(nb)*k, 0.f);
+                    std::fill(xn2.begin(), xn2.begin() + nb, 0.f);
+                    for (int64_t j = 0; j < K; ++j) {
+                        const float * cj = &cT[size_t(j)*k];
+                        for (int t = 0; t < nb; ++t) {
+                            const float x = vecs[ib+t][j];
+                            xn2[t] += x*x;
+                            float * a = &acc[size_t(t)*k];
+                            for (int r = 0; r < k; ++r) a[r] += x * cj[r];
+                        }
+                    }
+                    for (int t = 0; t < nb; ++t) {
+                        double best = 1e300; int br = 0;
+                        const float * a = &acc[size_t(t)*k];
+                        for (int r = 0; r < k; ++r) {
+                            const double d = double(xn2[t]) + double(cn2[r]) - 2.0*double(a[r]);
+                            if (d < best) { best = d; br = r; }
+                        }
+                        asg[ib+t] = br;
+                    }
+                }
+            });
+        };
+        for (int it = 0; it < iters; ++it) {
+            for (int r = 0; r < k; ++r) { std::fill(sum[r].begin(), sum[r].end(), 0.0); mass[r] = 0.0; }
+            assign_all(assign);
+            for (int i = 0; i < n; ++i) {
+                const int r = assign[i];
+                mass[r] += double(wts[i]);
+                const float * xi = vecs[i].data();
+                double * sr = sum[r].data();
+                const double wi = double(wts[i]);
+                for (int64_t j = 0; j < K; ++j) sr[j] += wi * double(xi[j]);
+            }
+            for (int r = 0; r < k; ++r) {
+                if (mass[r] > 0) {
+                    const double inv = 1.0 / mass[r];
+                    for (int64_t j = 0; j < K; ++j) cdir[r][j] = float(sum[r][j] * inv);
+                }
+            }
+        }
+        assign_all(assign);
+        std::vector<std::vector<double>> asc(nthreads, std::vector<double>(K, 0.0));
+        parallel_for_t(n, [&](int t, int64_t i0, int64_t i1) {
+            std::vector<double> & loc = asc[size_t(t)];
+            for (int64_t i = i0; i < i1; ++i) {
+                const float * xi = vecs[i].data();
+                const float * cr = cdir[assign[i]].data();
+                const double wi = double(wts[i]);
+                for (int64_t j = 0; j < K; ++j) { const double d = double(xi[j]) - double(cr[j]); loc[j] += wi*d*d; }
+            }
+        });
+        for (int64_t j = 0; j < K; ++j) {
+            double ssum = 0;
+            for (int t = 0; t < nthreads; ++t) ssum += asc[size_t(t)][j];
+            scatter[j] = float(ssum);
+        }
+        for (int r = 0; r < k; ++r) {
+            double nrm2 = 0;
+            for (int64_t j = 0; j < K; ++j) nrm2 += double(cdir[r][j])*cdir[r][j];
+            const double nrm = std::sqrt(nrm2);
+            if (nrm > 0) for (int64_t j = 0; j < K; ++j) cdir[r][j] = float(cdir[r][j] / nrm);
+            double wsum = 0;
+            for (int i = 0; i < n; ++i) if (assign[i] == r) wsum += double(wts[i]);
+            cw[r] = float(wsum * nrm2);
+        }
+    };
+
+    // ---------- initial sketch: embedding-like weights ----------
+    std::vector<std::vector<float>> sdir;
+    std::vector<float> sw;
+    std::vector<float> sres(K, 0.f);
+    {
+        std::vector<std::vector<float>> vv; std::vector<float> ww; double total = 0;
+        auto add_vec = [&](const float * p, int64_t stride) {
+            double n2 = 0; for (int64_t j = 0; j < K; ++j) n2 += double(p[j*stride])*double(p[j*stride]);
+            if (n2 <= 0) return;
+            std::vector<float> u(K);
+            const float inv = float(1.0/std::sqrt(n2));
+            for (int64_t j = 0; j < K; ++j) u[j] = float(p[j*stride]*inv);
+            vv.push_back(std::move(u)); ww.push_back(float(n2)); total += n2;
+        };
+        // non-layer 2D [K -> V] with the largest V (shape only); earliest in file order = input embedding
+        int64_t Vmax = 0;
+        for (auto & r : recs) if (r.prefix != lprefix && r.nd == 2 && r.ne[0] == K) Vmax = std::max(Vmax, r.ne[1]);
+        for (auto & r : recs) {
+            if (r.prefix == lprefix) continue;                // layer tensors: not an input embedding
+            if (r.nd != 2 || r.ne[0] != K || r.ne[1] != Vmax) continue;
+            std::vector<float> w;
+            if (!fetch_f32(r.name, w)) continue;
+            if (r.nd == 2 && r.ne[0] == K) {
+                const int64_t V = r.ne[1];
+                const int64_t stride_v = std::max<int64_t>(1, V / 8192);
+                for (int64_t v = 0; v < V; v += stride_v) add_vec(&w[size_t(v)*K], 1);
+            } else {
+                if (r.ne[r.nd-1] != K) continue;
+                int64_t ncol = 1; for (int d = 0; d + 1 < r.nd; ++d) ncol *= r.ne[d];
+                const int64_t stride_v = std::max<int64_t>(1, ncol / 8192);
+                for (int64_t c = 0; c < ncol; c += stride_v) {
+                    double n2 = 0; for (int64_t j = 0; j < K; ++j) { double v = w[size_t(c + j*ncol)]; n2 += v*v; }
+                    if (n2 <= 0) continue;
+                    std::vector<float> u(K);
+                    const float inv = float(1.0/std::sqrt(n2));
+                    for (int64_t j = 0; j < K; ++j) u[j] = float(w[size_t(c + j*ncol)]*inv);
+                    vv.push_back(std::move(u)); ww.push_back(float(n2)); total += n2;
+                }
+            }
+            if (total > 0) break;
+        }
+        if (total > 0 && !vv.empty()) {
+            for (auto & x : ww) x = float(double(x)/total);
+            std::vector<std::vector<float>> ndir; std::vector<float> nw, scat;
+            compress(vv, ww, k_sk, 3, {}, ndir, nw, scat);
+            sdir = std::move(ndir); sw = std::move(nw); sres = scat;
+        } else {
+            for (int64_t j = 0; j < K; ++j) sres[j] = 1.f;
+        }
+    }
+
+    std::vector<std::vector<float>> ratio_hid(n_layer), ratio_down(n_layer);
+    int n_gam = 0;
+    auto diag_of = [&](std::vector<float> & d, double & dmean) {
+        d.assign(K, 0.f);
+        double sum = 0;
+        for (int64_t j = 0; j < K; ++j) {
+            double s = sres[j];
+            for (size_t r = 0; r < sdir.size(); ++r) s += double(sw[r])*double(sdir[r][j])*double(sdir[r][j]);
+            d[j] = float(s); sum += s;
+        }
+        dmean = sum / double(K);
+    };
+    std::vector<float> dcur; double dmcur = 0;
+    diag_of(dcur, dmcur);
+
+    auto row_stats = [&](const float * W, int64_t nrow, const std::vector<float> & gamma, double invdm,
+                         std::vector<float> * T, std::vector<float> & q) {
+        const int R = (int)sdir.size();
+        q.assign(size_t(nrow), 0.f);
+        if (T) T->assign(size_t(nrow)*R, 0.f);
+        std::vector<float> G(size_t(R)*K);
+        for (int r = 0; r < R; ++r) {
+            const float s = std::sqrt(std::max(0.f, sw[r]));
+            for (int64_t k = 0; k < K; ++k) G[size_t(r)*K + k] = s * gamma[k] * sdir[r][k];
+        }
+        parallel_for(nrow, [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; ++i) {
+                const float * w = W + size_t(i)*K;
+                double qv = 0, sd = 0;
+                float * t = T ? &(*T)[size_t(i)*R] : nullptr;
+                for (int r = 0; r < R; ++r) {
+                    const float * g = &G[size_t(r)*K];
+                    double s = 0;
+                    for (int64_t k = 0; k < K; ++k) s += double(w[k])*double(g[k]);
+                    if (t) t[r] = float(s);
+                    qv += s*s;
+                }
+                for (int64_t k = 0; k < K; ++k) {
+                    const double wg = double(w[k])*double(gamma[k]);
+                    sd += wg*wg*double(sres[k]);
+                }
+                q[i] = float((qv + sd) * invdm);
+            }
+        });
+    };
+
+    // ---------- per-layer analysis ----------
+    for (int li = 0; li < n_layer; ++li) {
+        const int lix = layer_ids[li];
+        if (dmcur <= 1e-30) break;
+        const int logstep = std::max(1, n_layer / 10);
+        if (li % logstep == 0 || li == n_layer - 1) {
+            const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_addon0).count();
+            LLAMA_LOG_INFO("%s: layer %d/%d (%.0f%%), %.1f s\n", __func__, li, n_layer, 100.0*li/std::max(1, n_layer), el);
+        }
+
+        std::vector<const TRec *> ts;
+        for (auto & r : recs) if (r.prefix == lprefix && r.idx == lix) ts.push_back(&r);
+        if (ts.empty()) continue;
+
+        // ---- per-channel scales: 1D [K] tensors all-positive, in file order (shape/data only) ----
+        std::vector<std::pair<const TRec *, std::vector<float>>> gams;
+        for (auto * t : ts) {
+            if (t->nd != 1 || t->ne[0] != K) continue;
+            std::vector<float> g;
+            if (!fetch_f32(t->name, g) || (int64_t)g.size() != K) continue;
+            bool pos = true; double m = 0;
+            for (int64_t j = 0; j < K; ++j) { if (!(g[size_t(j)] > 0.f)) { pos = false; break; } m += g[size_t(j)]; }
+            m /= double(K);
+            if (pos && m > 0.05 && m < 20.0) gams.emplace_back(t, std::move(g));
+        }
+        n_gam += (int)gams.size();
+        const std::vector<float> gamma_one(K, 1.f);
+
+        // ---- hidden ratio: diag(sketch) / diag(residual only) ----
+        if (use_hid) {
+            ratio_hid[li].assign(K, 1.f);
+            for (int64_t j = 0; j < K; ++j) {
+                const double r0 = double(sres[j]);
+                const double rr = r0 > 1e-30 ? double(dcur[j]) / r0 : 1.0;
+                const double rmax = 16.0, rmin = 0.5;
+                ratio_hid[li][j] = float(std::max(rmin, std::min(rmax, rr)));
+            }
+        }
+
+        // ---- FFN: shape only: [F -> K] down paired with [K -> F] (or fused [K -> 2F]) up/gate ----
+        {
+            std::vector<const TRec *> downs, ups;
+            for (auto * t : ts) {
+                if (t->nd != 2) continue;
+                if (F > 0 && t->ne[0] == F && t->ne[1] == K) downs.push_back(t);
+                else if (F > 0 && t->ne[0] == K && (t->ne[1] == F || t->ne[1] == 2*F)) ups.push_back(t);
+            }
+            for (auto * d : downs) {
+                const std::vector<float> * gptr = nullptr;
+                for (auto & gm : gams) if (gm.first < d) gptr = &gm.second;   // last 1D [K] scale before the block
+                if (!gptr && !gams.empty()) gptr = &gams.back().second;
+                const std::vector<float> & gamma_p = gptr ? *gptr : gamma_one;
+                std::vector<const TRec *> fl, gl;
+                for (auto * u : ups) { if (u->ne[1] == 2*F) fl.push_back(u); else gl.push_back(u); }
+                const TRec * up_t = nullptr, * gate_t = nullptr; bool fused = false, gated = true;
+                if (gl.size() == 1) { up_t = gl[0]; gate_t = nullptr; gated = false; }
+                else if (gl.size() >= 2) { gate_t = gl[0]; up_t = gl[1]; }     // file order: gate before up
+                else if (!fl.empty()) { up_t = fl[0]; gate_t = fl[0]; fused = true; gated = true; }
+                else continue;
+
+                std::vector<float> wdown;
+                if (!fetch_f32(d->name, wdown)) continue;
+                int64_t Fn = d->ne[0];
+                std::vector<float> wup, wgate;
+                if (fused) {
+                    std::vector<float> wfull;
+                    if (!fetch_f32(up_t->name, wfull) || int64_t(wfull.size()) != 2*Fn*K) continue;
+                    wgate.assign(wfull.begin(), wfull.begin() + size_t(Fn)*K);
+                    wup.assign(wfull.begin() + size_t(Fn)*K, wfull.end());
+                } else {
+                    if (!fetch_f32(up_t->name, wup) || int64_t(wup.size()) != Fn*K) continue;
+                    if (gated && gate_t) { if (!fetch_f32(gate_t->name, wgate) || int64_t(wgate.size()) != Fn*K) continue; }
+                }
+                const double invdm = 1.0 / dmcur;
+                std::vector<float> vsk(size_t(Fn), 0.f);
+                ratio_down[li].assign(size_t(Fn), 1.f);
+                std::vector<float> du, dg, qu, qg;
+                row_stats(wup.data(), Fn, gamma_p, invdm, &du, qu);
+                if (gated) row_stats(wgate.data(), Fn, gamma_p, invdm, &dg, qg);
+                else qg = qu;
+                parallel_for(Fn, [&](int64_t j0, int64_t j1) {
+                    const int R = (int)sdir.size();
+                    for (int64_t j = j0; j < j1; ++j) {
+                        const double a = double(qu[size_t(j)]);
+                        double b, c;
+                        if (gated) {
+                            b = double(qg[size_t(j)]);
+                            double cc = 0;
+                            for (int r = 0; r < R; ++r) cc += double(du[size_t(j)*R + r])*double(dg[size_t(j)*R + r]);
+                            double sd = 0;
+                            const float * u = &wup[size_t(j)*K];
+                            const float * g = &wgate[size_t(j)*K];
+                            for (int64_t k = 0; k < K; ++k) {
+                                const double gk = double(gamma_p[k]);
+                                sd += double(u[k])*double(g[k])*gk*gk*double(sres[k]);
+                            }
+                            c = (cc + sd) * invdm;
+                        } else { b = a; c = a; }
+                        double rr = 1.0, phi2 = 0.5;
+                        if (a > 1e-30 && b > 1e-30) {
+                            float p2 = 0.f, psi4 = 0.f;
+                            silu_moments(float(std::sqrt(b)), p2, psi4);
+                            phi2 = p2;
+                            const double r42 = p2 > 1e-30f ? double(psi4)/(b*double(p2)) - 1.0 : 0.0;
+                            double q = c*c/(a*b);
+                            if (q > 1.0) q = 1.0;
+                            rr = 1.0 + q*r42;
+                        }
+                        vsk[size_t(j)] = gated ? float(a*phi2*rr) : float(phi2);
+                        ratio_down[li][size_t(j)] = float(std::max(0.5, std::min(8.0, rr)));
+                    }
+                });
+                if (d->ne[1] == K && use_hid) {
+                    const int nprev = (int)sdir.size();
+                    std::vector<float> n2v(size_t(Fn), 0.f);
+                    parallel_for(Fn, [&](int64_t f0, int64_t f1) {
+                        for (int64_t f = f0; f < f1; ++f) {
+                            double n2 = 0;
+                            for (int64_t m = 0; m < K; ++m) { const double v = wdown[size_t(m)*size_t(Fn) + f]; n2 += v*v; }
+                            n2v[size_t(f)] = float(n2);
+                        }
+                    });
+                    std::vector<int> valid;
+                    for (int64_t f = 0; f < Fn; ++f) if (n2v[size_t(f)] > 0 && vsk[size_t(f)] > 0) valid.push_back(int(f));
+                    std::vector<std::vector<float>> vv(size_t(nprev) + valid.size());
+                    std::vector<float> ww(size_t(nprev) + valid.size());
+                    for (int r = 0; r < nprev; ++r) { vv[r] = sdir[r]; ww[r] = sw[r]; }
+                    parallel_for((int64_t)valid.size(), [&](int64_t k0, int64_t k1) {
+                        for (int64_t k = k0; k < k1; ++k) {
+                            const int f = valid[size_t(k)];
+                            const int dst = nprev + (int)k;
+                            vv[dst].resize(K);
+                            const float inv = float(1.0/std::sqrt(double(n2v[size_t(f)])));
+                            for (int64_t m = 0; m < K; ++m) vv[dst][size_t(m)] = float(double(wdown[size_t(m)*size_t(Fn) + f])*inv);
+                            ww[dst] = float(double(vsk[size_t(f)])*double(n2v[size_t(f)]));
+                        }
+                    });
+                    std::vector<std::vector<float>> ndir; std::vector<float> nw, scat;
+                    compress(vv, ww, k_sk, 2, sdir, ndir, nw, scat);
+                    sdir = std::move(ndir); sw = std::move(nw);
+                    for (int64_t j = 0; j < K; ++j) sres[j] += scat[j];
+                    diag_of(dcur, dmcur);
+                }
+            }
+        }
+    }
+
+    // ---------- apply ratios to the imatrix entries ----------
+    for (int li = 0; li < n_layer; ++li) {
+        const int lix = layer_ids[li];
+        if (use_hid && !ratio_hid[li].empty()) {
+            for (auto & r : recs) {
+                if (r.prefix != lprefix || r.idx != lix || r.nd != 2 || r.ne[0] != K) continue;
+                auto it = new_imatrix.find(r.name);
+                if (it != new_imatrix.end() && (int64_t)it->second.size() == K) {
+                    for (int64_t j = 0; j < K; ++j) it->second[size_t(j)] *= ratio_hid[li][size_t(j)];
+                }
+            }
+        }
+        if (use_down && !ratio_down[li].empty()) {
+            for (auto & r : recs) {
+                if (r.prefix != lprefix || r.idx != lix || r.nd != 2 || r.ne[0] != F || r.ne[1] != K) continue;
+                auto it = new_imatrix.find(r.name);
+                if (it != new_imatrix.end() && it->second.size() == ratio_down[li].size()) {
+                    for (size_t j = 0; j < it->second.size(); ++j) it->second[j] *= ratio_down[li][j];
+                }
+            }
+        }
+    }
+
+    const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_addon0).count();
+    LLAMA_LOG_INFO("%s: applied in %.2f s, K=%d, layers=%d, F=%d, hc=%d, hid=%d, gammas=%d\n",
+        __func__, el, int(K), n_layer, int(F), hc_mult, int(use_hid), n_gam);
+}
+
+// ==================================================================================
 static void estimate_imatrix_internal(const std::string & fname_inp,
         const llama_model_quantize_params * params, std::unordered_map<std::string, std::vector<float>> & new_imatrix) {
 
@@ -2602,7 +3208,7 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
             entry.sum_r = std::move(sum_r);
         }
 
-        if (ml.use_mmap) {
+        if (ml.use_mmap && !params->estimate_sketch) {
             ml.mappings.at(weight->idx)->unmap_fragment(weight->offs, weight->offs + ggml_nbytes(tensor));
         }
     }
@@ -2712,6 +3318,10 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
                 for (int j = 0; j < int(values.size()); ++j) values[j] = imatrix[j] + norm*values[j];
             }
         }
+    }
+
+    if (params->estimate_sketch) {
+        estimate_imatrix_sketch_addon(ml, nthread, new_imatrix);
     }
 }
 
