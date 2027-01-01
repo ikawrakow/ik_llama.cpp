@@ -466,6 +466,26 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return;
     }
 
+    // Generic dim-1 concat for quantized/block types: rows along dim 1 are
+    // whole rows of bytes (the block size is along dim 0, which is unchanged
+    // by concat), so copy the rows with cudaMemcpy2DAsync.  The row pitch may
+    // be larger than the row bytes for views (e.g. kv_cache_lora).
+    if (ggml_is_quantized(dst->type) && dim == 1 &&
+        dst->ne[0] == src0->ne[0] && dst->ne[0] == src1->ne[0] &&
+        dst->ne[2] == src0->ne[2] && dst->ne[3] == src0->ne[3]) {
+        const size_t row_bytes = ggml_row_size(dst->type, dst->ne[0]);
+        for (int64_t i3 = 0; i3 < dst->ne[3]; ++i3) {
+            for (int64_t i2 = 0; i2 < dst->ne[2]; ++i2) {
+                char       * d  = (char *)       dst->data  + i3 * dst->nb[3]  + i2 * dst->nb[2];
+                const char * p0 = (const char *) src0->data + i3 * src0->nb[3] + i2 * src0->nb[2];
+                const char * p1 = (const char *) src1->data + i3 * src1->nb[3] + i2 * src1->nb[2];
+                CUDA_CHECK(cudaMemcpy2DAsync(d, dst->nb[1], p0, src0->nb[1], row_bytes, (size_t) src0->ne[1], cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpy2DAsync(d + (size_t) src0->ne[1] * dst->nb[1], dst->nb[1], p1, src1->nb[1], row_bytes, (size_t) src1->ne[1], cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+        return;
+    }
+
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
