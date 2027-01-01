@@ -1794,6 +1794,27 @@ bool llama_model_loader::load_all_data(
     }
 #endif
 
+#if defined(GGML_USE_CUDA)
+    struct cuda_upload_guard {
+        ggml_backend_t & backend;
+        std::vector<ggml_backend_buffer_t> & host_buffers;
+        std::vector<ggml_backend_event_t> & events;
+        ~cuda_upload_guard() {
+            if (!backend) return;
+            for (size_t idx = 0; idx < events.size(); ++idx) {
+                if (events[idx]) {
+                    ggml_backend_event_synchronize(events[idx]);
+                    ggml_backend_event_free(events[idx]);
+                }
+            }
+            for (auto * b : host_buffers) if (b) ggml_backend_buffer_free(b);
+            ggml_backend_free(backend);
+            backend = nullptr;
+        }
+    };
+    cuda_upload_guard cuda_guard{cuda_backend, host_buffers, events};
+#endif
+
 
 #if defined(__linux__)
     // O_DIRECT path (see load_tensor). Opt-in: LLAMA_LOAD_DIRECT=1 turns it on. It bypasses the page
@@ -2199,17 +2220,6 @@ bool llama_model_loader::load_all_data(
         return false;
     }
 
-#if defined(GGML_USE_CUDA)
-    // free temporary resources used for async cuda uploads
-    if (cuda_backend) {
-        for (size_t idx = 0; idx < (size_t)n_workers;++idx) {
-            ggml_backend_event_synchronize(events[idx]);
-            ggml_backend_event_free(events[idx]);
-            ggml_backend_buffer_free(host_buffers[idx]);
-        }
-        ggml_backend_free(cuda_backend);
-    }
-#endif
 
     // check validation results
     bool validation_failed = false;
