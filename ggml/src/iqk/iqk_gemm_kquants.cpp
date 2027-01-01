@@ -1874,22 +1874,20 @@ static void mul_mat_q8_k_r16_q8_k(int n, const void * vx, size_t bx, const DataI
         __m512  accb[nrc_y] = {};
         dpbusd_acc_t suma[nrc_y] = {};
         dpbusd_acc_t sumb[nrc_y] = {};
-        __m512i qa[4], qb[4];
         for (int ibl = 0; ibl < nbl; ++ibl) {
-            _Pragma("GCC unroll 2")
-            for (int ib = 0; ib < QK_K/16; ++ib) {
-                for (int k = 0; k < 4; ++k) {
-                    qa[k] = _mm512_loadu_si512((const __m512i *)iqa[ibl].qs+4*ib+k);
-                    qb[k] = _mm512_loadu_si512((const __m512i *)iqb[ibl].qs+4*ib+k);
-                }
+            const char * yb[nrc_y];
+            for (int iy = 0; iy < nrc_y; ++iy) yb[iy] = (const char *)q8.y[iy][ibl].qs;
+            _Pragma("GCC unroll 8")
+            for (int k = 0; k < QK_K/4; ++k) {
+                auto qa = _mm512_loadu_si512((const __m512i *)iqa[ibl].qs + k);
+                auto qb = _mm512_loadu_si512((const __m512i *)iqb[ibl].qs + k);
                 _Pragma("GCC unroll 8")
                 for (int iy = 0; iy < nrc_y; ++iy) {
-                    const int8_t * yb = q8.y[iy][ibl].qs + 16*ib;
-                    for (int k = 0; k < 4; ++k) {
-                        auto y = _mm512_set1_epi32(*(const int32_t *)(yb + 4*k));
-                        suma[iy] = (dpbusd_acc_t)_mm512_dpbusd_epi32((__m512i)suma[iy], qa[k], y);
-                        sumb[iy] = (dpbusd_acc_t)_mm512_dpbusd_epi32((__m512i)sumb[iy], qb[k], y);
-                    }
+                    int32_t yv;
+                    std::memcpy(&yv, yb[iy] + 4*k, sizeof(yv));
+                    auto y = _mm512_set1_epi32(yv);
+                    suma[iy] = (dpbusd_acc_t)_mm512_dpbusd_epi32((__m512i)suma[iy], qa, y);
+                    sumb[iy] = (dpbusd_acc_t)_mm512_dpbusd_epi32((__m512i)sumb[iy], qb, y);
                 }
             }
             auto da = _mm512_loadu_ps(iqa[ibl].d);
@@ -1909,20 +1907,19 @@ static void mul_mat_q8_k_r16_q8_k(int n, const void * vx, size_t bx, const DataI
         if constexpr (has_tail) {
         if (int nleft = n - nbl*QK_K; nleft > 0) {
             int nbtail = nleft/32;
-            _Pragma("GCC unroll 2")
-            for (int ib = 0; ib < 2*nbtail; ++ib) {
-                for (int k = 0; k < 4; ++k) {
-                    qa[k] = _mm512_loadu_si512((const __m512i *)iqa[nbl].qs+4*ib+k);
-                    qb[k] = _mm512_loadu_si512((const __m512i *)iqb[nbl].qs+4*ib+k);
-                }
+            const char * yb[nrc_y];
+            for (int iy = 0; iy < nrc_y; ++iy) yb[iy] = (const char *)q8.y[iy][nbl].qs;
+            _Pragma("GCC unroll 8")
+            for (int k = 0; k < 8*nbtail; ++k) {
+                auto qa = _mm512_loadu_si512((const __m512i *)iqa[nbl].qs + k);
+                auto qb = _mm512_loadu_si512((const __m512i *)iqb[nbl].qs + k);
                 _Pragma("GCC unroll 8")
                 for (int iy = 0; iy < nrc_y; ++iy) {
-                    const int8_t * yb = q8.y[iy][nbl].qs + 16*ib;
-                    for (int k = 0; k < 4; ++k) {
-                        auto y = _mm512_set1_epi32(*(const int32_t *)(yb + 4*k));
-                        suma[iy] = (dpbusd_acc_t)_mm512_dpbusd_epi32((__m512i)suma[iy], qa[k], y);
-                        sumb[iy] = (dpbusd_acc_t)_mm512_dpbusd_epi32((__m512i)sumb[iy], qb[k], y);
-                    }
+                    int32_t yv;
+                    std::memcpy(&yv, yb[iy] + 4*k, sizeof(yv));
+                    auto y = _mm512_set1_epi32(yv);
+                    suma[iy] = (dpbusd_acc_t)_mm512_dpbusd_epi32((__m512i)suma[iy], qa, y);
+                    sumb[iy] = (dpbusd_acc_t)_mm512_dpbusd_epi32((__m512i)sumb[iy], qb, y);
                 }
             }
             auto da = _mm512_loadu_ps(iqa[nbl].d);
