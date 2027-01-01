@@ -637,15 +637,15 @@ static results_perplexity perplexity(llama_context * ctx, const gpt_params & par
     GGML_ASSERT(params.n_ctx == n_seq * n_ctx);
 
     int start_i = 0;
-    if (!params.ppl_state_file.empty()) {
+    if (!params.ppl_state_file.empty() && params.logits_file.empty()) {
         std::ifstream sf(params.ppl_state_file);
         if (sf) {
             int s_ctx = 0, s_chunks = 0, s_seq = 0, s_batch = 0, s_next = 0;
             double s_nll = 0.0, s_nll2 = 0.0;
             int s_count = 0;
             if (sf >> s_ctx >> s_chunks >> s_seq >> s_batch >> s_next >> s_count >> s_nll >> s_nll2 &&
-                s_ctx == n_ctx && s_chunks <= n_chunk && s_seq == n_seq && s_batch == n_batch &&
-                s_next > 0 && s_next <= n_chunk && s_next % n_seq == 0) {
+                s_ctx == n_ctx && s_seq == n_seq && s_batch == n_batch &&
+                s_next > 0 && s_next <= n_chunk) {
                 start_i = s_next;
                 count = s_count;
                 nll = s_nll;
@@ -2232,6 +2232,10 @@ int main(int argc, char ** argv) {
 
         llama_print_timings(ctx);
         write_logfile(ctx, params, model, results);
+
+        // A state file describes the completed run; do not resume from it again
+        // on the next hot-swap iteration (where the tensors have changed).
+        params.ppl_state_file.clear();
 
         if (hotswap_signal_mode) {
             fprintf(stderr, "%s: hot-swap iteration %d finished, waiting for the next command\n", __func__, hotswap_iter);
