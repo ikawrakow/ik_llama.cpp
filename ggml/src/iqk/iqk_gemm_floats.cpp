@@ -1282,57 +1282,33 @@ void mul_mat_f16_r8_f16(int n, const void * vx, size_t bx, const DataInfo& info,
         auto cx1 = (const float16_t *)((const char *)vx + (ix + 0)*bx);
         auto cx2 = (const float16_t *)((const char *)vx + (ix + 8)*bx);
         for (int i = 0; i < nb; ++i) {
-            //auto qx1 = vld1q_f16_x4(cx1 + 64*i);
-            //auto qx2 = vld1q_f16_x4(cx1 + 64*i + 32);
-            //auto qx3 = vld1q_f16_x4(cx2 + 64*i);
-            //auto qx4 = vld1q_f16_x4(cx2 + 64*i + 32);
-            //_Pragma("GCC unroll 8")
-            //for (int iy = 0; iy < nrc_y; ++iy) {
-            //    auto fy = vld1q_f16(y[iy] + 8*i);
-            //    acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[0], fy, 0);
-            //    acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[0], fy, 0);
-            //    acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[1], fy, 1);
-            //    acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[1], fy, 1);
-            //    acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[2], fy, 2);
-            //    acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[2], fy, 2);
-            //    acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[3], fy, 3);
-            //    acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[3], fy, 3);
-            //    acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx2.val[0], fy, 4);
-            //    acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx4.val[0], fy, 4);
-            //    acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx2.val[1], fy, 5);
-            //    acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx4.val[1], fy, 5);
-            //    acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx2.val[2], fy, 6);
-            //    acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx4.val[2], fy, 6);
-            //    acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx2.val[3], fy, 7);
-            //    acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx4.val[3], fy, 7);
-            //}
             auto qx1 = vld1q_f16_x4(cx1 + 64*i);
-            auto qx3 = vld1q_f16_x4(cx2 + 64*i);
+            auto qx2 = vld1q_f16_x4(cx2 + 64*i);
             _Pragma("GCC unroll 8")
             for (int iy = 0; iy < nrc_y; ++iy) {
                 auto fy = vld1q_f16(y[iy] + 8*i);
                 acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[0], fy, 0);
-                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[0], fy, 0);
+                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx2.val[0], fy, 0);
                 acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[1], fy, 1);
-                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[1], fy, 1);
+                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx2.val[1], fy, 1);
                 acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[2], fy, 2);
-                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[2], fy, 2);
+                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx2.val[2], fy, 2);
                 acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[3], fy, 3);
-                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[3], fy, 3);
+                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx2.val[3], fy, 3);
             }
             qx1 = vld1q_f16_x4(cx1 + 64*i + 32);
-            qx3 = vld1q_f16_x4(cx2 + 64*i + 32);
+            qx2 = vld1q_f16_x4(cx2 + 64*i + 32);
             _Pragma("GCC unroll 8")
             for (int iy = 0; iy < nrc_y; ++iy) {
                 auto fy = vld1q_f16(y[iy] + 8*i);
                 acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[0], fy, 4);
-                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[0], fy, 4);
+                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx2.val[0], fy, 4);
                 acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[1], fy, 5);
-                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[1], fy, 5);
+                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx2.val[1], fy, 5);
                 acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[2], fy, 6);
-                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[2], fy, 6);
+                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx2.val[2], fy, 6);
                 acc[2*iy+0] = vfmaq_laneq_f16(acc[2*iy+0], qx1.val[3], fy, 7);
-                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx3.val[3], fy, 7);
+                acc[2*iy+1] = vfmaq_laneq_f16(acc[2*iy+1], qx2.val[3], fy, 7);
             }
         }
         for (int iy = 0; iy < nrc_y; ++iy) {
