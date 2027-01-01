@@ -700,7 +700,7 @@ void mul_mat_f16_r8_f32(int n, const void * vx, size_t bx, const DataInfo& info,
     int nb = n/k_step;
     QFT<float, nrc_y> y(info);
 
-    QFBase::Acc acc[2*nrc_y] = {};
+    __m256 acc[2*nrc_y] = {};
 
     for (int ix = 0; ix < nrc_x; ix += 16) {
         auto cx1 = (const char *)vx + (ix + 0)*bx;
