@@ -34620,18 +34620,29 @@ static size_t gguf_type_size(enum gguf_type type) {
     return GGUF_TYPE_SIZE[type];
 }
 
-static void gguf_tensor_info_sanitize(struct gguf_tensor_info * info) {
-    GGML_ASSERT(info->n_dims <= GGML_MAX_DIMS);
-    GGML_ASSERT(0 <= info->type && info->type < GGML_TYPE_COUNT);
+static bool gguf_tensor_info_sanitize(struct gguf_tensor_info * info) {
+    if (info->n_dims > GGML_MAX_DIMS) {
+        return false;
+    }
+    if (info->type < 0 || info->type >= GGML_TYPE_COUNT) {
+        return false;
+    }
 
     for (uint32_t i = 0; i < info->n_dims; ++i) {
-        GGML_ASSERT(info->ne[i] > 0);
+        if (info->ne[i] <= 0) {
+            return false;
+        }
     }
 
     // prevent overflow for total number of elements
-    GGML_ASSERT(INT64_MAX/info->ne[1] > info->ne[0]);
-    GGML_ASSERT(INT64_MAX/info->ne[2] > info->ne[0]*info->ne[1]);
-    GGML_ASSERT(INT64_MAX/info->ne[3] > info->ne[0]*info->ne[1]*info->ne[2]);
+    uint64_t ne = 1;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (info->ne[i] > (uint64_t) INT64_MAX / ne) {
+            return false;
+        }
+        ne *= info->ne[i];
+    }
+    return true;
 }
 
 static bool gguf_fread_el(FILE * file, void * dst, size_t size, size_t * offset) {
@@ -34884,15 +34895,18 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
 
             ok = ok && (info->n_dims <= GGML_MAX_DIMS);
 
-            for (uint32_t j = 0; j < info->n_dims; ++j) {
+            for (uint32_t j = 0; ok && j < info->n_dims; ++j) {
                 ok = ok && gguf_fread_el(file, &info->ne[j], sizeof(info->ne[j]), &offset);
             }
 
             ok = ok && gguf_fread_el (file, &info->type,   sizeof(info->type),    &offset);
             ok = ok && gguf_fread_el (file, &info->offset, sizeof(info->offset),  &offset);
 
-            // TODO: return an error instead of crashing with GGML_ASSERT
-            gguf_tensor_info_sanitize(info);
+            if (!ok || !gguf_tensor_info_sanitize(info)) {
+                fprintf(stderr, "%s: invalid tensor metadata for '%s'\n", __func__,
+                        info->name.data ? info->name.data : "(unnamed)");
+                ok = false;
+            }
 
             // make sure there is no duplicated tensor names
             for (uint64_t j = 0; j < i && ok; ++j) {
@@ -34948,7 +34962,20 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
 
     int alignment_idx = gguf_find_key(ctx, "general.alignment");
     if (alignment_idx != -1) {
+        if (gguf_get_kv_type(ctx, alignment_idx) != GGUF_TYPE_UINT32) {
+            fprintf(stderr, "%s: general.alignment must be a uint32\n", __func__);
+            fclose(file);
+            gguf_free(ctx);
+            return NULL;
+        }
         ctx->alignment = gguf_get_val_u32(ctx, alignment_idx);
+    }
+    if (ctx->alignment == 0 || (ctx->alignment & (ctx->alignment - 1)) != 0 ||
+            ctx->alignment > ((size_t) 1 << 30)) {
+        fprintf(stderr, "%s: invalid alignment %zu\n", __func__, ctx->alignment);
+        fclose(file);
+        gguf_free(ctx);
+        return NULL;
     }
 
     // we require the data section to be aligned, so take into account any padding
@@ -34956,25 +34983,44 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
         const size_t offset_pad = offset % ctx->alignment;
 
         if (offset_pad != 0) {
-            offset += ctx->alignment - offset_pad;
-            fseek(file, offset, SEEK_SET);
+            const size_t pad = ctx->alignment - offset_pad;
+            if (offset > SIZE_MAX - pad) {
+                fprintf(stderr, "%s: header offset overflow\n", __func__);
+                fclose(file);
+                gguf_free(ctx);
+                return NULL;
+            }
+            offset += pad;
+            if (fseek(file, (long) offset, SEEK_SET) != 0) {
+                fprintf(stderr, "%s: failed to seek to aligned data section\n", __func__);
+                fclose(file);
+                gguf_free(ctx);
+                return NULL;
+            }
         }
     }
 
     // store the current file offset - this is where the data section starts
     ctx->offset = offset;
 
-    // compute the total size of the data section, taking into account the alignment
+    // Validate tensor layout and compute the data section size.
     {
         ctx->size = 0;
+        size_t expected_offset = 0;
+        size_t size_used = 0;
         for (uint64_t i = 0; i < ctx->header.n_tensors; ++i) {
             struct gguf_tensor_info * info = &ctx->infos[i];
 
-            const int64_t ne =
-                (int64_t) info->ne[0] *
-                (int64_t) info->ne[1] *
-                (int64_t) info->ne[2] *
-                (int64_t) info->ne[3];
+            uint64_t ne = 1;
+            for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                if ((uint64_t) info->ne[d] > UINT64_MAX / ne) {
+                    fprintf(stderr, "%s: tensor '%s' element count overflow\n", __func__, info->name.data);
+                    fclose(file);
+                    gguf_free(ctx);
+                    return NULL;
+                }
+                ne *= (uint64_t) info->ne[d];
+            }
 
             const int64_t blck = ggml_row_blck_size(info->type);
             if (blck == 0) {
@@ -34991,10 +35037,82 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
                 gguf_free(ctx);
                 return NULL;
             }
+            const size_t type_size = ggml_type_size(info->type);
+            const size_t n_blocks = (size_t) (ne / (uint64_t) blck);
+            if (type_size != 0 && n_blocks > SIZE_MAX / type_size) {
+                fprintf(stderr, "%s: tensor '%s' byte size overflow\n", __func__, info->name.data);
+                fclose(file);
+                gguf_free(ctx);
+                return NULL;
+            }
+            const size_t row_size = ggml_row_size(info->type, info->ne[0]);
+            const size_t n_rows = (size_t) (ne / (uint64_t) info->ne[0]);
+            if (n_rows != 0 && row_size > SIZE_MAX / n_rows) {
+                fprintf(stderr, "%s: tensor '%s' byte size overflow\n", __func__, info->name.data);
+                fclose(file);
+                gguf_free(ctx);
+                return NULL;
+            }
+            const size_t size_cur = row_size * n_rows;
+            size_t padded_cur = size_cur;
+            const size_t rem = padded_cur % ctx->alignment;
+            if (rem != 0) {
+                const size_t pad = ctx->alignment - rem;
+                if (padded_cur > SIZE_MAX - pad) {
+                    fprintf(stderr, "%s: tensor '%s' padded size overflow\n", __func__, info->name.data);
+                    fclose(file);
+                    gguf_free(ctx);
+                    return NULL;
+                }
+                padded_cur += pad;
+            }
+            if (info->offset != expected_offset) {
+                fprintf(stderr, "%s: tensor '%s' offset %" PRIu64 " does not match packed layout offset %zu\n",
+                        __func__, info->name.data, info->offset, expected_offset);
+                fclose(file);
+                gguf_free(ctx);
+                return NULL;
+            }
+            if (size_cur > SIZE_MAX - expected_offset) {
+                fprintf(stderr, "%s: tensor '%s' span overflow\n", __func__, info->name.data);
+                fclose(file);
+                gguf_free(ctx);
+                return NULL;
+            }
+            size_used = expected_offset + size_cur;
+            if (padded_cur > SIZE_MAX - expected_offset) {
+                fprintf(stderr, "%s: tensor data size overflow\n", __func__);
+                fclose(file);
+                gguf_free(ctx);
+                return NULL;
+            }
+            expected_offset += padded_cur;
+        }
+        ctx->size = expected_offset;
 
-            const size_t size_cur = ggml_row_size(info->type, info->ne[0]) * (ne / info->ne[0]);
-
-            ctx->size += GGML_PAD(size_cur, ctx->alignment);
+        // File must contain every tensor span.
+        long long file_size = -1;
+#ifdef _WIN32
+        if (_fseeki64(file, 0, SEEK_END) == 0) {
+            file_size = _ftelli64(file);
+        }
+#else
+        if (fseeko(file, 0, SEEK_END) == 0) {
+            file_size = (long long) ftello(file);
+        }
+#endif
+        if (file_size < 0 || (size_used > 0 && (ctx->offset > SIZE_MAX - size_used ||
+                (uint64_t) file_size < (uint64_t) (ctx->offset + size_used)))) {
+            fprintf(stderr, "%s: tensor data section exceeds file size\n", __func__);
+            fclose(file);
+            gguf_free(ctx);
+            return NULL;
+        }
+        if (fseek(file, (long) ctx->offset, SEEK_SET) != 0) {
+            fprintf(stderr, "%s: failed to seek to tensor data section\n", __func__);
+            fclose(file);
+            gguf_free(ctx);
+            return NULL;
         }
     }
 

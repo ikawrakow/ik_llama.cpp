@@ -472,6 +472,21 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
             }
             contexts.emplace_back(ctx);
 
+            // Validate shard identity before adding its tensors.
+            {
+                const int split_no_idx    = gguf_find_key(ctx_gguf, llm_kv(LLM_KV_SPLIT_NO).c_str());
+                const int split_count_idx = gguf_find_key(ctx_gguf, llm_kv(LLM_KV_SPLIT_COUNT).c_str());
+                if (split_no_idx < 0 || split_count_idx < 0) {
+                    throw std::runtime_error(format("corrupted model: split shard %u is missing split.no or split.count", idx));
+                }
+                const uint16_t shard_no    = GGUFMeta::GKV<uint16_t>::get_kv(ctx_gguf, split_no_idx);
+                const uint16_t shard_count = GGUFMeta::GKV<uint16_t>::get_kv(ctx_gguf, split_count_idx);
+                if (shard_no != idx || shard_count != n_split) {
+                    throw std::runtime_error(format("corrupted model: split shard %u reports split.no=%u split.count=%u, expected split.no=%u split.count=%u",
+                            idx, shard_no, shard_count, idx, n_split));
+                }
+            }
+
             // Save tensors data offset info of the shard.
             add_weights(ctx, ctx_gguf, idx);
 
@@ -1383,8 +1398,11 @@ bool llama_model_loader::import_f8_e4m3() {
         const std::string name(w.tensor->name);
         const std::string base = name.substr(0, name.rfind('.'));
         const auto * s = get_weight((base + ".scale").c_str());
-        w.f8_scale = { 1.0f };
-        if (s) {
+        if (!s) {
+            throw std::runtime_error(format("tensor '%s': missing required F8_E4M3 scale tensor '%s.scale'; reconvert the model with scale metadata",
+                    name.c_str(), base.c_str()));
+        }
+        {
             const int64_t n_values = ggml_nelements(s->tensor);
             if (!valid_scale_shape(s->tensor, w.tensor) && n_values != ggml_nrows(w.tensor)) {
                 throw std::runtime_error(format("tensor '%s': F8_E4M3 scale '%s' must have shape [1] or [n_expert], or one value for each row", name.c_str(), s->tensor->name));
@@ -1554,14 +1572,23 @@ bool llama_model_loader::import_nvfp4(llama_nvfp4_precision precision) {
             w.tensor = t;
             ++n_repack;
         } else if (w.tensor->type == GGML_TYPE_NVFP4) {
-            w.nvfp4_scale = { 1.0f };
             const auto * s = get_weight((base + ".scale").c_str());
-            if (s && valid_scale_shape(s->tensor, w.tensor)) {
-                w.nvfp4_scale.resize(s->tensor->ne[0]);
-                read_scale(*s, w.nvfp4_scale.data());
-                consumed.insert(s->tensor);
-                ++n_scale;
+            if (!s) {
+                throw std::runtime_error(format("tensor '%s': missing required NVFP4 scale tensor '%s.scale'; reconvert the model with scale metadata",
+                        name.c_str(), base.c_str()));
             }
+            if (!valid_scale_shape(s->tensor, w.tensor)) {
+                throw std::runtime_error(format("tensor '%s': NVFP4 scale '%s' must have shape [1] or [n_expert]", name.c_str(), s->tensor->name));
+            }
+            w.nvfp4_scale.resize(s->tensor->ne[0]);
+            read_scale(*s, w.nvfp4_scale.data());
+            for (float scale : w.nvfp4_scale) {
+                if (!std::isfinite(scale)) {
+                    throw std::runtime_error(format("tensor '%s': NVFP4 scale is not finite", name.c_str()));
+                }
+            }
+            consumed.insert(s->tensor);
+            ++n_scale;
             ggml_tensor * t = ggml_new_tensor(ctx, GGML_TYPE_NVFP4_KS, GGML_MAX_DIMS, w.tensor->ne);
             ggml_set_name(t, w.tensor->name);
             w.tensor = t;

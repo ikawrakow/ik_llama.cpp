@@ -9931,11 +9931,25 @@ class NemoChonkNativeModel(Model):
             return sorted(set(weight_map.values())), weight_map
         return sorted(p.name for p in self.dir_model.glob("consolidated-*.safetensors")), None
 
+    def _resolve_shard_path(self, part: str) -> Path:
+        if not isinstance(part, str) or not part or Path(part).name != part or Path(part).is_absolute():
+            raise ValueError(f"Invalid NemoChonk shard name: {part!r}")
+        root = self.dir_model.resolve()
+        path = (self.dir_model / part).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"NemoChonk shard {part!r} resolves outside the model directory") from exc
+        if path.suffix != ".safetensors" or not path.is_file():
+            raise ValueError(f"NemoChonk shard {part!r} is not a regular safetensors file inside the model directory")
+        return path
+
     def _shard_sources(self, stack):
         from safetensors import safe_open
         parts, weight_map = self._tensor_parts
         for part in parts:
-            shard = stack.enter_context(safe_open(self.dir_model / part, framework="pt", device="cpu"))
+            shard_path = self._resolve_shard_path(part)
+            shard = stack.enter_context(safe_open(shard_path, framework="pt", device="cpu"))
             for name in shard.keys():
                 if weight_map is None or weight_map.get(name) == part:
                     yield name, shard

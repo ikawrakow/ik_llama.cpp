@@ -5482,6 +5482,14 @@ static bool llm_load_tensors(
     }
     if (fit && device_count > 1) {
         model.main_gpu = device_count - 1;
+        main_gpu = model.main_gpu;
+    }
+    // main_gpu indexes model.devices.
+    if (model.devices.empty()) {
+        main_gpu = 0;
+        model.main_gpu = 0;
+    } else if (main_gpu < 0 || main_gpu >= (int) model.devices.size()) {
+        throw std::runtime_error(format("main_gpu %d is out of range for %zu available device(s)", main_gpu, model.devices.size()));
     }
 
     if (model.is_mla_model()) {
@@ -5747,7 +5755,9 @@ static bool llm_load_tensors(
         }
     } else {
         ggml_backend_buffer_type_t split_buft;
-        if (split_mode == LLAMA_SPLIT_MODE_GRAPH && model.splits.size() > 1) {
+        if (model.devices.empty()) {
+            split_buft = llama_default_buffer_type_cpu(true);
+        } else if (split_mode == LLAMA_SPLIT_MODE_GRAPH && model.splits.size() > 1) {
             split_buft = llama_default_buffer_type_split(model, model.devices[main_gpu]);
             model.split_buft = split_buft;
         } else {
