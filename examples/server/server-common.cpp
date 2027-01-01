@@ -620,6 +620,9 @@ json oaicompat_chat_params_parse(const json& body) {
 
     // Handle "logprobs" field
     int n_probs = json_value(body, "logprobs", 0);
+    if (n_probs < 0 || n_probs > SERVER_MAX_N_PROBS) {
+        throw std::runtime_error("logprobs must be between 0 and " + std::to_string(SERVER_MAX_N_PROBS));
+    }
     if (n_probs > 0) {
         llama_params["n_probs"] = n_probs;
     }
@@ -983,7 +986,11 @@ json oaicompat_chat_params_parse(
         if (has_tools && stream) {
             throw std::runtime_error("logprobs is not supported with tools + stream");
         }
-        llama_params["n_probs"] = json_value(body, "top_logprobs", 20);
+        const int top_logprobs = json_value(body, "top_logprobs", 20);
+        if (top_logprobs < 0 || top_logprobs > SERVER_MAX_N_PROBS) {
+            throw std::runtime_error("top_logprobs must be between 0 and " + std::to_string(SERVER_MAX_N_PROBS));
+        }
+        llama_params["n_probs"] = top_logprobs;
     }
     else if (body.contains("top_logprobs") && !body.at("top_logprobs").is_null()) {
         throw std::runtime_error("top_logprobs requires logprobs to be set to true");
@@ -1062,6 +1069,21 @@ void server_validate_completion_params(json & data) {
         for (const auto & t : *v) {
             if (!t.is_string()) {
                 fail("\"preserved_tokens\" must be an array of strings");
+            }
+        }
+    }
+
+    for (const char * key : { "n_probs", "logprobs", "top_logprobs" }) {
+        if (const json * v = field(key)) {
+            if (v->is_boolean() && std::string(key) == "logprobs") {
+                continue;
+            }
+            if (!v->is_number_integer()) {
+                fail(std::string("\"") + key + "\" must be an integer");
+            }
+            const int64_t n = v->get<int64_t>();
+            if (n < 0 || n > SERVER_MAX_N_PROBS) {
+                fail(std::string("\"") + key + "\" must be between 0 and " + std::to_string(SERVER_MAX_N_PROBS));
             }
         }
     }
@@ -2053,10 +2075,19 @@ std::string fnv_hash(const uint8_t* data, size_t len) {
 
 server_tokens process_mtmd_prompt(mtmd_context* mctx, std::string prompt, std::vector<raw_buffer> files) {
     mtmd::bitmaps bitmaps;
+    constexpr uint64_t MAX_TOTAL_AUDIO_SAMPLES = 2ull * 30 * 60 * 16000; // 60 min at 16 kHz
+    uint64_t total_audio_samples = 0;
     for (auto& file : files) {
         mtmd::bitmap bmp(mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size()));
         if (!bmp.ptr) {
             throw std::runtime_error("Failed to load image or audio file");
+        }
+        if (mtmd_bitmap_is_audio(bmp.ptr.get())) {
+            const uint64_t n_samples = mtmd_bitmap_get_nx(bmp.ptr.get());
+            if (n_samples > MAX_TOTAL_AUDIO_SAMPLES - total_audio_samples) {
+                throw std::runtime_error("Total decoded audio exceeds the supported request limit");
+            }
+            total_audio_samples += n_samples;
         }
         // calculate bitmap hash (for KV caching)
         std::string hash = fnv_hash(bmp.data(), bmp.n_bytes());

@@ -28,6 +28,9 @@
 #include <random>
 #include <set>
 
+// max probability candidates per token accepted from clients
+static constexpr int32_t SERVER_MAX_N_PROBS = 1000;
+
 //// increase max payload length to allow use of larger context size
 //#define CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH 1048576
 //// increase backlog size to avoid connection resets for >> 1 slots

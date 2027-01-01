@@ -309,7 +309,9 @@ bool preprocess_audio(
     // we always expect the mel to have 3000 silent frames at the end
     // printf("n_len %d\n", out_full.n_len);
     const size_t frames_per_chunk = 3000;
-    GGML_ASSERT((size_t)out_full.n_len > frames_per_chunk);
+    if (out_full.n_len <= 0 || (size_t) out_full.n_len <= frames_per_chunk) {
+        return false;
+    }
     for (size_t off = 0; off < (size_t)out_full.n_len; off += frames_per_chunk) {
         int n_len = std::min(frames_per_chunk, (size_t)out_full.n_len - off);
         if ((size_t)n_len < frames_per_chunk) {

@@ -593,6 +593,12 @@ void server_slot::prompt_load(server_prompt_cache& prompt_cache, const server_to
     }
 }
 
+static constexpr size_t MAX_BAN_PATTERNS = 64;
+static constexpr size_t MAX_BAN_PATTERN_LEN = 4096;
+static constexpr size_t MAX_BAN_BUFFER = 65536;
+static constexpr uint64_t MAX_BAN_REWINDS_HARD = 256;
+static constexpr uint64_t MAX_BAN_REWIND_TOKENS_HARD = 100000;
+
 void server_slot::reset() {
     n_prompt_tokens = 0;
     last_gentxt_len = 0;
@@ -625,6 +631,8 @@ void server_slot::reset() {
     logit_bias.clear();
     token_buffer.clear();
     rewind_count = 0;
+    rewind_count_total = 0;
+    rewind_tokens_total = 0;
     n_buffer = 0;
     rewind_status = false;
 
@@ -642,6 +650,8 @@ void server_slot::reset() {
     ban_phrases.clear();
     ban_regex.clear();
     ban_regex_ci.clear();
+    ban_regex_compiled.clear();
+    ban_regex_ci_compiled.clear();
 
     allow_rules.clear();
     allow_pieces.clear();
@@ -1804,14 +1814,30 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
         int32_t banbuffer_size = json_value(data, "banbuffer_size", 0);
         slot.n_buffer = 0; // Ensure buffer calculation starts fresh for this slot
         slot.rewind_count_max = json_value(data, "rewind_count_max", -1);
+        if (slot.rewind_count_max < -1) {
+            send_error(task, "rewind_count_max must be >= -1", ERROR_TYPE_INVALID_REQUEST);
+            return false;
+        }
+        if (banbuffer_size < 0 || (size_t) banbuffer_size > MAX_BAN_BUFFER) {
+            send_error(task, "banbuffer_size must be between 0 and " + std::to_string(MAX_BAN_BUFFER), ERROR_TYPE_INVALID_REQUEST);
+            return false;
+        }
 
         const auto& banned_strings = data.find("banned_strings");
         if (banned_strings != data.end() && banned_strings->is_array()) {
             slot.ban_phrases.clear();
+            if (banned_strings->size() > MAX_BAN_PATTERNS) {
+                send_error(task, "too many banned_strings entries (max " + std::to_string(MAX_BAN_PATTERNS) + ")", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
             for (const auto& val : data["banned_strings"]) {
                 if (val.is_string()) {
                     std::string s = val.get<std::string>();
                     if (!s.empty()) {
+                        if (s.size() > MAX_BAN_PATTERN_LEN) {
+                            send_error(task, "banned string exceeds maximum supported length", ERROR_TYPE_INVALID_REQUEST);
+                            return false;
+                        }
                         s = string_lower(s);
                         // Use string length instead of token count
                         if (s.length() > slot.n_buffer) {
@@ -1849,15 +1875,25 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
 
         // ban regex
         slot.ban_regex.clear();
+        slot.ban_regex_compiled.clear();
         const auto& banned_regex = data.find("banned_regex");
         if (banned_regex != data.end() && banned_regex->is_array()) {
+            if (banned_regex->size() > MAX_BAN_PATTERNS) {
+                send_error(task, "too many banned_regex entries (max " + std::to_string(MAX_BAN_PATTERNS) + ")", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
             for (const auto& val : data["banned_regex"]) {
                 if (val.is_string()) {
                     std::string s = val.get<std::string>();
                     if (!s.empty()) {
+                        if (s.size() > MAX_BAN_PATTERN_LEN) {
+                            send_error(task, "banned regex exceeds maximum supported length", ERROR_TYPE_INVALID_REQUEST);
+                            return false;
+                        }
                         try {
                             std::regex re(s);
                             slot.ban_regex.push_back(s);
+                            slot.ban_regex_compiled.push_back(std::move(re));
                             if (s.length() > slot.n_buffer) {
                                 slot.n_buffer = s.length();
                             }
@@ -1872,15 +1908,25 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
 
         // ban regex case insensitive
         slot.ban_regex_ci.clear();
+        slot.ban_regex_ci_compiled.clear();
         const auto& banned_regex_ci = data.find("banned_regex_case_insensitive");
         if (banned_regex_ci != data.end() && banned_regex_ci->is_array()) {
+            if (banned_regex_ci->size() > MAX_BAN_PATTERNS) {
+                send_error(task, "too many banned_regex_case_insensitive entries (max " + std::to_string(MAX_BAN_PATTERNS) + ")", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
             for (const auto& val : data["banned_regex_case_insensitive"]) {
                 if (val.is_string()) {
                     std::string s = val.get<std::string>();
                     if (!s.empty()) {
+                        if (s.size() > MAX_BAN_PATTERN_LEN) {
+                            send_error(task, "banned regex exceeds maximum supported length", ERROR_TYPE_INVALID_REQUEST);
+                            return false;
+                        }
                         try {
                             std::regex re(s, std::regex_constants::icase);
                             slot.ban_regex_ci.push_back(s);
+                            slot.ban_regex_ci_compiled.push_back(std::move(re));
                             if (s.length() > slot.n_buffer) {
                                 slot.n_buffer = s.length();
                             }
@@ -1903,6 +1949,10 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
                 slot.n_buffer = banbuffer_size;
             } else {
                 slot.n_buffer = slot.n_buffer + 1; // buffer is longest string/regex + 1
+            }
+            if (slot.n_buffer > MAX_BAN_BUFFER) {
+                send_error(task, "ban buffer exceeds maximum supported size", ERROR_TYPE_INVALID_REQUEST);
+                return false;
             }
         }
         slot.logit_bias = slot.sparams.logit_bias; // keep a copy to restore
@@ -2778,7 +2828,7 @@ void server_context::populate_token_probs(const server_slot& slot, completion_to
         }
 
         // set probability for top n_probs tokens
-        result.probs.reserve(max_probs);
+        result.probs.reserve(std::min(max_probs, n_probs));
         for (size_t i = 0; i < std::min(max_probs, n_probs); i++) {
             result.probs.push_back({
                 cur_p->data[i].id,
@@ -2794,7 +2844,7 @@ void server_context::populate_token_probs(const server_slot& slot, completion_to
         result.prob = sampled_token_p;
 
         // set probability for top n_probs tokens
-        result.probs.reserve(n_probs);
+        result.probs.reserve(std::min(n_vocab, n_probs));
         for (size_t i = 0; i < std::min(n_vocab, n_probs); i++) {
             result.probs.push_back({
                 cur[i].id,
@@ -3027,6 +3077,12 @@ void server_context::send_partial_response(server_slot& slot, completion_token_o
         res->timings = slot.get_timings();
     }
     queue_results.send(std::move(res));
+    if (slot.params.stream && slot.sparams.n_probs > 0 && slot.n_sent_token_probs > 0) {
+        slot.generated_token_probs.erase(
+            slot.generated_token_probs.begin(),
+            slot.generated_token_probs.begin() + std::min(slot.n_sent_token_probs, slot.generated_token_probs.size()));
+        slot.n_sent_token_probs = 0;
+    }
 }
 
 void server_context::send_final_response(server_slot& slot) {
@@ -5543,7 +5599,7 @@ void server_context::speculative_decoding_accept() {
                     break;
                 }
             } else {
-                if (!buffer_and_check_string_ban(slot, result)) {
+                if (!buffer_and_check_string_ban(slot, result, (int32_t) ids.size() - 1 - (int32_t) i)) {
                     rewind_failed = true;
                     break;
                 }
@@ -5662,31 +5718,25 @@ inline int32_t check_ban_phrase(server_slot& slot) {
     }
 
     // 2. Check regex
-    for (const auto& pattern : slot.ban_regex) {
-        try {
-            std::regex re(pattern);
-            std::smatch match;
-            if (std::regex_search(string_buffer, match, re)) {
-                if (match.position() < best_start) {
-                    best_start = match.position();
-                    found = true;
-                }
+    for (const auto& re : slot.ban_regex_compiled) {
+        std::smatch match;
+        if (std::regex_search(string_buffer, match, re)) {
+            if (match.position() < best_start) {
+                best_start = match.position();
+                found = true;
             }
-        } catch (...) { continue; }
+        }
     }
 
     // 3. Check regex case insensitive
-    for (const auto& pattern : slot.ban_regex_ci) {
-        try {
-            std::regex re(pattern, std::regex_constants::icase);
-            std::smatch match;
-            if (std::regex_search(string_buffer, match, re)) {
-                if (match.position() < best_start) {
-                    best_start = match.position();
-                    found = true;
-                }
+    for (const auto& re : slot.ban_regex_ci_compiled) {
+        std::smatch match;
+        if (std::regex_search(string_buffer, match, re)) {
+            if (match.position() < best_start) {
+                best_start = match.position();
+                found = true;
             }
-        } catch (...) { continue; }
+        }
     }
 
     if (found) {
@@ -5712,7 +5762,7 @@ inline int32_t check_ban_phrase(server_slot& slot) {
 }
 
 
-bool server_context::rewind_context(server_slot& slot, int32_t ban_pos) {
+bool server_context::rewind_context(server_slot& slot, int32_t ban_pos, int32_t n_unprocessed) {
     int32_t buffer_start_pos = slot.n_past - (int32_t)slot.token_buffer.size() + 1;
     int32_t n_keep_buffer = ban_pos - buffer_start_pos;
     if (n_keep_buffer < 0) n_keep_buffer = 0;
@@ -5765,8 +5815,16 @@ bool server_context::rewind_context(server_slot& slot, int32_t ban_pos) {
         llama_rewind_ckpt_discard(slot.ctx, { LLAMA_CHECKPOINT_REWIND, n_past, -1 }, slot.id);
     }
 
+    const int32_t n_tokens_rewound = (int32_t) slot.token_buffer.size() - n_keep_buffer;
+    const int32_t n_tokens_grammar = n_tokens_rewound + std::max(0, n_unprocessed);
+    if (!common_sampler_rewind_grammar(slot.ctx_sampling, n_tokens_grammar)) {
+        reset_failed_rewind();
+        return false;
+    }
     slot.rewind_count++;
-    slot.ctx_sampling->n_rewind += slot.token_buffer.size() - n_keep_buffer;
+    slot.rewind_count_total++;
+    slot.rewind_tokens_total += (uint64_t) n_tokens_grammar;
+    slot.ctx_sampling->n_rewind += n_tokens_grammar;
     LLAMA_LOG_DEBUG("%s[%d]: n_rewind = %d\n", __func__, __LINE__, slot.ctx_sampling->n_rewind);
     for (int32_t j = n_keep_buffer; j < slot.token_buffer.size(); ++j) {
         slot.ctx_sampling->rewinded_text.append(slot.token_buffer[j].text_to_send);
@@ -5813,7 +5871,7 @@ bool server_context::rewind_context(server_slot& slot, int32_t ban_pos) {
     return true;
 }
 
-bool server_context::buffer_and_check_string_ban(server_slot & slot, completion_token_output & result) {
+bool server_context::buffer_and_check_string_ban(server_slot & slot, completion_token_output & result, int32_t n_unprocessed) {
     slot.token_buffer.push_back(result);
 
     bool next_token = has_next_token(result, slot);
@@ -5832,7 +5890,12 @@ bool server_context::buffer_and_check_string_ban(server_slot & slot, completion_
 
     bool allow_rewind = true;
     if (ban_pos >= 0) {
-        if (slot.rewind_count_max == -1) {
+        // hard budget
+        if (slot.rewind_count_total >= MAX_BAN_REWINDS_HARD ||
+                slot.rewind_tokens_total >= MAX_BAN_REWIND_TOKENS_HARD) {
+            allow_rewind = false;
+        }
+        else if (slot.rewind_count_max == -1) {
             // Automatic / Heuristic logic
             // Account for strings + regex + regex_ci
             size_t total_bans = slot.ban_phrases.size() + slot.ban_regex.size() + slot.ban_regex_ci.size();
@@ -5849,10 +5912,10 @@ bool server_context::buffer_and_check_string_ban(server_slot & slot, completion_
                 allow_rewind = false;
             }
         }
-        // If slot.rewind_count_max == 0, allow_rewind remains true (Infinite)
+        // 0 still obeys the hard budget
     }
     if (ban_pos >= 0 && allow_rewind) {
-        if (!rewind_context(slot, ban_pos)) {
+        if (!rewind_context(slot, ban_pos, n_unprocessed)) {
             send_error(slot, "request-time ban rewind failed, request aborted", ERROR_TYPE_SERVER);
             slot.cache_tokens.clear();
             slot.n_past = 0;
@@ -5866,6 +5929,8 @@ bool server_context::buffer_and_check_string_ban(server_slot & slot, completion_
             slot.positional_bans.clear();
             slot.n_buffer = 0;
             slot.rewind_count = 0;
+            slot.rewind_count_total = 0;
+            slot.rewind_tokens_total = 0;
             slot.rewind_status = false;
             if (slot.ctx_sampling != nullptr) {
                 slot.ctx_sampling->n_rewind = 0;

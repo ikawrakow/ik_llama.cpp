@@ -262,6 +262,9 @@ struct common_sampler {
 
     int32_t     n_rewind;
     std::string rewinded_text;
+    // grammar replay history and per-token applied flags (for ban rewinds)
+    std::vector<llama_token> grammar_history;
+    std::vector<uint8_t> generated_grammar_applied;
 
     std::string_view generated_text;
     std::string      playing_text;      // token_buffer + draft
@@ -322,6 +325,9 @@ void llama_sampling_set_rng_seed(struct common_sampler * ctx, uint32_t seed);
 
 // Copy the sampler context
 void common_sampler_clone(common_sampler * src, common_sampler * dst);
+
+// Restore grammar state after removing the last n generated tokens.
+bool common_sampler_rewind_grammar(struct common_sampler * ctx, int n);
 
 // Get the last sampled token
 llama_token llama_sampling_last(common_sampler * ctx);

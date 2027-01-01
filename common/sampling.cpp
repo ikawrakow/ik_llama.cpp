@@ -126,6 +126,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, co
         try {
             for (const auto & token : prefill_tokens) {
                 llama_grammar_accept_impl(*grmr, vocab, nullptr, token);
+                result->grammar_history.push_back(token);
                 LOG_DBG("%s: grammar accepted prefill token (%d)\n", __func__, token);
             }
         }
@@ -272,6 +273,8 @@ void common_sampler_clone(common_sampler * src, common_sampler * dst) {
         dst->grammar_str = src->grammar_str;
         dst->grammar = llama_grammar_copy(src->grammar);
     }
+    dst->grammar_history = src->grammar_history;
+    dst->generated_grammar_applied = src->generated_grammar_applied;
 
     dst->prev = src->prev;
     if (dst->smpl) {
@@ -988,8 +991,12 @@ void common_sampler_accept(
         common_reasoning_budget_accept(ctx_sampling->rbudget, token);
     }
 
-    if (ctx_sampling->grammar && accept_grammar) {
-        llama_grammar_accept_token(ctx_sampling->grammar, ctx_main, token);
+    if (ctx_sampling->grammar && is_generated) {
+        ctx_sampling->generated_grammar_applied.push_back(accept_grammar ? 1 : 0);
+        if (accept_grammar) {
+            llama_grammar_accept_impl(*ctx_sampling->grammar, llama_model_get_vocab(llama_get_model(ctx_main)), nullptr, token);
+            ctx_sampling->grammar_history.push_back(token);
+        }
     }
     if (ctx_sampling->smpl) {
         llama_sampler_dry_accept(ctx_sampling->smpl, token);
@@ -1000,6 +1007,60 @@ void common_sampler_accept(
 
         common_expiring_logit_bias_accept(ctx_sampling, ctx_main);
     }
+}
+
+bool common_sampler_rewind_grammar(struct common_sampler * ctx, int n_rewind) {
+    if (ctx == nullptr || ctx->grammar == nullptr || n_rewind <= 0) {
+        return true;
+    }
+    size_t n_remove = std::min(ctx->generated_grammar_applied.size(), (size_t) n_rewind);
+    size_t n_grammar_remove = 0;
+    for (size_t i = 0; i < n_remove; ++i) {
+        n_grammar_remove += ctx->generated_grammar_applied[ctx->generated_grammar_applied.size() - 1 - i];
+    }
+    if (n_grammar_remove == 0) {
+        ctx->generated_grammar_applied.resize(ctx->generated_grammar_applied.size() - n_remove);
+        return true;
+    }
+    if (n_grammar_remove > ctx->grammar_history.size() || ctx->grammar_str.empty()) {
+        return false;
+    }
+
+    llama_grammar * old = ctx->grammar;
+    const llama_vocab * vocab = old->vocab;
+    const bool lazy = old->lazy;
+    std::vector<std::string> patterns;
+    patterns.reserve(old->trigger_patterns.size());
+    for (const auto & p : old->trigger_patterns) {
+        patterns.push_back(p.pattern);
+    }
+    const std::vector<llama_token> trigger_tokens = old->trigger_tokens;
+    std::vector<const char *> pattern_ptrs;
+    pattern_ptrs.reserve(patterns.size());
+    for (const auto & p : patterns) {
+        pattern_ptrs.push_back(p.c_str());
+    }
+
+    llama_grammar * grammar_new = llama_grammar_init_impl(vocab, ctx->grammar_str.c_str(), ctx->grammar_root.c_str(), lazy,
+            pattern_ptrs.data(), pattern_ptrs.size(), trigger_tokens.data(), trigger_tokens.size());
+    if (grammar_new == nullptr) {
+        return false;
+    }
+    const size_t n_history = ctx->grammar_history.size() - n_grammar_remove;
+    try {
+        for (size_t i = 0; i < n_history; ++i) {
+            llama_grammar_accept_impl(*grammar_new, vocab, nullptr, ctx->grammar_history[i]);
+        }
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: failed to replay grammar after rewind: %s\n", __func__, e.what());
+        llama_grammar_free_impl(grammar_new);
+        return false;
+    }
+    llama_grammar_free_impl(old);
+    ctx->grammar = grammar_new;
+    ctx->grammar_history.resize(n_history);
+    ctx->generated_grammar_applied.resize(ctx->generated_grammar_applied.size() - n_remove);
+    return true;
 }
 
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {

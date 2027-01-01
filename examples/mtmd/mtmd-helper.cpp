@@ -416,6 +416,8 @@ static bool is_audio_file(const char * buf, size_t len) {
 
 // returns true if the buffer is a valid audio file
 static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int target_sampler_rate, std::vector<float> & pcmf32_mono) {
+    // max 30 min at 16 kHz
+    constexpr uint64_t MAX_DECODED_FRAMES = 30ull * 60ull * 16000ull;
     ma_result result;
     const int channels = 1;
     ma_decoder_config decoder_config = ma_decoder_config_init(ma_format_f32, channels, target_sampler_rate);
@@ -433,10 +435,21 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
         ma_decoder_uninit(&decoder);
         return false;
     }
+    if (frame_count == 0 || frame_count > MAX_DECODED_FRAMES || frame_count > SIZE_MAX / sizeof(float)) {
+        LOG_ERR("Audio decoding failed: invalid or oversized frame count\n");
+        ma_decoder_uninit(&decoder);
+        return false;
+    }
 
-    pcmf32_mono.resize(frame_count);
+    try {
+        pcmf32_mono.resize((size_t) frame_count);
+    } catch (const std::bad_alloc &) {
+        LOG_ERR("Audio decoding failed: out of memory\n");
+        ma_decoder_uninit(&decoder);
+        return false;
+    }
     result = ma_decoder_read_pcm_frames(&decoder, pcmf32_mono.data(), frame_count, &frames_read);
-    if (result != MA_SUCCESS) {
+    if (result != MA_SUCCESS || frames_read != frame_count) {
         ma_decoder_uninit(&decoder);
         return false;
     }
@@ -468,7 +481,12 @@ mtmd_bitmap * mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, const unsigne
             LOG_ERR("Unable to read WAV audio file from buffer\n");
             return nullptr;
         }
-        return mtmd_bitmap_init_from_audio(pcmf32.size(), pcmf32.data());
+        try {
+            return mtmd_bitmap_init_from_audio(pcmf32.size(), pcmf32.data());
+        } catch (const std::bad_alloc &) {
+            LOG_ERR("Out of memory while creating audio bitmap\n");
+            return nullptr;
+        }
     }
 
     // otherwise, we assume it's an image

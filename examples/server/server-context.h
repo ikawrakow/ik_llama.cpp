@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <map>
 #include <memory>
+#include <regex>
 #include <vector>
 
 
@@ -98,11 +99,15 @@ struct server_slot {
     size_t n_buffer = 0;
     int32_t rewind_count = 0;
     int32_t rewind_count_max = -1;
+    uint64_t rewind_count_total = 0;
+    uint64_t rewind_tokens_total = 0;
     bool rewind_status = false;
     std::unordered_map<llama_token, float> logit_bias;
     std::vector<std::string> ban_phrases;
     std::vector<std::string> ban_regex;
     std::vector<std::string> ban_regex_ci;
+    std::vector<std::regex> ban_regex_compiled;
+    std::vector<std::regex> ban_regex_ci_compiled;
     completion_token_outputs token_buffer;
     float ban_phrases_bias = 0;
     int32_t banned_n = 1;
@@ -424,9 +429,9 @@ struct server_context {
 
     void send_token_results(completion_token_outputs& results, server_slot& slot, int32_t n = 0);
 
-    bool rewind_context(server_slot& slot, int32_t ban_pos);
+    bool rewind_context(server_slot& slot, int32_t ban_pos, int32_t n_unprocessed = 0);
 
-    bool buffer_and_check_string_ban(server_slot& slot, completion_token_output& result);
+    bool buffer_and_check_string_ban(server_slot& slot, completion_token_output& result, int32_t n_unprocessed = 0);
 
     void update_allowlist_state(server_slot& slot);
 
