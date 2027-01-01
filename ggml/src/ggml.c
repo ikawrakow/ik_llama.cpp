@@ -1743,7 +1743,11 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = 1,
         .type_size                = sizeof(ggml_half),
         .is_quantized             = false,
+#ifdef __ARM_NEON
+        .vec_dot_type             = GGML_TYPE_F16,
+#else
         .vec_dot_type             = GGML_TYPE_F32,
+#endif
         .nrows                    = 1,
         .row_meta_size            = 0,
     },

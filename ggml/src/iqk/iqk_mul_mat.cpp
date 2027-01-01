@@ -1279,6 +1279,7 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& m, int /*Ny*/) {
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_F32:
+        case GGML_TYPE_F16_R8:
             return iqk_set_kernels_float(ne00, typeA, typeB, m.funcs);
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
