@@ -58,6 +58,26 @@ typedef int sockfd_t;
 // macro for nicer error messages on server crash
 #define RPC_STATUS_ASSERT(x) if (!(x)) GGML_ABORT("Remote RPC server crashed or returned malformed response")
 
+// Maximum size of a single RPC frame.
+static constexpr uint64_t RPC_MAX_FRAME_SIZE = 4ull << 30;
+
+static bool rpc_op_allowed(enum ggml_op op) {
+    switch (op) {
+        // these ops carry host function pointers in op_params
+        case GGML_OP_MAP_UNARY:
+        case GGML_OP_MAP_BINARY:
+        case GGML_OP_MAP_CUSTOM1_F32:
+        case GGML_OP_MAP_CUSTOM2_F32:
+        case GGML_OP_MAP_CUSTOM3_F32:
+        case GGML_OP_MAP_CUSTOM1:
+        case GGML_OP_MAP_CUSTOM2:
+        case GGML_OP_MAP_CUSTOM3:
+            return false;
+        default:
+            return op >= 0 && op < GGML_OP_COUNT;
+    }
+}
+
 // ggml_tensor is serialized into rpc_tensor
 #pragma pack(push, 1)
 struct rpc_tensor {
@@ -295,14 +315,18 @@ static bool recv_msg(socket_ptr sock, std::vector<uint8_t>& input) {
     if (!sock->recv_data(&size, sizeof(size))) {
         return false;
     }
-    try {
-        input.resize(size);
-    }
-    catch (const std::bad_alloc& e) {
-        fprintf(stderr, "Failed to allocate input buffer of size %" PRIu64 "\n", size);
+    if (size > RPC_MAX_FRAME_SIZE || size > SIZE_MAX) {
+        fprintf(stderr, "RPC frame size %" PRIu64 " exceeds limit %" PRIu64 "\n", size, (uint64_t) RPC_MAX_FRAME_SIZE);
         return false;
     }
-    return sock->recv_data(input.data(), size);
+    try {
+        input.resize((size_t) size);
+    }
+    catch (const std::exception& e) {
+        fprintf(stderr, "Failed to allocate input buffer of size %" PRIu64 ": %s\n", size, e.what());
+        return false;
+    }
+    return size == 0 || sock->recv_data(input.data(), (size_t) size);
 }
 
 static bool parse_endpoint(const std::string & endpoint, std::string & host, int & port) {
@@ -1308,8 +1332,7 @@ public:
 private:
     bool get_cached_file(uint64_t hash, std::vector<uint8_t>& data);
     ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
-    ggml_tensor * create_node(uint64_t id,
-                              struct ggml_context * ctx,
+    bool create_graph_tensors(struct ggml_context * ctx,
                               const std::unordered_map<uint64_t, const rpc_tensor*> & tensor_ptrs,
                               std::unordered_map<uint64_t, struct ggml_tensor*> & tensor_map);
 
@@ -1341,17 +1364,23 @@ bool rpc_server::get_alloc_size(const rpc_msg_get_alloc_size_req& request, rpc_m
     };
 
     ggml_context_ptr ctx_ptr{ ggml_init(params) };
-    GGML_ASSERT(ctx_ptr != nullptr);
+    if (ctx_ptr == nullptr) {
+        return false;
+    }
     ggml_context * ctx = ctx_ptr.get();
 
     ggml_tensor * tensor = deserialize_tensor(ctx, &request.tensor);
     if (tensor == nullptr) {
-        GGML_ABORT("Null tensor pointer passed to server get_alloc_size function.\n");
+        GGML_LOG_ERROR("[%s] invalid tensor passed to get_alloc_size\n", __func__);
         return false;
     }
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (request.srcs[i].id != 0) {
             tensor->src[i] = deserialize_tensor(ctx, &request.srcs[i]);
+            if (tensor->src[i] == nullptr) {
+                GGML_LOG_ERROR("[%s] invalid source tensor passed to get_alloc_size\n", __func__);
+                return false;
+            }
         }
     }
 
@@ -1419,7 +1448,7 @@ bool rpc_server::buffer_get_base(const rpc_msg_buffer_get_base_req& request, rpc
     LOG_DBG("[%s] remote_ptr: %" PRIx64 "\n", __func__, request.remote_ptr);
     ggml_backend_buffer_t buffer = reinterpret_cast<ggml_backend_buffer_t>(request.remote_ptr);
     if (buffers.find(buffer) == buffers.end()) {
-        GGML_ABORT("[%s] buffer not found\n", __func__);
+        GGML_LOG_ERROR("[%s] buffer not found\n", __func__);
         return false;
     }
     void* base = ggml_backend_buffer_get_base(buffer);
@@ -1431,7 +1460,7 @@ bool rpc_server::free_buffer(const rpc_msg_free_buffer_req& request) {
     LOG_DBG("[%s] remote_ptr: %" PRIx64 "\n", __func__, request.remote_ptr);
     ggml_backend_buffer_t buffer = reinterpret_cast<ggml_backend_buffer_t>(request.remote_ptr);
     if (buffers.find(buffer) == buffers.end()) {
-        GGML_ABORT("[%s] buffer not found\n", __func__);
+        GGML_LOG_ERROR("[%s] buffer not found\n", __func__);
         return false;
     }
     // Discard all cached graphs to avoid use-after-free in graph_recompute,
@@ -1448,7 +1477,7 @@ bool rpc_server::buffer_clear(const rpc_msg_buffer_clear_req& request) {
     LOG_DBG("[%s] remote_ptr: %" PRIx64 ", value: %u\n", __func__, request.remote_ptr, request.value);
     ggml_backend_buffer_t buffer = reinterpret_cast<ggml_backend_buffer_t>(request.remote_ptr);
     if (buffers.find(buffer) == buffers.end()) {
-        GGML_ABORT("[%s] buffer not found\n", __func__);
+        GGML_LOG_ERROR("[%s] buffer not found\n", __func__);
         return false;
     }
     ggml_backend_buffer_clear(buffer, request.value);
@@ -1478,7 +1507,9 @@ bool rpc_server::memset_tensor(const rpc_msg_memset_tensor_req & request) {
             /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx_ptr{ ggml_init(params) };
-    GGML_ASSERT(ctx_ptr != nullptr);
+    if (ctx_ptr == nullptr) {
+        return false;
+    }
     ggml_context * ctx = ctx_ptr.get();
     ggml_tensor * tensor = deserialize_tensor(ctx, &request.tensor);
     if (tensor == nullptr || tensor->buffer == nullptr) {
@@ -1518,42 +1549,99 @@ bool rpc_server::memset_tensor(const rpc_msg_memset_tensor_req & request) {
 }
 
 ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor) {
-    // Validate tensor type before using it
     if (tensor->type >= GGML_TYPE_COUNT) {
         LOG_DBG("[%s] invalid tensor type received: %u\n", __func__, tensor->type);
         return nullptr;
     }
 
-    // Fix: Prevent division by zero if blck_size is 0 (e.g., deprecated types)
-    if (ggml_blck_size((enum ggml_type)tensor->type) == 0) {
-        GGML_LOG_ERROR("[%s] invalid tensor type received (blck_size is 0): %u\n", __func__, tensor->type);
+    const int64_t blck = ggml_blck_size((enum ggml_type)tensor->type);
+    const ggml_type_traits_t traits = ggml_internal_get_type_traits((enum ggml_type) tensor->type);
+    if (blck <= 0 || traits.type_size == 0) {
+        GGML_LOG_ERROR("[%s] invalid tensor type received (blck_size is %" PRId64 "): %u\n", __func__, blck, tensor->type);
+        return nullptr;
+    }
+    if (!rpc_op_allowed((enum ggml_op) tensor->op)) {
+        GGML_LOG_ERROR("[%s] disallowed tensor operator: %u\n", __func__, tensor->op);
+        return nullptr;
+    }
+
+    uint64_t n_elems = 1;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (tensor->ne[i] == 0 || tensor->ne[i] > (uint64_t) INT32_MAX) {
+            GGML_LOG_ERROR("[%s] invalid tensor dimension %d: %" PRIu64 "\n", __func__, i, tensor->ne[i]);
+            return nullptr;
+        }
+        if (tensor->ne[i] > UINT64_MAX / n_elems) {
+            GGML_LOG_ERROR("[%s] tensor element count overflow\n", __func__);
+            return nullptr;
+        }
+        n_elems *= tensor->ne[i];
+    }
+    if (tensor->ne[0] % (uint64_t) blck != 0) {
+        GGML_LOG_ERROR("[%s] tensor row length is not a multiple of block size\n", __func__);
         return nullptr;
     }
 
     ggml_tensor * result = ggml_new_tensor_4d(ctx, (ggml_type) tensor->type,
-        tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3]);
+        (int64_t) tensor->ne[0], (int64_t) tensor->ne[1], (int64_t) tensor->ne[2], (int64_t) tensor->ne[3]);
 
-    // ggml_new_tensor_4d might fail if dimensions are invalid, although less likely to crash than invalid type
     if (result == nullptr) {
         GGML_LOG_ERROR("[%s] ggml_new_tensor_4d failed for type %u\n", __func__, tensor->type);
         return nullptr;
     }
 
     for (uint32_t i = 0; i < GGML_MAX_DIMS; i++) {
-        result->nb[i] = tensor->nb[i];
-    }
-    result->buffer = reinterpret_cast<ggml_backend_buffer_t>(tensor->buffer);
-    if (result->buffer && buffers.find(result->buffer) == buffers.end()) {
-        result->buffer = nullptr;
+        if (tensor->nb[i] > SIZE_MAX || (tensor->ne[i] > 1 && tensor->nb[i] == 0)) {
+            GGML_LOG_ERROR("[%s] invalid tensor stride\n", __func__);
+            return nullptr;
+        }
+        result->nb[i] = (size_t) tensor->nb[i];
     }
 
-    if (result->buffer) {
-        // require that the tensor data does not go beyond the buffer end
-        uint64_t tensor_size = (uint64_t) ggml_nbytes(result);
-        uint64_t buffer_start = (uint64_t) ggml_backend_buffer_get_base(result->buffer);
-        uint64_t buffer_size = (uint64_t) ggml_backend_buffer_get_size(result->buffer);
-        GGML_ASSERT(tensor->data + tensor_size >= tensor->data); // check for overflow
-        GGML_ASSERT(tensor->data >= buffer_start && tensor->data + tensor_size <= buffer_start + buffer_size);
+    // compute ggml_nbytes() without overflow
+    uint64_t span = 0;
+    const int first_dim = blck == 1 ? 0 : 1;
+    for (int i = first_dim; i < GGML_MAX_DIMS; ++i) {
+        const uint64_t n = tensor->ne[i] - 1;
+        if (n != 0 && result->nb[i] > (SIZE_MAX - span) / n) {
+            GGML_LOG_ERROR("[%s] tensor stride span overflow\n", __func__);
+            return nullptr;
+        }
+        span += n * result->nb[i];
+    }
+    uint64_t base_size;
+    if (blck == 1) {
+        if (traits.type_size > SIZE_MAX - (size_t) traits.row_meta_size) {
+            GGML_LOG_ERROR("[%s] tensor byte size overflow\n", __func__);
+            return nullptr;
+        }
+        base_size = traits.type_size + (size_t) traits.row_meta_size;
+    } else {
+        base_size = ggml_row_size((enum ggml_type) tensor->type, (int64_t) tensor->ne[0]);
+    }
+    if (base_size > SIZE_MAX - span) {
+        GGML_LOG_ERROR("[%s] tensor byte size overflow\n", __func__);
+        return nullptr;
+    }
+    const uint64_t tensor_size = base_size + span;
+
+    if (tensor->buffer != 0) {
+        result->buffer = reinterpret_cast<ggml_backend_buffer_t>(tensor->buffer);
+        if (buffers.find(result->buffer) == buffers.end()) {
+            GGML_LOG_ERROR("[%s] unknown buffer handle\n", __func__);
+            return nullptr;
+        }
+        const uint64_t buffer_start = (uint64_t) ggml_backend_buffer_get_base(result->buffer);
+        const uint64_t buffer_size = (uint64_t) ggml_backend_buffer_get_size(result->buffer);
+        if (tensor->data < buffer_start) {
+            GGML_LOG_ERROR("[%s] tensor data range is outside its backing buffer\n", __func__);
+            return nullptr;
+        }
+        const uint64_t data_offs = tensor->data - buffer_start;
+        if (data_offs > buffer_size || tensor_size > buffer_size - data_offs) {
+            GGML_LOG_ERROR("[%s] tensor data range is outside its backing buffer\n", __func__);
+            return nullptr;
+        }
     }
 
     result->op = (ggml_op) tensor->op;
@@ -1586,7 +1674,9 @@ bool rpc_server::set_tensor(const std::vector<uint8_t> & input) {
             /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx_ptr{ ggml_init(params) };
-    GGML_ASSERT(ctx_ptr != nullptr);
+    if (ctx_ptr == nullptr) {
+        return false;
+    }
     ggml_context * ctx = ctx_ptr.get();
     ggml_tensor * tensor = deserialize_tensor(ctx, in_tensor);
     if (tensor == nullptr || tensor->buffer == nullptr) {
@@ -1595,16 +1685,11 @@ bool rpc_server::set_tensor(const std::vector<uint8_t> & input) {
     }
     LOG_DBG("[%s] buffer: %p, data: %p, offset: %" PRIu64 ", size: %zu\n", __func__, (void *)tensor->buffer, tensor->data, offset, size);
 
-    // sanitize tensor->data
-    {
-        const size_t p0 = (size_t)ggml_backend_buffer_get_base(tensor->buffer);
-        const size_t p1 = p0 + ggml_backend_buffer_get_size(tensor->buffer);
-
-        if (in_tensor->data + offset < p0 || in_tensor->data + offset >= p1 || size >(p1 - in_tensor->data - offset)) {
-            GGML_LOG_ERROR("[%s] tensor data region (data=0x%" PRIx64 ", offset=%" PRIu64 ", size=%zu) out of buffer bounds [0x%zx, 0x%zx)\n",
-                __func__, in_tensor->data, offset, size, p0, p1);
-            return false;
-        }
+    const uint64_t tensor_size = ggml_nbytes(tensor);
+    if (offset > tensor_size || size > tensor_size - offset) {
+        GGML_LOG_ERROR("[%s] tensor data region (offset=%" PRIu64 ", size=%zu) out of tensor bounds [0, %" PRIu64 ")\n",
+            __func__, offset, size, tensor_size);
+        return false;
     }
 
     const void * data = input.data() + header_size;
@@ -1656,7 +1741,9 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req& request, rpc
             /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx_ptr{ ggml_init(params) };
-    GGML_ASSERT(ctx_ptr != nullptr);
+    if (ctx_ptr == nullptr) {
+        return false;
+    }
     ggml_context* ctx = ctx_ptr.get();
     ggml_tensor* tensor = deserialize_tensor(ctx, &request.tensor);
     if (tensor == nullptr || tensor->buffer == nullptr) {
@@ -1666,18 +1753,11 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req& request, rpc
     LOG_DBG("[%s] buffer: %p, data: %p, offset: %" PRIu64 ", size: %zu, hash: %" PRIx64 "\n",
         __func__, (void*)tensor->buffer, tensor->data, request.offset, size, request.hash);
 
-    // sanitize tensor->data
-    {
-        const size_t p0 = (size_t)ggml_backend_buffer_get_base(tensor->buffer);
-        const size_t p1 = p0 + ggml_backend_buffer_get_size(tensor->buffer);
-
-        if (request.tensor.data + request.offset < p0
-            || request.tensor.data + request.offset >= p1
-            || size >(p1 - request.tensor.data - request.offset)) {
-            GGML_LOG_ERROR("[%s] tensor data region (data=0x%" PRIx64 ", offset=%" PRIu64 ", size=%zu, hash=0x%" PRIx64 ") out of buffer bounds [0x%zx, 0x%zx)\n",
-                __func__, request.tensor.data, request.offset, size, request.hash, p0, p1);
-            return false;
-        }
+    const uint64_t tensor_size = ggml_nbytes(tensor);
+    if (request.offset > tensor_size || size > tensor_size - request.offset) {
+        GGML_LOG_ERROR("[%s] tensor data region (offset=%" PRIu64 ", size=%zu, hash=0x%" PRIx64 ") out of tensor bounds [0, %" PRIu64 ")\n",
+            __func__, request.offset, size, request.hash, tensor_size);
+        return false;
     }
     ggml_backend_tensor_set(tensor, cached_file.data(), request.offset, size);
     response.result = 1;
@@ -1692,7 +1772,9 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req& request) {
     };
 
     ggml_context_ptr ctx_ptr{ ggml_init(params) };
-    GGML_ASSERT(ctx_ptr != nullptr);
+    if (ctx_ptr == nullptr) {
+        return false;
+    }
     ggml_context* ctx = ctx_ptr.get();
     ggml_tensor* tensor = deserialize_tensor(ctx, &request.tensor);
     if (tensor == nullptr) {
@@ -1726,27 +1808,22 @@ bool rpc_server::get_tensor(const rpc_msg_get_tensor_req& request, std::vector<u
             /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx_ptr{ ggml_init(params) };
-    GGML_ASSERT(ctx_ptr != nullptr);
+    if (ctx_ptr == nullptr) {
+        return false;
+    }
     ggml_context* ctx = ctx_ptr.get();
     ggml_tensor* tensor = deserialize_tensor(ctx, &request.tensor);
     if (tensor == nullptr || tensor->buffer == nullptr) {
-        GGML_ABORT("[%s] error deserializing tensor\n", __func__);
+        GGML_LOG_ERROR("[%s] error deserializing tensor\n", __func__);
         return false;
     }
     LOG_DBG("[%s] buffer: %p, data: %p, offset: %" PRIu64 ", size: %" PRIu64 "\n", __func__, (void*)tensor->buffer, tensor->data, request.offset, request.size);
 
-    // sanitize tensor->data
-    {
-        const size_t p0 = (size_t)ggml_backend_buffer_get_base(tensor->buffer);
-        const size_t p1 = p0 + ggml_backend_buffer_get_size(tensor->buffer);
-
-        if (request.tensor.data + request.offset < p0 ||
-            request.tensor.data + request.offset >= p1 ||
-            request.size > (p1 - request.tensor.data - request.offset)) {
-                LOG_DBG("[%s] requested tensor region (data=0x%" PRIx64 ", offset=%" PRIu64 ", size=%" PRIu64 ") out of buffer bounds [0x%zx, 0x%zx)\n",
-                               __func__, request.tensor.data, request.offset, request.size, p0, p1);
-                return false;
-        }
+    const uint64_t tensor_size = ggml_nbytes(tensor);
+    if (request.offset > tensor_size || request.size > tensor_size - request.offset) {
+        GGML_LOG_ERROR("[%s] requested tensor region (offset=%" PRIu64 ", size=%" PRIu64 ") out of tensor bounds [0, %" PRIu64 ")\n",
+            __func__, request.offset, request.size, tensor_size);
+        return false;
     }
 
     response.resize(request.size, 0);
@@ -1760,12 +1837,14 @@ bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req& request, rpc_msg_cop
             /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx_ptr{ ggml_init(params) };
-    GGML_ASSERT(ctx_ptr != nullptr);
+    if (ctx_ptr == nullptr) {
+        return false;
+    }
     ggml_context* ctx = ctx_ptr.get();
     ggml_tensor* src = deserialize_tensor(ctx, &request.src);
     ggml_tensor* dst = deserialize_tensor(ctx, &request.dst);
     if(src == nullptr || dst == nullptr || src->buffer == nullptr || dst->buffer == nullptr) {
-        GGML_ABORT("[%s] error deserializing tensors\n", __func__);
+        GGML_LOG_ERROR("[%s] error deserializing tensors\n", __func__);
         return false;
     }
 
@@ -1774,7 +1853,8 @@ bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req& request, rpc_msg_cop
     uint64_t dst_base = (uint64_t)ggml_backend_buffer_get_base(dst->buffer);
     uint64_t dst_buf_sz = (uint64_t)ggml_backend_buffer_get_size(dst->buffer);
 
-    if (dst_data + src_size > dst_base + dst_buf_sz) {
+    if (src_size != (uint64_t)ggml_nbytes(dst) || dst_data < dst_base ||
+            dst_data - dst_base > dst_buf_sz || src_size > dst_buf_sz - (dst_data - dst_base)) {
         LOG_DBG("[%s] out-of-bounds write in rpc_server::copy_tensor:\n"
             "    write range : [0x%" PRIx64 ", 0x%" PRIx64 "]\n"
             "    buffer base: [0x%" PRIx64 ", 0x%" PRIx64 "]\n",
@@ -1793,66 +1873,128 @@ bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req& request, rpc_msg_cop
     return true;
 }
 
-ggml_tensor* rpc_server::create_node(uint64_t id,
-    struct ggml_context* ctx,
-    const std::unordered_map<uint64_t, const rpc_tensor*>& tensor_ptrs,
-    std::unordered_map<uint64_t, struct ggml_tensor*>& tensor_map) {
-    if (tensor_map.find(id) != tensor_map.end()) {
-        return tensor_map[id];
+bool rpc_server::create_graph_tensors(
+    struct ggml_context * ctx,
+    const std::unordered_map<uint64_t, const rpc_tensor*> & tensor_ptrs,
+    std::unordered_map<uint64_t, struct ggml_tensor*> & tensor_map) {
+    tensor_map.reserve(tensor_ptrs.size());
+    for (const auto & [id, tensor] : tensor_ptrs) {
+        ggml_tensor * result = deserialize_tensor(ctx, tensor);
+        if (result == nullptr) {
+            return false;
+        }
+        if (result->buffer == nullptr && result->data != nullptr) {
+            GGML_LOG_ERROR("[%s] invalid data ptr\n", __func__);
+            return false;
+        }
+        if (tensor->view_offs > (uint64_t) SIZE_MAX) {
+            GGML_LOG_ERROR("[%s] invalid view offset\n", __func__);
+            return false;
+        }
+        result->view_offs = (size_t) tensor->view_offs;
+        tensor_map.emplace(id, result);
     }
-    // Safely find the tensor pointer
-    auto it_ptr = tensor_ptrs.find(id);
-    if (it_ptr == tensor_ptrs.end()) {
-        return nullptr;
-    }
-    const rpc_tensor * tensor = it_ptr->second;
 
-    struct ggml_tensor * result = deserialize_tensor(ctx, tensor);
-    if (result == nullptr) {
-        return nullptr;
-    }
-    if (result->buffer == nullptr && result->data != nullptr) {
-        GGML_LOG_ERROR("[%s] invalid data ptr", __func__);
-        return nullptr;
-    }
-    tensor_map[id] = result;
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        // Check if the source ID is 0 before calling create_node recursively
-        if (tensor->src[i] == 0) {
-            result->src[i] = nullptr;
-        } else {
-            result->src[i] = create_node(tensor->src[i], ctx, tensor_ptrs, tensor_map);
-            // If the recursive call failed for a non-zero ID, propagate the error
-            if (result->src[i] == nullptr) {
-                LOG_DBG("[%s] failed to create source node %d (src_id=%" PRIu64 ") for node id %" PRIu64 "\n",
-                               __func__, i, tensor->src[i], id);
-                // Must return nullptr to signal failure up the call stack
-                return nullptr;
+    for (const auto & [id, tensor] : tensor_ptrs) {
+        ggml_tensor * result = tensor_map[id];
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (tensor->src[i] == 0) {
+                continue;
+            }
+            if (tensor->src[i] == id) {
+                // ggml_cast is a CPY node whose src[1] is itself
+                if (tensor->op != GGML_OP_CPY || i != 1) {
+                    GGML_LOG_ERROR("[%s] tensor self-reference in src[%d]\n", __func__, i);
+                    return false;
+                }
+                result->src[i] = result;
+                continue;
+            }
+            auto it = tensor_map.find(tensor->src[i]);
+            if (it == tensor_map.end()) {
+                GGML_LOG_ERROR("[%s] missing source tensor\n", __func__);
+                return false;
+            }
+            result->src[i] = it->second;
+        }
+        if (tensor->view_src != 0) {
+            if (tensor->view_src == id) {
+                GGML_LOG_ERROR("[%s] tensor self-reference in view_src\n", __func__);
+                return false;
+            }
+            auto it = tensor_map.find(tensor->view_src);
+            if (it == tensor_map.end()) {
+                GGML_LOG_ERROR("[%s] missing view source tensor\n", __func__);
+                return false;
+            }
+            result->view_src = it->second;
+        }
+        if (result->view_src != nullptr) {
+            const uint64_t base_size = ggml_nbytes(result->view_src);
+            const uint64_t view_size = ggml_nbytes(result);
+            if (result->view_offs > base_size || view_size > base_size - result->view_offs) {
+                GGML_LOG_ERROR("[%s] tensor view exceeds its backing tensor\n", __func__);
+                return false;
             }
         }
     }
 
-    // Handle view_src similarly
-    if (tensor->view_src == 0) {
-        result->view_src = nullptr;
-    } else {
-        result->view_src = create_node(tensor->view_src, ctx, tensor_ptrs, tensor_map);
-        // If the recursive call failed for a non-zero ID, propagate the error
-        if (result->view_src == nullptr) {
-            LOG_DBG("[%s] failed to create view_src node (view_src_id=%" PRIu64 ") for node id %" PRIu64 "\n",
-                           __func__, tensor->view_src, id);
-            // Must return nullptr to signal failure up the call stack
-            return nullptr;
+    // reject cyclic tensor dependencies
+    std::unordered_map<uint64_t, uint8_t> state;
+    state.reserve(tensor_ptrs.size());
+    struct frame {
+        uint64_t id;
+        int next;
+    };
+    std::vector<frame> stack;
+    for (const auto & [start, tensor] : tensor_ptrs) {
+        if (state[start] != 0) {
+            continue;
+        }
+        state[start] = 1;
+        stack.push_back({start, 0});
+        while (!stack.empty()) {
+            frame & f = stack.back();
+            const rpc_tensor * t = tensor_ptrs.at(f.id);
+            bool pushed = false;
+            while (f.next < GGML_MAX_SRC + 1) {
+                const int idx = f.next++;
+                const uint64_t dep = idx < GGML_MAX_SRC ? t->src[idx] : t->view_src;
+                if (dep == 0) {
+                    continue;
+                }
+                if (dep == f.id) {
+                    if (t->op == GGML_OP_CPY && idx == 1) {
+                        continue;
+                    }
+                    GGML_LOG_ERROR("[%s] cyclic tensor dependency\n", __func__);
+                    return false;
+                }
+                if (state[dep] == 1) {
+                    GGML_LOG_ERROR("[%s] cyclic tensor dependency\n", __func__);
+                    return false;
+                }
+                if (state[dep] == 2) {
+                    continue;
+                }
+                state[dep] = 1;
+                stack.push_back({dep, 0});
+                pushed = true;
+                break;
+            }
+            if (!pushed && f.next >= GGML_MAX_SRC + 1) {
+                state[f.id] = 2;
+                stack.pop_back();
+            }
         }
     }
-    result->view_offs = tensor->view_offs;
-    return result;
+    return true;
 }
 
 bool rpc_server::graph_compute(const std::vector<uint8_t>& input) {
     // serialization format:
-    // | device (4 bytes) | n_nodes (4 bytes) | nodes (n_nodes * sizeof(uint64_t) | n_tensors (4 bytes) | tensors (n_tensors * sizeof(rpc_tensor)) |
-    if (input.size() < 2 * sizeof(uint32_t)) {
+    // | device (4 bytes) | n_nodes (4 bytes) | nodes (n_nodes * sizeof(uint64_t)) | n_tensors (4 bytes) | tensors (n_tensors * sizeof(rpc_tensor)) |
+    if (input.size() < 2 * sizeof(uint32_t) + sizeof(uint32_t)) {
         return false;
     }
     const uint8_t* src = input.data();
@@ -1865,60 +2007,85 @@ bool rpc_server::graph_compute(const std::vector<uint8_t>& input) {
     uint32_t n_nodes;
     memcpy(&n_nodes, src, sizeof(n_nodes));
     src += sizeof(n_nodes);
-    if (input.size() < 2 * sizeof(uint32_t) + n_nodes * sizeof(uint64_t) + sizeof(uint32_t)) {
+    if (n_nodes == 0 || n_nodes > (1u << 20)) {
         return false;
     }
-    const uint64_t* nodes = (const uint64_t*)src;
-    src += n_nodes * sizeof(uint64_t);
+    if ((size_t)(src - input.data()) + (size_t)n_nodes * sizeof(uint64_t) + sizeof(uint32_t) > input.size()) {
+        return false;
+    }
+    std::vector<uint64_t> nodes(n_nodes);
+    memcpy(nodes.data(), src, (size_t)n_nodes * sizeof(uint64_t));
+    src += (size_t)n_nodes * sizeof(uint64_t);
     uint32_t n_tensors;
     memcpy(&n_tensors, src, sizeof(n_tensors));
     src += sizeof(n_tensors);
-    if (input.size() < 2 * sizeof(uint32_t) + n_nodes * sizeof(uint64_t) + sizeof(uint32_t) + n_tensors * sizeof(rpc_tensor)) {
+    if (n_tensors == 0 || n_tensors > (1u << 20)) {
         return false;
     }
-    const rpc_tensor* tensors = (const rpc_tensor*)src;
+    if ((size_t)(src - input.data()) + (size_t)n_tensors * sizeof(rpc_tensor) != input.size()) {
+        return false;
+    }
+    std::vector<rpc_tensor> tensors(n_tensors);
+    memcpy(tensors.data(), src, (size_t)n_tensors * sizeof(rpc_tensor));
     LOG_DBG("[%s] device: %u, n_nodes: %u, n_tensors: %u\n", __func__, device, n_nodes, n_tensors);
 
-    size_t buf_size = ggml_tensor_overhead() * (n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
-    if (stored_graphs[device].buffer.size() < buf_size) {
-        stored_graphs[device].buffer.resize(buf_size);
+    const size_t buf_size = ggml_tensor_overhead() * ((size_t)n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
+    std::vector<uint8_t> new_buffer;
+    try {
+        new_buffer.resize(buf_size);
+    } catch (const std::exception& e) {
+        GGML_LOG_ERROR("[%s] failed to allocate graph buffer: %s\n", __func__, e.what());
+        return false;
     }
     struct ggml_init_params params = {
         /*.mem_size   =*/ buf_size,
-        /*.mem_buffer =*/ stored_graphs[device].buffer.data(),
+        /*.mem_buffer =*/ new_buffer.data(),
         /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx_ptr{ ggml_init(params) };
-    GGML_ASSERT(ctx_ptr != nullptr);
+    if (ctx_ptr == nullptr) {
+        return false;
+    }
     ggml_context* ctx = ctx_ptr.get();
     struct ggml_cgraph* graph = ggml_new_graph_custom(ctx, n_nodes, false);
+    if (graph == nullptr) {
+        return false;
+    }
     graph->n_nodes = n_nodes;
     std::unordered_map<uint64_t, const rpc_tensor*> tensor_ptrs;
     tensor_ptrs.reserve(n_tensors);
     for (uint32_t i = 0; i < n_tensors; i++) {
-        tensor_ptrs.emplace(tensors[i].id, &tensors[i]);
+        if (!tensor_ptrs.emplace(tensors[i].id, &tensors[i]).second) {
+            GGML_LOG_ERROR("[%s] duplicated tensor id %" PRIu64 "\n", __func__, tensors[i].id);
+            return false;
+        }
     }
     std::unordered_map<uint64_t, ggml_tensor*> tensor_map;
-    tensor_map.reserve(n_nodes);
+    if (!create_graph_tensors(ctx, tensor_ptrs, tensor_map)) {
+        return false;
+    }
     for (uint32_t i = 0; i < n_nodes; i++) {
-        int64_t id;
-        memcpy(&id, &nodes[i], sizeof(id));
-        graph->nodes[i] = create_node(id, ctx, tensor_ptrs, tensor_map);
-
-        // Check if create_node failed for a *non-zero* ID.
-        // If id was 0, create_node returning nullptr is expected.
-        // If id was non-zero and create_node returned nullptr, it indicates a deserialization error.
-        if (graph->nodes[i] == nullptr && id != 0) {
-            GGML_LOG_ERROR("[%s] failed to create graph node %d (id=%" PRId64 ")\n", __func__, i, id);
+        auto it = tensor_map.find(nodes[i]);
+        if (it == tensor_map.end() || it->second == nullptr) {
+            GGML_LOG_ERROR("[%s] failed to create graph node %d\n", __func__, i);
+            return false;
+        }
+        graph->nodes[i] = it->second;
+        if (!rpc_op_allowed(graph->nodes[i]->op)) {
+            GGML_LOG_ERROR("[%s] disallowed graph node operator: %d\n", __func__, (int) graph->nodes[i]->op);
             return false;
         }
     }
     ggml_status status = ggml_backend_graph_compute(backends[device], graph);
-    GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+    if (status != GGML_STATUS_SUCCESS) {
+        GGML_LOG_ERROR("[%s] graph compute failed: %s\n", __func__, ggml_status_to_string(status));
+        return false;
+    }
+    stored_graphs[device].graph = nullptr;
+    stored_graphs[device].buffer = std::move(new_buffer);
     stored_graphs[device].graph = graph;
     return true;
 }
-
 
 bool rpc_server::graph_recompute(const std::vector<uint8_t> & input) {
     if (input.size() < 2 * sizeof(uint32_t)) {
@@ -1938,39 +2105,87 @@ bool rpc_server::graph_recompute(const std::vector<uint8_t> & input) {
     uint32_t n_view_offs;
     memcpy(&n_view_offs, src, sizeof(n_view_offs));
     src += sizeof(n_view_offs);
-
-    int n_nodes = graph->n_nodes;
-    uint32_t idx = 0;
+    const size_t remaining = input.size() - (size_t)(src - input.data());
+    if (n_view_offs > remaining / sizeof(size_t) ||
+            (size_t) n_view_offs * sizeof(size_t) != remaining) {
+        return false;
+    }
+    const int n_nodes = graph->n_nodes;
+    if (n_view_offs > (uint32_t) n_nodes) {
+        return false;
+    }
+    std::vector<std::pair<ggml_tensor *, size_t>> updates;
+    updates.reserve(n_view_offs);
     for (int i = 0; i < n_nodes; i++) {
         auto node = graph->nodes[i];
+        if (node == nullptr) {
+            continue;
+        }
         if (node->op == GGML_OP_CPY) {
+            if (updates.size() >= n_view_offs) {
+                return false;
+            }
             size_t view_offs;
             memcpy(&view_offs, src, sizeof(view_offs));
             src += sizeof(view_offs);
-            if (view_offs != node->view_offs) {
-                node->view_offs = view_offs;
-                node->src[1]->data = (char *)node->view_src->data + view_offs;
-                node->data = node->src[1]->data;
+            if (node->view_src == nullptr) {
+                // ggml_cast has no backing view
+                if (view_offs != 0 || node->view_offs != 0) {
+                    return false;
+                }
+                updates.emplace_back(node, 0);
+                continue;
             }
-            /*
-            auto offset = (ptrdiff_t)view_offs - (ptrdiff_t)node->view_offs;
-            if (offset != 0) {
-                node->view_offs = view_offs;
-                node->src[1]->data = (char *)node->src[1]->data + offset;
-                node->data = node->src[1]->data;
-            }*/
-            idx++;
-            if (idx >= n_view_offs) {
-                break;
+            if (node->src[1] == nullptr || node->src[1] == node) {
+                return false;
             }
+            if (node->src[1] != node->view_src && node->src[1]->view_src != node->view_src) {
+                return false;
+            }
+            if (node->src[1]->buffer != nullptr && node->src[1]->buffer != node->view_src->buffer) {
+                return false;
+            }
+            if (node->view_src->buffer == nullptr || node->view_src->data == nullptr) {
+                return false;
+            }
+            const uint64_t node_size = (uint64_t) ggml_nbytes(node->src[1]);
+            const uint64_t backing_size = (uint64_t) ggml_nbytes(node->view_src);
+            if (node_size != (uint64_t) ggml_nbytes(node) ||
+                    view_offs > backing_size || node_size > backing_size - view_offs) {
+                return false;
+            }
+            const uint64_t view_base = (uint64_t) node->view_src->data;
+            if (view_offs > UINT64_MAX - view_base) {
+                return false;
+            }
+            const uint64_t new_addr = view_base + view_offs;
+            const uint64_t buffer_start = (uint64_t) ggml_backend_buffer_get_base(node->view_src->buffer);
+            const uint64_t buffer_size = (uint64_t) ggml_backend_buffer_get_size(node->view_src->buffer);
+            if (new_addr < buffer_start || new_addr - buffer_start > buffer_size ||
+                    node_size > buffer_size - (new_addr - buffer_start)) {
+                return false;
+            }
+            updates.emplace_back(node, view_offs);
+        }
+    }
+    if (updates.size() != n_view_offs) {
+        return false;
+    }
+    for (auto & [node, view_offs] : updates) {
+        if (view_offs != node->view_offs) {
+            node->view_offs = view_offs;
+            node->src[1]->data = (char *)node->view_src->data + view_offs;
+            node->data = node->src[1]->data;
         }
     }
     LOG_DBG("[%s] device: %u\n", __func__, device);
     ggml_status status = ggml_backend_graph_compute(backends[device], graph);
-    GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+    if (status != GGML_STATUS_SUCCESS) {
+        GGML_LOG_ERROR("[%s] graph compute failed: %s\n", __func__, ggml_status_to_string(status));
+        return false;
+    }
     return true;
 }
-
 
 rpc_server::~rpc_server() {
     for (auto buffer : buffers) {
@@ -1997,6 +2212,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t>& backends, const 
     if (!send_msg(sock, &response, sizeof(response))) {
         return;
     }
+    try {
     while (true) {
         if (!sock->recv_data(&cmd, 1)) {
             break;
@@ -2042,7 +2258,9 @@ static void rpc_serve_client(const std::vector<ggml_backend_t>& backends, const 
                 return;
             }
             rpc_msg_get_alloc_size_rsp response;
-            server.get_alloc_size(request, response);
+            if (!server.get_alloc_size(request, response)) {
+                return;
+            }
             if (!send_msg(sock, &response, sizeof(response))) {
                 return;
             }
@@ -2226,6 +2444,11 @@ static void rpc_serve_client(const std::vector<ggml_backend_t>& backends, const 
             return;
         }
         }
+    }
+    } catch (const std::exception & e) {
+        fprintf(stderr, "RPC client connection failed: %s\n", e.what());
+    } catch (...) {
+        fprintf(stderr, "RPC client connection failed: unknown error\n");
     }
 }
 
