@@ -1525,7 +1525,7 @@ static bool llama_kv_cache_init(
     // Allocated below only when the model carries persistent DSA indexer tensors.
     // GLM-5.3-Flash (glm5next) uses the same DSA lightning k-pool indexer as GLM-5.2
     const bool has_glm_dsa_indexer =
-            (model.arch == LLM_ARCH_GLM_DSA || model.arch == LLM_ARCH_GLM5NEXT) && hparams.indexer_head_size > 0;
+            (model.arch == LLM_ARCH_GLM_DSA || model.arch == LLM_ARCH_GLM5NEXT || model.arch == LLM_ARCH_GLM_LOOP) && hparams.indexer_head_size > 0;
     const bool has_openpangu_dsa_indexer =
         model.arch == LLM_ARCH_OPENPANGU && hparams.indexer_head_size > 0 && hparams.n_swa > 0;
     // qwen4exp scores whole blocks of compress_ratio tokens, so its cached indexer keys are raw:
@@ -1890,6 +1890,11 @@ static bool llama_kv_cache_init(
                 if (v) {
                     v->extra = (void *)&split_v_l.ggml;
                 }
+            }
+            if (has_glm_dsa_indexer && model.layers[i].indexer_attn_k && hparams.indexer_is_full[i]) {
+                ggml_tensor * kr = ggml_new_tensor_2d(ctx, idx_type_k, hparams.indexer_head_size, kv_size);
+                ggml_format_name(kr, "cache_kr_l%d", i);
+                cache.kr_l[i] = kr;
             }
             cache.k_l.push_back(k);
             if (v && !is_dsv4_k_only && model.arch != LLM_ARCH_OPENPANGU) {
@@ -4990,6 +4995,10 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
         }
         if (model.arch == LLM_ARCH_INKLING2_LOOP && (name == "output_res_query.weight" ||
                 name == "loop_res_query.weight" || name == "loop_kv_res_query.weight")) {
+            output_misc_size += size;
+            continue;
+        }
+        if (model.arch == LLM_ARCH_GLM_LOOP && name.rfind("loop_gate_", 0) == 0) {
             output_misc_size += size;
             continue;
         }
@@ -11977,6 +11986,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
 
         case LLM_ARCH_GLM4:
         case LLM_ARCH_BAILINGMOE3:
+        case LLM_ARCH_GLM_LOOP:
             // VL files carry mrope sections; text-only files keep NORM rope
             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_MROPE : LLAMA_ROPE_TYPE_NORM;
 

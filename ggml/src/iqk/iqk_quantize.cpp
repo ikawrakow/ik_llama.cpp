@@ -4838,6 +4838,81 @@ void dequantize_row_mxfp4(const block_mxfp4 * x, float * y, int64_t k) {
     }
 }
 
+namespace {
+static void quantize_row_f8_e4m3_b32_impl(int n_per_row, const float * x, char * cy) {
+    GGML_ASSERT(n_per_row % QK_F8_E4M3_B32 == 0);
+    block_f8_e4m3_b32 * y = (block_f8_e4m3_b32 *)cy;
+    const int nblock = n_per_row / QK_F8_E4M3_B32;
+    for (int ib = 0; ib < nblock; ++ib) {
+        const float * xb = x + ib * QK_F8_E4M3_B32;
+        float amax = 0.0f;
+        for (int j = 0; j < QK_F8_E4M3_B32; ++j) {
+            const float ax = fabsf(xb[j]);
+            amax = ax > amax ? ax : amax;
+        }
+        amax = amax > 1e-30f ? amax : 1e-30f;
+        uint32_t bits;
+        memcpy(&bits, &amax, sizeof(bits));
+        int exp = (int)((bits >> 23) & 0xff) - 127 - 8 + ((bits & 0x7fffff) > 0x600000 ? 1 : 0);
+        exp = exp < -127 ? -127 : exp > 127 ? 127 : exp;
+        const uint8_t e = (uint8_t)(exp + 127);
+        const float scale = ggml_e8m0_to_fp32(e);
+        y[ib].e = e;
+        for (int j = 0; j < QK_F8_E4M3_B32; ++j) {
+            float v = xb[j] / scale;
+            v = v > 448.0f ? 448.0f : v < -448.0f ? -448.0f : v;
+            y[ib].qs[j] = ggml_fp32_to_fp8_e4m3(v);
+        }
+    }
+}
+}
+
+void quantize_row_f8_e4m3_b32_ref(const float * x, block_f8_e4m3_b32 * y, int64_t k) {
+    quantize_row_f8_e4m3_b32_impl(k, x, (char *)y);
+}
+
+void quantize_row_f8_e4m3_b32(const float * x, void * y, int64_t k) {
+    quantize_row_f8_e4m3_b32_impl(k, x, (char *)y);
+}
+
+size_t quantize_f8_e4m3_b32(const float * src, void * dst, int64_t nrows, int64_t n_per_row,
+        [[maybe_unused]] const float * imatrix,
+        [[maybe_unused]] const quantize_user_data * user_data) {
+    GGML_ASSERT(n_per_row % QK_F8_E4M3_B32 == 0);
+    const size_t row_size = ggml_row_size(GGML_TYPE_F8_E4M3_B32, n_per_row);
+    char * qrow = (char *)dst;
+    for (int64_t row = 0; row < nrows; ++row) {
+        quantize_row_f8_e4m3_b32_impl(n_per_row, src, qrow);
+        src += n_per_row;
+        qrow += row_size;
+    }
+    return nrows * row_size;
+}
+
+void dequantize_row_f8_e4m3_b32(const block_f8_e4m3_b32 * x, float * y, int64_t k) {
+    GGML_ASSERT(k % QK_F8_E4M3_B32 == 0);
+    const int nblock = k / QK_F8_E4M3_B32;
+    for (int ib = 0; ib < nblock; ++ib) {
+        const float scale = ggml_e8m0_to_fp32(x[ib].e);
+        for (int j = 0; j < QK_F8_E4M3_B32; ++j) {
+            const uint8_t v = x[ib].qs[j];
+            const uint32_t e = (v >> 3) & 0xf;
+            const uint32_t m = v & 0x7;
+            float val;
+            if (e == 0) {
+                val = m ? ldexpf((float)m, -9) : 0.0f;
+            } else if (e == 15 && m == 7) {
+                val = NAN;
+            } else {
+                union { float f; uint32_t u; } h;
+                h.u = ((e + 120) << 23) | (m << 20);
+                val = h.f;
+            }
+            y[ib * QK_F8_E4M3_B32 + j] = (v & 0x80) ? -scale * val : scale * val;
+        }
+    }
+}
+
 void  vec_dot_mxfp4_q8_0_x4(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
 #if GGML_USE_IQK_MULMAT
     if (iqk_mul_mat(1, 1, n, GGML_TYPE_MXFP4, vx, 0, GGML_TYPE_Q8_K, vy, 0, s, 0, 0, 1)) {

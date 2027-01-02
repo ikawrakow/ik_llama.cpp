@@ -428,9 +428,17 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
                 ggml_row_size(indexer_q->type, head_size) * n_ihead,
                 ggml_row_size(indexer_q->type, rope_dim));
 
-        indexer_q_pe = ggml_rope_ext(ctx0, indexer_q_pe, inp_pos, nullptr, n_rot,
-                rope_type, n_ctx_orig, freq_base, freq_scale,
-                ext_factor, attn_factor, beta_fast, beta_slow);
+        if (hparams.use_mrope()) {
+            indexer_q_pe = mrope_deinterleave_rotary_dims(ctx0, indexer_q_pe);
+            int sections[4];
+            std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
+            indexer_q_pe = ggml_rope_multi(ctx0, indexer_q_pe, inp_pos, nullptr, n_rot, sections, rope_type,
+                    n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+        } else {
+            indexer_q_pe = ggml_rope_ext(ctx0, indexer_q_pe, inp_pos, nullptr, n_rot,
+                    rope_type, n_ctx_orig, freq_base, freq_scale,
+                    ext_factor, attn_factor, beta_fast, beta_slow);
+        }
 
         // {head_size, n_ihead, n_tokens}
         indexer_q = ggml_concat(ctx0, indexer_q_pe, indexer_q_nope, 0);
@@ -451,9 +459,17 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
             ggml_row_size(indexer_k->type, head_size),
             ggml_row_size(indexer_k->type, rope_dim));
 
-    indexer_k_pe = ggml_rope_ext(ctx0, indexer_k_pe, inp_pos, nullptr, n_rot,
-            rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow);
+    if (hparams.use_mrope()) {
+        indexer_k_pe = mrope_deinterleave_rotary_dims(ctx0, indexer_k_pe);
+        int sections[4];
+        std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
+        indexer_k_pe = ggml_rope_multi(ctx0, indexer_k_pe, inp_pos, nullptr, n_rot, sections, rope_type,
+                n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+    } else {
+        indexer_k_pe = ggml_rope_ext(ctx0, indexer_k_pe, inp_pos, nullptr, n_rot,
+                rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow);
+    }
 
     // {head_size, 1, n_tokens}
     indexer_k = ggml_concat(ctx0, indexer_k_pe, indexer_k_nope, 0);

@@ -128,6 +128,7 @@ class Keys:
         INDEXER_HEAD_COUNT = "{arch}.attention.indexer.head_count"
         INDEXER_KEY_LENGTH = "{arch}.attention.indexer.key_length"
         INDEXER_TOP_K      = "{arch}.attention.indexer.top_k"
+        INDEXER_TYPES      = "{arch}.attention.indexer.types"
         REL_BUCKETS_COUNT = "{arch}.attention.relative_buckets_count"
         SLIDING_WINDOW    = "{arch}.attention.sliding_window"
         SLIDING_WINDOW_PATTERN = "{arch}.attention.sliding_window_pattern"
@@ -317,6 +318,7 @@ class MODEL_ARCH(IntEnum):
     DEEPSEEK4    = auto()
     DEEPSEEK41   = auto()
     GLM4_MOE     = auto()
+    GLM_LOOP     = auto()
     OPENPANGU    = auto()
     CHATGLM      = auto()
     BITNET       = auto()
@@ -600,6 +602,7 @@ class MODEL_TENSOR(IntEnum):
     ATTN_RES_QUERY       = auto()
     FFN_RES_QUERY        = auto()
     LOOP_MSG_QUERY       = auto()
+    LOOP_GATE            = auto()
 
     # Dory (looped nGPT): raw learned per-channel scale parameters and residual rates
     OUTPUT_SCALE         = auto()
@@ -691,6 +694,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.DEEPSEEK41:     "deepseek41",
     MODEL_ARCH.CHATGLM:        "chatglm",
     MODEL_ARCH.GLM4_MOE:       "glm4moe",
+    MODEL_ARCH.GLM_LOOP:       "glm-loop",
     MODEL_ARCH.OPENPANGU:      "openpangu",
     MODEL_ARCH.BITNET:         "bitnet",
     MODEL_ARCH.BITNET_25:      "bitnet-25",
@@ -771,6 +775,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ATTN_RES_QUERY:          "blk.{bid}.attn_res_query",
     MODEL_TENSOR.FFN_RES_QUERY:           "blk.{bid}.ffn_res_query",
     MODEL_TENSOR.LOOP_MSG_QUERY:          "blk.{bid}.loop_msg_query",
+    MODEL_TENSOR.LOOP_GATE:               "loop_gate_{bid}",
     MODEL_TENSOR.OUTPUT_SCALE:            "output_scale",
     MODEL_TENSOR.ATTN_QK_SCALE:           "blk.{bid}.attn_qk_scale",
     MODEL_TENSOR.ATTN_GATE_SCALE:         "blk.{bid}.attn_gate_scale",
@@ -2090,6 +2095,38 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.NEXTN_SHARED_HEAD_HEAD,
         MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
     ],
+    MODEL_ARCH.GLM_LOOP: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q_A,
+        MODEL_TENSOR.ATTN_Q_B,
+        MODEL_TENSOR.ATTN_KV_A_MQA,
+        MODEL_TENSOR.ATTN_KV_B,
+        MODEL_TENSOR.ATTN_K_B,
+        MODEL_TENSOR.ATTN_V_B,
+        MODEL_TENSOR.ATTN_Q_A_NORM,
+        MODEL_TENSOR.ATTN_KV_A_NORM,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_GATE_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.INDEXER_K_NORM,
+        MODEL_TENSOR.INDEXER_PROJ,
+        MODEL_TENSOR.INDEXER_ATTN_K,
+        MODEL_TENSOR.INDEXER_ATTN_Q_B,
+        MODEL_TENSOR.LOOP_GATE,
+    ],
     MODEL_ARCH.OPENPANGU: [
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT_NORM,
@@ -2968,6 +3005,7 @@ class GGMLQuantizationType(IntEnum):
     F8_E4M3_B128 = 170
     IQ4_NT    = 171
     IQ3_NT    = 172
+    F8_E4M3_B32 = 173
     IQ4_KS    = 144
     IQ2_KS    = 145
     IQ4_KSS   = 146
@@ -3100,6 +3138,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_F8_E4M3_B128  = 171
     MOSTLY_IQ4_NT        = 172 #except 1d tensors
     MOSTLY_IQ3_NT        = 173 #except 1d tensors
+    MOSTLY_F8_E4M3_B32   = 174
 
     MOSTLY_Q4_0_R8       = 202 #except 1d tensors
     MOSTLY_Q8_0_R8       = 207 #except 1d tensors
@@ -3214,6 +3253,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.NVFP4       : (  64,   36),
     GGMLQuantizationType.NVFP4_KS    : (  64,   36),
     GGMLQuantizationType.F8_E4M3_B128: ( 128,  132),
+    GGMLQuantizationType.F8_E4M3_B32 : (  32,   33),
     GGMLQuantizationType.IQ4_NT      : ( 128,   65),
     GGMLQuantizationType.IQ3_NT      : ( 128,   49),
     GGMLQuantizationType.Q4_0_4_4    : (  32,   18),

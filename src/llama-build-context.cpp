@@ -288,7 +288,7 @@ ggml_cgraph * llm_build_context::build_k_shift() {
     // current MLA path, but keeps the indexer keys consistent the instant MLA K-shift is ever enabled.
     // It is NOT a way for the indexer to desync — the shift simply does not happen for MLA.
     // MiniMax-M3 caches its indexer keys the same way, without the Hadamard, and is not MLA, so there it runs.
-    if ((model.arch == LLM_ARCH_GLM_DSA || model.arch == LLM_ARCH_MINIMAX_M3) &&
+    if ((model.arch == LLM_ARCH_GLM_DSA || model.arch == LLM_ARCH_GLM_LOOP || model.arch == LLM_ARCH_MINIMAX_M3) &&
             hparams.indexer_head_size > 0 && !kv_self.kr_l.empty()) {
         const int64_t head_size = hparams.indexer_head_size;
         const int64_t rope_dim  = n_rot;              // n_embd_head_qk_rope (indexer pe dims)
@@ -299,7 +299,7 @@ ggml_cgraph * llm_build_context::build_k_shift() {
         // we can un/re-rotate the cached key. Must match build_deepseek2_dsa_indexer exactly.
         bool do_hadamard = false;
         static const bool dsa_had_disable = getenv("DSA_HADAMARD_DISABLE") != nullptr;
-        if (model.arch == LLM_ARCH_GLM_DSA && lctx.cparams.dsa_indexer_hadamard && !dsa_had_disable) {
+        if ((model.arch == LLM_ARCH_GLM_DSA || model.arch == LLM_ARCH_GLM_LOOP) && lctx.cparams.dsa_indexer_hadamard && !dsa_had_disable) {
             GGML_ASSERT((head_size & ~(head_size-1)) == head_size);
             do_hadamard = true;
         }
@@ -2028,7 +2028,7 @@ llm_expert_gating_func_type   gating_op,
     ggml_tensor * logits = gate_inp ? llm_build_lora_mm(lctx, ctx, gate_inp, cur) : input_logits; // [n_expert, n_tokens]
     cb(logits, "ffn_moe_logits", il);
 
-    if (lctx.model.arch == LLM_ARCH_INKLING2_LOOP && logits->op == GGML_OP_MUL_MAT) {
+    if ((lctx.model.arch == LLM_ARCH_INKLING2_LOOP || lctx.model.arch == LLM_ARCH_GLM_LOOP) && logits->op == GGML_OP_MUL_MAT) {
         ggml_mul_mat_set_prec(logits, GGML_PREC_F32);
     }
 
@@ -2120,7 +2120,7 @@ llm_expert_gating_func_type   gating_op,
         if (lctx.model.arch == LLM_ARCH_LAGUNA) {
             weights_sum = ggml_clamp(ctx, weights_sum, 6.103515625e-5f, INFINITY);
             cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
-        } else if (lctx.model.arch == LLM_ARCH_BAILINGMOE2 || lctx.model.arch == LLM_ARCH_BAILINGMOE3 || lctx.model.arch == LLM_ARCH_STEP35) {
+        } else if (lctx.model.arch == LLM_ARCH_BAILINGMOE2 || lctx.model.arch == LLM_ARCH_BAILINGMOE3 || lctx.model.arch == LLM_ARCH_STEP35 || lctx.model.arch == LLM_ARCH_GLM_LOOP) {
             weights_sum = ggml_scale_bias(ctx, weights_sum, 1.0, 1e-20);
             cb(weights_sum, "ffn_moe_weights_sum_biased", il);
         }
@@ -4092,6 +4092,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         case LLM_ARCH_MISTRAL4:
             {
                 result = llm.build_deepseek2();
+            } break;
+        case LLM_ARCH_GLM_LOOP:
+            {
+                result = llm.build_glm_loop();
             } break;
         case LLM_ARCH_DEEPSEEK4:
             {

@@ -389,6 +389,13 @@ struct llm_build_context {
     ggml_cgraph * build_arctic();
 
     ggml_cgraph * build_deepseek2();
+    ggml_cgraph * build_glm_loop();
+    ggml_tensor * build_glm_loop_layer_attention(
+            ggml_cgraph * gf, int il, ggml_tensor * inpL,
+            ggml_tensor * KQ_mask, ggml_tensor * inp_pos,
+            float kq_scale, float attn_factor_scaled, bool use_f32_attn_precision,
+            ggml_tensor * prev_topk, int prefix_il, ggml_tensor * prefix_topk,
+            ggml_tensor * window_mask, bool is_cycle1, ggml_tensor ** out_topk);
     ggml_cgraph * build_deepseek4();
     ggml_cgraph * build_deepseek41();
     ggml_cgraph * build_openpangu();
