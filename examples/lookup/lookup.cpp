@@ -93,8 +93,11 @@ int main(int argc, char ** argv){
 
     const auto t_enc_start = ggml_time_us();
 
-    llama_decode(ctx, llama_batch_get_one( inp.data(), n_input - 1, 0,           0));
-    llama_decode(ctx, llama_batch_get_one(&inp.back(),           1, n_input - 1, 0));
+    if ((n_input > 1 && llama_decode(ctx, llama_batch_get_one(inp.data(), n_input - 1, 0, 0)) != 0) ||
+        llama_decode(ctx, llama_batch_get_one(&inp.back(), 1, n_input - 1, 0)) != 0) {
+        fprintf(stderr, "%s: error: failed to decode the prompt\n", __func__);
+        return 1;
+    }
 
     const auto t_enc_end = ggml_time_us();
 
@@ -217,7 +220,10 @@ int main(int argc, char ** argv){
         t_draft_us += ggml_time_us() - t_start_draft_us;
         n_drafted += draft.size() - 1;
 
-        llama_decode(ctx, batch_tgt);
+        if (llama_decode(ctx, batch_tgt) != 0) {
+            fprintf(stderr, "%s: error: llama_decode failed\n", __func__);
+            return 1;
+        }
         ++n_past;
 
         draft.erase(draft.begin());

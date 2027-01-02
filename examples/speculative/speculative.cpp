@@ -179,9 +179,15 @@ int main(int argc, char ** argv) {
     const auto t_enc_start = ggml_time_us();
 
     // eval the prompt with both models
-    llama_decode(ctx_tgt, llama_batch_get_one( inp.data(), n_input - 1, 0,           0));
-    llama_decode(ctx_tgt, llama_batch_get_one(&inp.back(),           1, n_input - 1, 0));
-    llama_decode(ctx_dft, llama_batch_get_one( inp.data(), n_input,     0,           0));
+    if ((n_input > 1 && llama_decode(ctx_tgt, llama_batch_get_one(inp.data(), n_input - 1, 0, 0)) != 0) ||
+        llama_decode(ctx_tgt, llama_batch_get_one(&inp.back(), 1, n_input - 1, 0)) != 0) {
+        fprintf(stderr, "%s: error: failed to decode the prompt\n", __func__);
+        return 1;
+    }
+    if (llama_decode(ctx_dft, llama_batch_get_one(inp.data(), n_input, 0, 0)) != 0) {
+        fprintf(stderr, "%s: error: failed to decode the prompt\n", __func__);
+        return 1;
+    }
 
     const auto t_enc_end = ggml_time_us();
 
@@ -451,7 +457,10 @@ int main(int argc, char ** argv) {
 
             llama_kv_cache_seq_rm(ctx_dft, 0, n_past_dft, -1);
             // LOG("dft batch: %s\n", LOG_BATCH_TOSTR_PRETTY(ctx_dft, batch_dft).c_str());
-            llama_decode(ctx_dft, batch_dft);
+            if (llama_decode(ctx_dft, batch_dft) != 0) {
+                fprintf(stderr, "%s: error: llama_decode failed\n", __func__);
+                return 1;
+            }
 
             ++n_past_dft;
         }
@@ -574,7 +583,10 @@ int main(int argc, char ** argv) {
             }
 
             // evaluate the drafted tokens on the draft model
-            llama_decode(ctx_dft, batch_dft);
+            if (llama_decode(ctx_dft, batch_dft) != 0) {
+                fprintf(stderr, "%s: error: llama_decode failed\n", __func__);
+                return 1;
+            }
             ++n_past_cur;
             ++n_drafted;
 
@@ -591,7 +603,10 @@ int main(int argc, char ** argv) {
             }
 
             // LOG("target batch: %s\n", LOG_BATCH_TOSTR_PRETTY(ctx_tgt, batch_tgt).c_str());
-            llama_decode(ctx_tgt, batch_tgt);
+            if (llama_decode(ctx_tgt, batch_tgt) != 0) {
+                fprintf(stderr, "%s: error: llama_decode failed\n", __func__);
+                return 1;
+            }
             ++n_past_tgt;
         }
 
