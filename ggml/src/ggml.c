@@ -1730,14 +1730,23 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = 1,
         .type_size                = sizeof(ggml_bf16_t),
         .is_quantized             = false,
-        //.to_float                 = (ggml_to_float_t) ggml_bf16_to_fp32_row,
-        //.from_float               = (ggml_from_float_t) ggml_fp32_to_bf16_row,
-        //.from_float_ref           = (ggml_from_float_t) ggml_fp32_to_bf16_row_ref,
-        //.vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_bf16,
 #if defined __AVX512F__ && !defined __AVX512BF16__
         .vec_dot_type             = GGML_TYPE_F32,
 #else
         .vec_dot_type             = GGML_TYPE_BF16,
+#endif
+        .nrows                    = 1,
+        .row_meta_size            = 0,
+    },
+    [GGML_TYPE_F16_R8] = {
+        .type_name                = "f16_r8",
+        .blck_size                = 1,
+        .type_size                = sizeof(ggml_half),
+        .is_quantized             = false,
+#ifdef __ARM_NEON
+        .vec_dot_type             = GGML_TYPE_F16,
+#else
+        .vec_dot_type             = GGML_TYPE_F32,
 #endif
         .nrows                    = 1,
         .row_meta_size            = 0,
@@ -2381,6 +2390,7 @@ static float fudge_factors[GGML_TYPE_COUNT] = {
     [GGML_TYPE_Q8_KR8]     = 1.0f,
     [GGML_TYPE_BF16]       = 1.0f,
     [GGML_TYPE_BF16_R16]   = 1.0f,
+    [GGML_TYPE_F16_R8]     = 1.0f,
     [GGML_TYPE_IQ2_K]      = 1.03f,
     [GGML_TYPE_IQ2_K_R4]   = 1.0f,
     // What do I do here? We use 1.03f for the slow path, 1.0f for the default
@@ -2425,7 +2435,7 @@ ggml_type_traits_t ggml_internal_get_type_traits(enum ggml_type type) {
 
 static inline int ggml_packed_rows(enum ggml_type type) {
     return type == GGML_TYPE_BF16_R16 || type == GGML_TYPE_Q8_K_R16 || type == GGML_TYPE_IQ3_KS_R16 || type == GGML_TYPE_Q8_0_R16 ||
-           type == GGML_TYPE_Q8_K128_R16 ? 16
+           type == GGML_TYPE_Q8_K128_R16 || type == GGML_TYPE_F16_R8 ? 16
          : type == GGML_TYPE_Q8_K_R8 || type == GGML_TYPE_Q8_KV_R8 ||
            type == GGML_TYPE_Q8_0_R8 || type == GGML_TYPE_Q4_0_R8 ||
            type == GGML_TYPE_Q2_0_R8 ||
@@ -22915,6 +22925,7 @@ static void ggml_compute_forward_clamp(
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_BF16_R16:
+        case GGML_TYPE_F16_R8:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:

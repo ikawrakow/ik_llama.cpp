@@ -8584,6 +8584,174 @@ void repack_bf16_bf16_r16(const void * GGML_RESTRICT src, void * GGML_RESTRICT d
     repack_bf16(nrows, n_per_row, (const ggml_bf16_t *)src, (ggml_bf16_t *)dst, false);
 }
 
+#ifdef __AVX2__
+namespace {
+static inline void transpose_16x8_u16_avx2(const uint16_t * __restrict__ src, size_t src_stride, uint16_t * __restrict__ dst) {
+
+    __m256i p0 = _mm256_loadu_si256((const __m256i *)(src + 0*src_stride));
+    __m256i p1 = _mm256_loadu_si256((const __m256i *)(src + 1*src_stride));
+    __m256i p2 = _mm256_loadu_si256((const __m256i *)(src + 2*src_stride));
+    __m256i p3 = _mm256_loadu_si256((const __m256i *)(src + 3*src_stride));
+    __m256i p4 = _mm256_loadu_si256((const __m256i *)(src + 4*src_stride));
+    __m256i p5 = _mm256_loadu_si256((const __m256i *)(src + 5*src_stride));
+    __m256i p6 = _mm256_loadu_si256((const __m256i *)(src + 6*src_stride));
+    __m256i p7 = _mm256_loadu_si256((const __m256i *)(src + 7*src_stride));
+
+    __m256i t0 = _mm256_unpacklo_epi16(p0, p1);
+    __m256i t1 = _mm256_unpackhi_epi16(p0, p1);
+    __m256i t2 = _mm256_unpacklo_epi16(p2, p3);
+    __m256i t3 = _mm256_unpackhi_epi16(p2, p3);
+    __m256i t4 = _mm256_unpacklo_epi16(p4, p5);
+    __m256i t5 = _mm256_unpackhi_epi16(p4, p5);
+    __m256i t6 = _mm256_unpacklo_epi16(p6, p7);
+    __m256i t7 = _mm256_unpackhi_epi16(p6, p7);
+
+    __m256i u0 = _mm256_unpacklo_epi32(t0, t2);
+    __m256i u1 = _mm256_unpackhi_epi32(t0, t2);
+    __m256i u2 = _mm256_unpacklo_epi32(t1, t3);
+    __m256i u3 = _mm256_unpackhi_epi32(t1, t3);
+    __m256i u4 = _mm256_unpacklo_epi32(t4, t6);
+    __m256i u5 = _mm256_unpackhi_epi32(t4, t6);
+    __m256i u6 = _mm256_unpacklo_epi32(t5, t7);
+    __m256i u7 = _mm256_unpackhi_epi32(t5, t7);
+
+    __m256i v0 = _mm256_unpacklo_epi64(u0, u4);
+    __m256i v1 = _mm256_unpackhi_epi64(u0, u4);
+    __m256i v2 = _mm256_unpacklo_epi64(u1, u5);
+    __m256i v3 = _mm256_unpackhi_epi64(u1, u5);
+    __m256i v4 = _mm256_unpacklo_epi64(u2, u6);
+    __m256i v5 = _mm256_unpackhi_epi64(u2, u6);
+    __m256i v6 = _mm256_unpacklo_epi64(u3, u7);
+    __m256i v7 = _mm256_unpackhi_epi64(u3, u7);
+
+    _mm_storeu_si128((__m128i *)dst + 0, _mm256_castsi256_si128(v0));
+    _mm_storeu_si128((__m128i *)dst + 1, _mm256_castsi256_si128(v1));
+    _mm_storeu_si128((__m128i *)dst + 2, _mm256_castsi256_si128(v2));
+    _mm_storeu_si128((__m128i *)dst + 3, _mm256_castsi256_si128(v3));
+    _mm_storeu_si128((__m128i *)dst + 4, _mm256_castsi256_si128(v4));
+    _mm_storeu_si128((__m128i *)dst + 5, _mm256_castsi256_si128(v5));
+    _mm_storeu_si128((__m128i *)dst + 6, _mm256_castsi256_si128(v6));
+    _mm_storeu_si128((__m128i *)dst + 7, _mm256_castsi256_si128(v7));
+    dst += 64;
+    _mm_storeu_si128((__m128i *)dst + 0, _mm256_extracti128_si256(v0, 1));
+    _mm_storeu_si128((__m128i *)dst + 1, _mm256_extracti128_si256(v1, 1));
+    _mm_storeu_si128((__m128i *)dst + 2, _mm256_extracti128_si256(v2, 1));
+    _mm_storeu_si128((__m128i *)dst + 3, _mm256_extracti128_si256(v3, 1));
+    _mm_storeu_si128((__m128i *)dst + 4, _mm256_extracti128_si256(v4, 1));
+    _mm_storeu_si128((__m128i *)dst + 5, _mm256_extracti128_si256(v5, 1));
+    _mm_storeu_si128((__m128i *)dst + 6, _mm256_extracti128_si256(v6, 1));
+    _mm_storeu_si128((__m128i *)dst + 7, _mm256_extracti128_si256(v7, 1));
+}
+void repack_f16_r8(int nrows, int n_per_row, const ggml_half * x, ggml_half * hy, [[maybe_unused]] bool online) {
+    GGML_ASSERT(nrows%16 == 0);
+    GGML_ASSERT(n_per_row%16 == 0);
+    auto y = (uint16_t *)hy;
+    for (int i = 0; i < nrows; i += 8) {
+        for (int j = 0; j < n_per_row; j += 16) {
+            transpose_16x8_u16_avx2(x + j, n_per_row, y);
+            y += 128;
+        }
+        x += 8*n_per_row;
+    }
+}
+}
+#endif
+
+#ifdef __aarch64__
+inline void transpose_8x8_u16_neon(const uint16_t* src, size_t src_stride,
+                                   uint16_t* dst, size_t dst_stride) {
+    uint16x8_t r0 = vld1q_u16(src + 0 * src_stride);
+    uint16x8_t r1 = vld1q_u16(src + 1 * src_stride);
+    uint16x8_t r2 = vld1q_u16(src + 2 * src_stride);
+    uint16x8_t r3 = vld1q_u16(src + 3 * src_stride);
+    uint16x8_t r4 = vld1q_u16(src + 4 * src_stride);
+    uint16x8_t r5 = vld1q_u16(src + 5 * src_stride);
+    uint16x8_t r6 = vld1q_u16(src + 6 * src_stride);
+    uint16x8_t r7 = vld1q_u16(src + 7 * src_stride);
+
+    uint16x8x2_t t01 = vtrnq_u16(r0, r1);
+    uint16x8x2_t t23 = vtrnq_u16(r2, r3);
+    uint16x8x2_t t45 = vtrnq_u16(r4, r5);
+    uint16x8x2_t t67 = vtrnq_u16(r6, r7);
+
+    uint32x4x2_t u02 = vtrnq_u32(vreinterpretq_u32_u16(t01.val[0]), vreinterpretq_u32_u16(t23.val[0]));
+    uint32x4x2_t u13 = vtrnq_u32(vreinterpretq_u32_u16(t01.val[1]), vreinterpretq_u32_u16(t23.val[1]));
+    uint32x4x2_t u46 = vtrnq_u32(vreinterpretq_u32_u16(t45.val[0]), vreinterpretq_u32_u16(t67.val[0]));
+    uint32x4x2_t u57 = vtrnq_u32(vreinterpretq_u32_u16(t45.val[1]), vreinterpretq_u32_u16(t67.val[1]));
+
+    uint64x2_t q0 = vreinterpretq_u64_u32(u02.val[0]);
+    uint64x2_t q1 = vreinterpretq_u64_u32(u13.val[0]);
+    uint64x2_t q2 = vreinterpretq_u64_u32(u02.val[1]);
+    uint64x2_t q3 = vreinterpretq_u64_u32(u13.val[1]);
+    uint64x2_t q4 = vreinterpretq_u64_u32(u46.val[0]);
+    uint64x2_t q5 = vreinterpretq_u64_u32(u57.val[0]);
+    uint64x2_t q6 = vreinterpretq_u64_u32(u46.val[1]);
+    uint64x2_t q7 = vreinterpretq_u64_u32(u57.val[1]);
+
+    uint16x8_t d0 = vreinterpretq_u16_u64(vcombine_u64(vget_low_u64(q0),  vget_low_u64(q4)));
+    uint16x8_t d1 = vreinterpretq_u16_u64(vcombine_u64(vget_low_u64(q1),  vget_low_u64(q5)));
+    uint16x8_t d2 = vreinterpretq_u16_u64(vcombine_u64(vget_low_u64(q2),  vget_low_u64(q6)));
+    uint16x8_t d3 = vreinterpretq_u16_u64(vcombine_u64(vget_low_u64(q3),  vget_low_u64(q7)));
+    uint16x8_t d4 = vreinterpretq_u16_u64(vcombine_u64(vget_high_u64(q0), vget_high_u64(q4)));
+    uint16x8_t d5 = vreinterpretq_u16_u64(vcombine_u64(vget_high_u64(q1), vget_high_u64(q5)));
+    uint16x8_t d6 = vreinterpretq_u16_u64(vcombine_u64(vget_high_u64(q2), vget_high_u64(q6)));
+    uint16x8_t d7 = vreinterpretq_u16_u64(vcombine_u64(vget_high_u64(q3), vget_high_u64(q7)));
+
+    vst1q_u16(dst + 0 * dst_stride, d0);
+    vst1q_u16(dst + 1 * dst_stride, d1);
+    vst1q_u16(dst + 2 * dst_stride, d2);
+    vst1q_u16(dst + 3 * dst_stride, d3);
+    vst1q_u16(dst + 4 * dst_stride, d4);
+    vst1q_u16(dst + 5 * dst_stride, d5);
+    vst1q_u16(dst + 6 * dst_stride, d6);
+    vst1q_u16(dst + 7 * dst_stride, d7);
+}
+static void repack_f16_r8(int nrows, int n_per_row, const ggml_half * x, ggml_half * hy, [[maybe_unused]] bool online) {
+    GGML_ASSERT(nrows%16 == 0);
+    GGML_ASSERT(n_per_row%16 == 0);
+    auto y = (uint16_t *)hy;
+    for (int i = 0; i < nrows; i += 8) {
+        for (int j = 0; j < n_per_row; j += 8) {
+            transpose_8x8_u16_neon(x + j, n_per_row, y, 8);
+            y += 64;
+        }
+        x += 8*n_per_row;
+    }
+}
+#endif
+
+bool iqk_convert_f16_r8(int n, const void * vx, size_t bx, void * vy, int nrc_x);
+
+bool iqk_convert_f16_r8(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    GGML_ASSERT(nrc_x%16 == 0);
+    GGML_ASSERT(n%16 == 0);
+    GGML_ASSERT(bx%sizeof(ggml_half) == 0);
+#ifdef __AVX2__
+    auto y = (uint16_t *)vy;
+    for (int i = 0; i < nrc_x; i += 8) {
+        auto x = (const ggml_half *)((const char *)vx + i*bx);
+        for (int j = 0; j < n; j += 16) {
+            transpose_16x8_u16_avx2(x + j, bx/sizeof(ggml_half), y);
+            y += 128;
+        }
+    }
+    return true;
+#elif defined (__aarch64__)
+    auto y = (uint16_t *)vy;
+    for (int i = 0; i < nrc_x; i += 8) {
+        auto x = (const ggml_half *)((const char *)vx + i*bx);
+        for (int j = 0; j < n; j += 8) {
+            transpose_8x8_u16_neon(x + j, bx/sizeof(ggml_half), y, 8);
+            y += 64;
+        }
+    }
+    return true;
+#else
+    (void)n; (void)vx; (void)bx; (void)vy; (void)nrc_x;
+    return false;
+#endif
+}
+
 //
 // ========================================= iq3_k_r4
 //
@@ -9752,6 +9920,8 @@ const Repack * get_repack_info(ggml_type type) {
 #endif
 #ifdef __AVX512BF16__
         { GGML_TYPE_F16,    { GGML_TYPE_BF16_R16, 16,  (Repack::repack_func)repack_bf16<ggml_half>}  },
+#else
+        { GGML_TYPE_F16,    { GGML_TYPE_F16_R8,   16,  (Repack::repack_func)repack_f16_r8 }  },
 #endif
     };
     auto it = k_map.find(type);
@@ -12334,8 +12504,8 @@ void quantize_row_pq2_0_r8(const float * x, void * vy, int64_t n) {
 }
 void quantize_row_pq2_0_r8_ref(const float * x, block_pq2_0_r8 * y, int64_t n) { quantize_row_pq2_0_r8(x, (void *)y, n); }
 
-static void ptq1_0_to_iq1_bn([[maybe_unused]] const block_ptq1_0 & b, [[maybe_unused]] block_iq1_bn * out) {
 #ifdef __AVX2__
+static void ptq1_0_to_iq1_bn([[maybe_unused]] const block_ptq1_0 & b, [[maybe_unused]] block_iq1_bn * out) {
     static const int k_nb[6] = {1, 3, 9, 27, 81, 243};
     alignas(16) uint8_t trit[QK_PTQ1_0];
     auto digits16 = [](__m128i v, int kn) -> __m128i {
@@ -12367,10 +12537,13 @@ static void ptq1_0_to_iq1_bn([[maybe_unused]] const block_ptq1_0 & b, [[maybe_un
         }
         o.extra = (uint8_t)((256*v13 + k_nb[5] - 1)/k_nb[5]);
     }
-#else
-    GGML_ABORT("Not implemented");
-#endif
 }
+#else
+[[noreturn]]
+static void ptq1_0_to_iq1_bn([[maybe_unused]] const block_ptq1_0 & b, [[maybe_unused]] block_iq1_bn * out) {
+    GGML_ABORT("Not implemented");
+}
+#endif
 
 namespace {
 void dequant_block_ptq1_0(const block_ptq1_0 & x, uint8_t * y) {
