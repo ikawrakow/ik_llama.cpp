@@ -408,9 +408,12 @@ struct common_speculative_state_draft : public common_speculative_state {
     llama_batch  batch;
     llama_tokens prompt_dft;
 
-    // a recurrent state cannot drop its last tokens: go back to the one saved before the drafted tokens
+    // a recurrent state cannot drop its last tokens: go back to the one saved before the drafted tokens,
+    // or to the one saved near the end of a prompt: the next turn of a chat often drops what was generated
     const bool has_recurrent;
+    const llama_ckpt_data prompt_ckpt = { LLAMA_CHECKPOINT_REWIND, 0, 0 };
     int n_ckpt = 0;
+    int n_prompt_ckpt = 0;
 
     bool vocab_cmpt = true; // whether retokenization is needed
     std::unordered_map<std::string, std::string> vocab_map;
@@ -427,6 +430,7 @@ struct common_speculative_state_draft : public common_speculative_state {
     {
         if (has_recurrent) {
             llama_spec_ckpt_init(ctx_dft, spec_ckpt, LLAMA_SPEC_CKPT_GPU_FALLBACK, 0);
+            llama_spec_ckpt_init(ctx_dft, prompt_ckpt, LLAMA_SPEC_CKPT_GPU_FALLBACK, 0);
         }
         batch = llama_batch_init(llama_n_batch(ctx_dft), 0, 1);
         smpl = nullptr;
@@ -542,6 +546,7 @@ struct common_speculative_state_draft : public common_speculative_state {
         if (reuse_n == 0) {
             llama_kv_cache_clear(ctx_dft);
             prompt_dft.clear();
+            n_prompt_ckpt = 0;
         } else {
             // this happens when a previous draft has been discarded (for example, due to being too small), but the
             // target model agreed with it. in this case, we simply pass back the previous results to save compute
@@ -560,10 +565,12 @@ struct common_speculative_state_draft : public common_speculative_state {
             if (has_recurrent && reuse_n < (int) prompt_dft.size()) {
                 if (n_ckpt > 0 && reuse_n >= n_ckpt && llama_spec_ckpt_restore(ctx_dft, spec_ckpt, 0, n_ckpt, 0)) {
                     reuse_n = n_ckpt;
+                } else if (n_prompt_ckpt > 0 && reuse_n >= n_prompt_ckpt && llama_spec_ckpt_restore(ctx_dft, prompt_ckpt, 0, n_prompt_ckpt, 0)) {
+                    reuse_n = n_prompt_ckpt;
                 } else {
                     llama_kv_cache_clear(ctx_dft);
                     prompt_dft.clear();
-                    reuse_n = 0;
+                    reuse_n = n_prompt_ckpt = 0;
                 }
             }
 
@@ -583,13 +590,20 @@ struct common_speculative_state_draft : public common_speculative_state {
         // prepare a batch to evaluate any new tokens in the prompt
         common_batch_clear(batch);
 
+        // the last tokens of the prompt can differ in the history. a prompt that only grows, as with tool results, keeps the older state
+        const int n_save = has_recurrent && reuse_n <= n_prompt_ckpt ? (int) prompt_cur.size() - 5 : 0;
+
         for (size_t i = i_start + reuse_n; i <= prompt_cur.size(); ++i) {
             //LOG_DBG("i = %d, i_start = %d, reuse_n = %d, i - i_start = %d, id = %6d\n", i, i_start, reuse_n, i - i_start, prompt_cur[i]);
-            if (batch.n_tokens == (int) llama_n_batch(ctx_dft)) {
+            const bool is_save = n_save > 0 && (int) i == n_save;
+            if (batch.n_tokens == (int) llama_n_batch(ctx_dft) || (is_save && batch.n_tokens > 0)) {
                 //LOG_DBG("%s: draft prompt batch: %s\n", __func__, string_from(ctx, batch).c_str());
 
                 llama_decode(ctx_dft, batch);
                 common_batch_clear(batch);
+            }
+            if (is_save) {
+                n_prompt_ckpt = llama_spec_ckpt_save(ctx_dft, prompt_ckpt, 0) ? n_save : 0;
             }
             const bool is_last = i == prompt_cur.size();
             prompt_dft.push_back(is_last ? id_last : prompt_cur[i]);
