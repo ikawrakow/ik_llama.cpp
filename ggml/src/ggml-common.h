@@ -952,7 +952,11 @@ static_assert(sizeof(block_iq5_ks_r16) == 16 + 10*QK8_0, "wrong iq5_ks_r16 block
 #if defined(GGML_COMMON_IMPL_C)
 #include <stdint.h>
 
+#ifdef __cplusplus
+#define GGML_TABLE_BEGIN(type, name, size) static constexpr type name[size] = {
+#else
 #define GGML_TABLE_BEGIN(type, name, size) static const type name[size] = {
+#endif
 #define GGML_TABLE_END() };
 
 #define GGML_COMMON_IMPL

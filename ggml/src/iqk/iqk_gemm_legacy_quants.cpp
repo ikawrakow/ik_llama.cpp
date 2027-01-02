@@ -2499,48 +2499,48 @@ void iqk_convert_iqX_ks_r16_q8_k_r8(int n, const void * vx, size_t bx, void * vy
 
     Dequant deq;
 
-    auto vxor  = _mm_set1_epi8(-128);
-
-    static const int k_shuff[64] = {0,0,0,0,  1,1,1,1,  2,2,2,2,  3,3,3,3,  4,4,4,4,  5,5,5,5,  6,6,6,6,  7,7,7,7,  8,8,8,8,  9,9,9,9,
-                                    10,10,10,10, 11,11,11,11, 12,12,12,12, 13,13,13,13, 14,14,14,14, 15,15,15,15};
-    __m512i s_shuffs[4];
-    for (int i = 0; i < 4; ++i) s_shuffs[i] = _mm512_loadu_si512(k_shuff + 16*i);
-
-    __m512  fscales[4];
-
-    auto rescale_and_store = [&fscales, &vxor] (__m512i v, int8_t * qs) {
-        auto v_0 = _mm512_mul_ps(fscales[0], _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(v))));
-        auto v_1 = _mm512_mul_ps(fscales[1], _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v, 1))));
-        auto v_2 = _mm512_mul_ps(fscales[2], _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v, 2))));
-        auto v_3 = _mm512_mul_ps(fscales[3], _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v, 3))));
-        auto i0  = _mm512_cvt_roundps_epi32(v_0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        auto i1  = _mm512_cvt_roundps_epi32(v_1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        auto i2  = _mm512_cvt_roundps_epi32(v_2, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        auto i3  = _mm512_cvt_roundps_epi32(v_3, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        _mm_storeu_si128((__m128i *)(qs +  0), _mm_xor_si128(_mm512_cvtsepi32_epi8(i0), vxor));
-        _mm_storeu_si128((__m128i *)(qs + 16), _mm_xor_si128(_mm512_cvtsepi32_epi8(i1), vxor));
-        _mm_storeu_si128((__m128i *)(qs + 32), _mm_xor_si128(_mm512_cvtsepi32_epi8(i2), vxor));
-        _mm_storeu_si128((__m128i *)(qs + 48), _mm_xor_si128(_mm512_cvtsepi32_epi8(i3), vxor));
+    alignas(64) static constexpr uint16_t k_rep4_lo[32] = {
+        0, 0, 0, 0,  1, 1, 1, 1,  2, 2, 2, 2,  3, 3, 3, 3,
+        4, 4, 4, 4,  5, 5, 5, 5,  6, 6, 6, 6,  7, 7, 7, 7,
     };
+    alignas(64) static constexpr uint16_t k_rep4_hi[32] = {
+         8,  8,  8,  8,   9,  9,  9,  9,  10, 10, 10, 10,  11, 11, 11, 11,
+        12, 12, 12, 12,  13, 13, 13, 13,  14, 14, 14, 14,  15, 15, 15, 15,
+    };
+    const auto rep_lo = _mm512_load_si512(k_rep4_lo);
+    const auto rep_hi = _mm512_load_si512(k_rep4_hi);
+    const auto pack_q64 = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
+    const auto flip = _mm512_set1_epi8(-128);
+
     auto adjust_scales = [] (const typename Dequant::type * iq, __m512 d4, int nk, float * stored) {
-        auto qmax = _mm256_setzero_si256();
+        auto qmax = _mm256_set1_epi16(1);
         for (int k = 0; k < nk; ++k) {
             auto sas = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)iq[k].scales));
             auto scales = _mm256_sub_epi16(_mm256_and_si256(sas, _mm256_set1_epi16(254)), _mm256_set1_epi16(127));
             qmax = _mm256_max_epi16(qmax, _mm256_abs_epi16(scales));
         }
-        auto qmax32 = _mm512_cvtepi16_epi32(qmax);
-        int32_t max = std::max(1, _mm512_reduce_max_epi32(qmax32));
-        auto fmax = _mm512_set1_ps(max);
+        auto fmax = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(qmax));
         _mm512_storeu_ps(stored, _mm512_mul_ps(fmax, d4));
         return _mm512_div_ps(_mm512_set1_ps(1.0f), fmax);
     };
-    auto process_block = [&fscales, &s_shuffs, &rescale_and_store, &deq] (const typename Dequant::type & iq, int8_t * qs, __m512 fs0) {
+    auto process_block = [&rep_lo, &rep_hi, &pack_q64, &flip, &deq] (const typename Dequant::type & iq, int8_t * qs, __m512 fs0) {
         auto iscales = deq.dequant(iq);
         auto fs = _mm512_mul_ps(fs0, _mm512_cvtepi32_ps(iscales));
-        for (int i = 0; i < 4; ++i) fscales[i] = _mm512_permutexvar_ps(s_shuffs[i], fs);
+        auto b32 = _mm512_max_epi32(
+            _mm512_min_epi32(_mm512_cvt_roundps_epi32(_mm512_mul_ps(fs, _mm512_set1_ps(32768.f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                             _mm512_set1_epi32(32767)),
+            _mm512_set1_epi32(-32767));
+        auto b16 = _mm512_castsi256_si512(_mm512_cvtepi32_epi16(b32));
+        auto b_lo = _mm512_permutexvar_epi16(rep_lo, b16);
+        auto b_hi = _mm512_permutexvar_epi16(rep_hi, b16);
+        auto qy = (__m512i *)qs;
         for (int j = 0; j < 8; ++j) {
-            rescale_and_store(deq.qx[j], qs + 64*j);
+            auto q_lo = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(deq.qx[j]));
+            auto q_hi = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(deq.qx[j], 1));
+            auto r_lo = _mm512_mulhrs_epi16(q_lo, b_lo);
+            auto r_hi = _mm512_mulhrs_epi16(q_hi, b_hi);
+            auto out = _mm512_permutexvar_epi64(pack_q64, _mm512_packs_epi16(r_lo, r_hi));
+            _mm512_storeu_si512(qy + j, _mm512_xor_si512(out, flip));
         }
     };
     for (int ix = 0; ix < nrc_x; ix += k_nr) {
