@@ -90,6 +90,7 @@ add_library(llama
             graphs/build_bert.cpp
             graphs/build_inkling2.cpp
             graphs/build_dory.cpp
+            graphs/build_dory2.cpp
             graphs/build_bloom.cpp
             graphs/build_mpt.cpp
             graphs/build_stablelm.cpp

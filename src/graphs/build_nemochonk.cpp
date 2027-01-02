@@ -139,16 +139,7 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
     }
 
     delta_net delta(lctx, batch);
-    if (delta.batch_shares_one_seq()) {
-        lctx.inp_s_seq_qnext = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens);
-    } else {
-        lctx.inp_s_seq_qnext = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-        lctx.inp_s_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
-        cb(lctx.inp_s_mask, "inp_s_mask", -1);
-        ggml_set_input(lctx.inp_s_mask);
-    }
-    cb(lctx.inp_s_seq_qnext, "inp_s_seq_qnext", -1);
-    ggml_set_input(lctx.inp_s_seq_qnext);
+    delta.build_inputs(ctx0, cb);
 
     const int streams = hparams.dsv4_hc_mult;
     auto input = llm_build_inp_embd(ctx0, lctx, hparams, batch, model.tok_embd, cb);

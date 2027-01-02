@@ -30,11 +30,12 @@ struct delta_product_token {
 template<int K, int rows, int lanes, int n_upd>
 static __global__ void delta_product_f32(
         delta_product_input q, delta_product_input k, delta_product_input v, delta_product_input g, delta_product_input beta,
-        const float * state, float * dst, float * saved, const float * mask, int V, int n_heads, int n_tokens, int n_seqs) {
+        const float * state, float * dst, float * saved, const float * mask, int V, int n_heads, int n_heads_k, int n_tokens, int n_seqs) {
     constexpr int cols = K/lanes;
     const int group = blockIdx.x*blockDim.y + threadIdx.y;
     const int head = group / (V/rows);
     const int h = head % n_heads;
+    const int hk = h*n_heads_k/n_heads;
     const int b = head / n_heads;
     const int row = group % (V/rows)*rows + threadIdx.x % rows;
     const int col = threadIdx.x / rows;
@@ -54,7 +55,7 @@ static __global__ void delta_product_f32(
     auto load = [&](delta_product_token<cols, n_upd> & x, int t) {
 #pragma unroll
         for (int j = 0; j <= n_upd; ++j) {
-            const float * kq = j < n_upd ? k.row(t, j*n_heads + h, b) : q.row(t, h, b);
+            const float * kq = j < n_upd ? k.row(t, j*n_heads_k + hk, b) : q.row(t, hk, b);
 #pragma unroll
             for (int i = 0; i < cols; ++i) {
                 x.kq[j][i] = kq[col + lanes*i];
@@ -116,7 +117,8 @@ template<int K>
 static void launch_delta_product(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const auto src = dst->src;
     const int n_tokens = src[0]->ne[1];
-    const int n_heads  = src[0]->ne[2];
+    const int n_heads  = src[4]->ne[0];
+    const int n_heads_k = src[0]->ne[2];
     const int n_seqs   = src[0]->ne[3];
     const int V        = src[2]->ne[0];
     constexpr int rows = 4;
@@ -129,7 +131,7 @@ static void launch_delta_product(ggml_backend_cuda_context & ctx, ggml_tensor * 
         delta_product_input(src[0]), delta_product_input(src[1]), delta_product_input(src[2]),
         delta_product_input(src[3]), delta_product_input(src[4]),
         (const float *) src[5]->data, (float *) dst->data, src[6] ? (float *) src[6]->data : nullptr,
-        src[7] ? (const float *) src[7]->data : nullptr, V, n_heads, n_tokens, n_seqs);
+        src[7] ? (const float *) src[7]->data : nullptr, V, n_heads, n_heads_k, n_tokens, n_seqs);
 }
 
 void ggml_cuda_op_delta_product(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

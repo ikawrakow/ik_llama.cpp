@@ -9100,6 +9100,67 @@ class DoryModel(Model):
             return gguf.GGMLQuantizationType.F32
         return False
 
+@Model.register("Dory2ForCausalLM")
+class Dory2Model(Model):
+    model_arch = gguf.MODEL_ARCH.DORY2
+
+    _roles = {
+        "q_proj":    gguf.MODEL_TENSOR.ATTN_Q,
+        "k_proj":    gguf.MODEL_TENSOR.ATTN_K,
+        "v_proj":    gguf.MODEL_TENSOR.ATTN_V,
+        "o_proj":    gguf.MODEL_TENSOR.ATTN_OUT,
+        "z_proj":    gguf.MODEL_TENSOR.ATTN_GATE,
+        "a_proj":    gguf.MODEL_TENSOR.SSM_ALPHA,
+        "b_proj":    gguf.MODEL_TENSOR.SSM_BETA,
+        "conv1d":    gguf.MODEL_TENSOR.SSM_CONV1D,
+        "norm":      gguf.MODEL_TENSOR.SSM_NORM,
+        "out_proj":  gguf.MODEL_TENSOR.SSM_OUT,
+        "up_proj":   gguf.MODEL_TENSOR.FFN_UP,
+        "down_proj": gguf.MODEL_TENSOR.FFN_DOWN,
+    }
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hparams = self.hparams
+        w = self.gguf_writer
+        arch = w.arch
+        kinds = {"linear_attention": "M", "full_attention": "*", "mlp": "-"}
+        w.add_uint32(f"{arch}.input_layer_count",     hparams["n_input_layers"])
+        w.add_uint32(f"{arch}.recurrent_layer_count", hparams["n_recurrent_layers"])
+        w.add_uint32(f"{arch}.output_layer_count",    hparams["n_output_layers"])
+        w.add_num_loops(hparams["n_recurrent_loops"])
+        w.add_string(f"{arch}.layer_pattern", "".join(kinds[t] for t in hparams["layer_types"]))
+        w.add_string(f"{arch}.recurrent_kv_cache_mode", hparams.get("recurrent_kv_cache_mode", "per_loop"))
+        w.add_uint32(f"{arch}.loop_conditioning.hidden_size", hparams["loop_conditioning_hidden_size"])
+        w.add_uint32(f"{arch}.loop_conditioning.max_loops",   hparams["loop_conditioning_max_loops"])
+        w.add_uint32(f"{arch}.loop_adapter_rank",             hparams["loop_adapter_rank"])
+        w.add_bool(f"{arch}.loop_input_mixing",               hparams["loop_input_mixing"])
+        w.add_ssm_conv_kernel(hparams["linear_conv_kernel_dim"])
+        w.add_ssm_inner_size(hparams["linear_num_value_heads"] * hparams["linear_value_head_dim"])
+        w.add_ssm_state_size(hparams["linear_key_head_dim"])
+        w.add_ssm_time_step_rank(hparams["linear_num_value_heads"])
+        w.add_ssm_group_count(hparams["linear_num_key_heads"])
+        w.add_uint32(f"{arch}.ssm.householder_count", hparams["linear_num_householder"])
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if bid is not None and ".mixer." in name:
+            role = name.split(".mixer.")[1].split(".")[0]
+            if role == "A_log":
+                yield self.format_tensor_name(gguf.MODEL_TENSOR.SSM_A, bid, suffix=""), -torch.exp(data_torch.float())
+            elif role == "dt_bias":
+                yield self.format_tensor_name(gguf.MODEL_TENSOR.SSM_DT, bid, suffix=".bias"), data_torch
+            else:
+                yield self.format_tensor_name(self._roles[role], bid), data_torch
+            return
+        if name == "model.state_update.base_alpha_raw":
+            name += ".weight"
+        yield self.map_tensor_name(name), data_torch
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        if new_name.endswith("ssm_conv1d.weight"):
+            return gguf.GGMLQuantizationType.F32
+        return False
+
 @Model.register("Inkling2LoopForConditionalGeneration")
 class Inkling2LoopModel(Model):
     model_arch = gguf.MODEL_ARCH.INKLING2_LOOP

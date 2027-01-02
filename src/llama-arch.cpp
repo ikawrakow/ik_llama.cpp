@@ -9,6 +9,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_NANBEIGE,        "nanbeige"     },
     { LLM_ARCH_INKLING2_LOOP,   "inkling2_loop" },
     { LLM_ARCH_DORY,            "dory"         },
+    { LLM_ARCH_DORY2,           "dory2"        },
     { LLM_ARCH_K2_HORIZON,      "k2-horizon"   },
     { LLM_ARCH_LLAMA4,          "llama4"       },
     { LLM_ARCH_DECI,            "deci"         },
@@ -436,6 +437,7 @@ bool llm_arch_is_recurrent(const llm_arch & arch) {
 bool llm_arch_uses_gated_delta_net(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_NEMOCHONK:
+        case LLM_ARCH_DORY2:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_QWEN35MOE:
@@ -469,6 +471,7 @@ bool llm_arch_uses_qnext_state_layout(const llm_arch & arch) {
 bool llm_arch_is_hybrid(const llm_arch & arch) {
     switch (arch) {
     case LLM_ARCH_NEMOCHONK:
+    case LLM_ARCH_DORY2:
     case LLM_ARCH_KIMI_K3:
     case LLM_ARCH_QWEN3NEXT:
     case LLM_ARCH_QWEN35MOE:

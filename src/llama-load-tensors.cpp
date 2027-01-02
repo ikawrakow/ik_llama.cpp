@@ -55,6 +55,7 @@ struct create_tensors_helper : public create_tensors_helper_interface {
     bool create_nanbeige_tensors(const LLM_TN & tn);
 
     bool create_dory_tensors(const LLM_TN & tn);
+    bool create_dory2_tensors(const LLM_TN & tn);
 
     bool create_inkling2_loop_tensors(const LLM_TN & tn);
 
@@ -789,7 +790,8 @@ static void expand_looped_layers(llama_model & model) {
     if (!dev.empty()) {
         model.default_layer_device.resize(n_all + 1, dev.back());
     }
-    for (uint32_t il = 0; il < n_all; ++il) {
+    // last slot first: the values of a stored layer are read before its own slot is written
+    for (uint32_t il = n_all; il-- > 0; ) {
         const uint32_t ip = hparams.phys_layer(il);
         GGML_ASSERT(ip < n_phys);
         model.layers[il] = phys_layers[ip];
@@ -799,7 +801,7 @@ static void expand_looped_layers(llama_model & model) {
         if (!dev.empty()) {
             model.default_layer_device[il] = dev[ip];
         }
-        if (il >= n_phys) {
+        if (il != ip) {
             hparams.n_head_arr[il]               = hparams.n_head_arr[ip];
             hparams.n_head_kv_arr[il]            = hparams.n_head_kv_arr[ip];
             hparams.n_ff_arr[il]                 = hparams.n_ff_arr[ip];
@@ -875,6 +877,75 @@ bool create_tensors_helper::create_dory_tensors(const LLM_TN & tn) {
     }
 
     // loop slots share physical weights and own only their KV cache
+    expand_looped_layers(model);
+    return use_mmap_buffer;
+}
+
+bool create_tensors_helper::create_dory2_tensors(const LLM_TN & tn) {
+    LOADING_PRELUDE
+
+    const auto gdp    = hparams.gdp_dims();
+    const int value   = hparams.ssm_d_inner;
+    const int n_vhead = hparams.ssm_dt_rank;
+    const int n_upd   = hparams.nemochonk_gdp_householder_count;
+    const int n_cond  = hparams.loop_cond_size;
+    const int rank    = hparams.loop_adapter_rank;
+
+    model.tok_embd    = create_tensor(ctx_input,  tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab});
+    model.output_norm = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd});
+    model.output      = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab});
+
+    auto head = [&](llm_tensor id, int n_out, int il = -1) {
+        create_tensor(ctx_input, tn(id, "weight", il), {n_cond, n_out});
+        create_tensor(ctx_input, tn(id, "bias",   il), {n_out});
+    };
+    create_tensor(ctx_input, tn(LLM_TENSOR_LOOP_COND_UP,    "weight"), {2 * n_cond, n_cond});
+    create_tensor(ctx_input, tn(LLM_TENSOR_LOOP_COND_UP,    "bias"),   {n_cond});
+    create_tensor(ctx_input, tn(LLM_TENSOR_LOOP_ENTRY_NORM, "weight"), {n_embd});
+    create_tensor(ctx_input, tn(LLM_TENSOR_STATE_ALPHA,     "weight"), {n_embd});
+    head(LLM_TENSOR_LOOP_COND_DOWN,   n_cond);
+    head(LLM_TENSOR_LOOP_ENTRY_GAMMA, n_embd);
+    head(LLM_TENSOR_LOOP_ENTRY_BETA,  n_embd);
+    head(LLM_TENSOR_LOOP_INPUT_MIX,   n_embd);
+    head(LLM_TENSOR_LOOP_EXIT_GATE,   n_embd);
+
+    ggml_context * ctx_loop = ctx_for_layer(hparams.loop_end - 1);
+    model.state_update   = create_tensor(ctx_loop, tn(LLM_TENSOR_STATE_UPDATE, "weight"), {n_embd, n_embd});
+    model.state_update_b = create_tensor(ctx_loop, tn(LLM_TENSOR_STATE_UPDATE, "bias"),   {n_embd});
+
+    for (int i = 0; i < n_layer; ++i) {
+        ggml_context * ctx_layer = ctx_for_layer(i);
+        auto & layer = model.layers[i];
+
+        layer.attn_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd});
+        if (hparams.is_recurrent(i)) {
+            use_mmap_buffer &= !merge_qkv_simple(ctx_layer, tn, i, n_embd, gdp.q_width, gdp.k_width, gdp.v_width, 0);
+            layer.wqkv_gate  = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_GATE,    "weight", i), {n_embd, value});
+            layer.ssm_conv1d = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_CONV1D,   "weight", i), {hparams.ssm_d_conv, gdp.conv_feature_width});
+            layer.ssm_a      = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_A_NOSCAN,           i), {n_vhead});
+            layer.ssm_dt     = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_DT,       "bias",   i), {n_vhead});
+            layer.ssm_alpha  = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_ALPHA,    "weight", i), {n_embd, n_vhead});
+            layer.ssm_beta   = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_BETA,     "weight", i), {n_embd, n_vhead * n_upd});
+            layer.ssm_norm   = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_NORM,     "weight", i), {value});
+            layer.ssm_out    = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_OUT,      "weight", i), {value, n_embd});
+        } else if (hparams.n_head_kv(i) > 0) {
+            use_mmap_buffer &= !merge_qkv(tn, i, 0);
+            layer.wo = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_OUT, "weight", i), {hparams.n_embd_head_k(i) * hparams.n_head(i), n_embd});
+        } else {
+            layer.ffn_up   = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, hparams.n_ff(i)});
+            layer.ffn_down = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_DOWN, "weight", i), {hparams.n_ff(i), n_embd});
+        }
+
+        if (i >= (int) hparams.loop_start) {
+            head(LLM_TENSOR_LOOP_GAMMA,  n_embd, i);
+            head(LLM_TENSOR_LOOP_BETA,   n_embd, i);
+            head(LLM_TENSOR_LOOP_GATE,   n_embd, i);
+            layer.loop_adapter_down = create_tensor(ctx_layer, tn(LLM_TENSOR_LOOP_ADAPTER_DOWN, "weight", i), {n_embd, rank});
+            layer.loop_adapter_up   = create_tensor(ctx_layer, tn(LLM_TENSOR_LOOP_ADAPTER_UP,   "weight", i), {rank, n_embd});
+            head(LLM_TENSOR_LOOP_ADAPTER_GATE, rank, i);
+        }
+    }
+
     expand_looped_layers(model);
     return use_mmap_buffer;
 }
@@ -7453,6 +7524,8 @@ bool create_tensors_helper::create_tensors() {
             use_mmap_buffer = create_nanbeige_tensors(tn); break;
         case LLM_ARCH_DORY:
             use_mmap_buffer = create_dory_tensors(tn); break;
+        case LLM_ARCH_DORY2:
+            use_mmap_buffer = create_dory2_tensors(tn); break;
         case LLM_ARCH_INKLING2_LOOP:
             use_mmap_buffer = create_inkling2_loop_tensors(tn); break;
         case LLM_ARCH_LLAMA:

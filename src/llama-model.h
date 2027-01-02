@@ -535,6 +535,16 @@ struct llama_layer {
     struct ggml_tensor * attn_resid_alpha = nullptr;
     struct ggml_tensor * ffn_resid_alpha  = nullptr;
 
+    // Dory 2.0: vectors computed for this layer slot; the last four belong to the first slot of a loop
+    struct ggml_tensor * loop_adapter_down   = nullptr;
+    struct ggml_tensor * loop_adapter_up     = nullptr;
+    struct ggml_tensor * loop_branch_scale   = nullptr;
+    struct ggml_tensor * loop_adapter_scale  = nullptr;
+    struct ggml_tensor * loop_entry_norm     = nullptr;
+    struct ggml_tensor * loop_entry_norm_b   = nullptr;
+    struct ggml_tensor * loop_input_scale    = nullptr;
+    struct ggml_tensor * loop_state_rate     = nullptr;
+
     llama_split_tensor split_out_scale;
 
     struct llama_layer_nextn nextn;
@@ -657,6 +667,8 @@ struct llama_model {
     struct ggml_tensor * output;
     struct ggml_tensor * output_b;
     struct ggml_tensor * output_s = nullptr; // Dory: raw per-vocab logit scale
+    struct ggml_tensor * state_update = nullptr;
+    struct ggml_tensor * state_update_b = nullptr;
     struct ggml_tensor * output_res_query = nullptr;
     struct ggml_tensor * loop_res_query = nullptr;
     struct ggml_tensor * loop_kv_res_query = nullptr;

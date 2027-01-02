@@ -11,6 +11,8 @@ struct delta_net {
     // Used for speculative decoding to enable per-step state checkpoint restoration.
     bool save_per_step_states = false;
 
+    void build_inputs(ggml_context * ctx0, const llm_build_cb & cb) const;
+
     ggml_tensor * build_gdp(ggml_context * ctx0, ggml_cgraph * gf, ggml_tensor * input,
             int il, const llm_build_cb & cb) const;
 

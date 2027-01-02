@@ -11228,7 +11228,7 @@ struct ggml_tensor * ggml_delta_product(
         struct ggml_tensor  * beta,
         struct ggml_tensor  * state,
         struct ggml_tensor  * saved_steps) {
-    const int64_t output_size = v->ne[0]*q->ne[2]*q->ne[1]*q->ne[3];
+    const int64_t output_size = v->ne[0]*beta->ne[0]*q->ne[1]*q->ne[3];
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output_size + ggml_nelements(state));
 
     result->op     = GGML_OP_DELTA_PRODUCT;
@@ -27155,7 +27155,8 @@ static void ggml_compute_forward_delta_product(
 
     const int S_k      = q->ne[0];
     const int n_tokens = q->ne[1];
-    const int n_heads  = q->ne[2];
+    const int n_heads  = beta->ne[0];
+    const int n_heads_k = q->ne[2];
     const int n_seqs   = q->ne[3];
     const int S_v      = v->ne[0];
     const int n_upd    = beta->ne[1];
@@ -27176,6 +27177,7 @@ static void ggml_compute_forward_delta_product(
         for (int i = first; i < last; ++i) {
             const int b = i / n_heads;
             const int h = i % n_heads;
+            const int hk = h*n_heads_k/n_heads;
             const size_t offset = (size_t) i*head_size;
             float * s = final_state + offset;
             const float * src = (const float *) state->data + offset;
@@ -27184,7 +27186,7 @@ static void ggml_compute_forward_delta_product(
             for (int t = 0; t < n_tokens; ++t) {
                 float * y_out = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
                 const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
-                const float * kt = ggml_delta_product_row(k, t, h, b);
+                const float * kt = ggml_delta_product_row(k, t, hk, b);
                 const __m512 mul = _mm512_set1_ps(t == 0 && dst->src[7] ? mask*decay : decay);
                 for (int l = 0; l < 4; ++l) vy[l] = _mm512_setzero_ps();
                 for (int col = 0; col < S_k; ++col) {
@@ -27203,8 +27205,8 @@ static void ggml_compute_forward_delta_product(
                     const int hj = j*n_heads + h;
                     const float * vt = ggml_delta_product_row(v, t, hj, b);
                     const float gate = 1.0f / (1.0f + expf(-ggml_get_f32_nd(beta, h, j, t, b)));
-                    const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, hj + n_heads, b)
-                                                      : ggml_delta_product_row(q, t, h, b);
+                    const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, (j + 1)*n_heads_k + hk, b)
+                                                      : ggml_delta_product_row(q, t, hk, b);
                     const __m512 vg = _mm512_set1_ps(gate);
                     for (int l = 0; l < 4; ++l) vr[l] = _mm512_mul_ps(vg, _mm512_sub_ps(_mm512_loadu_ps(vt + 16*l), vy[l]));
                     for (int l = 0; l < 4; ++l) vy[l] = _mm512_setzero_ps();
@@ -27236,6 +27238,7 @@ static void ggml_compute_forward_delta_product(
         for (int i = first; i < last; ++i) {
             const int b = i / n_heads;
             const int h = i % n_heads;
+            const int hk = h*n_heads_k/n_heads;
             const size_t offset = (size_t) i*head_size;
             float * s = final_state + offset;
             const float * src = (const float *) state->data + offset;
@@ -27244,7 +27247,7 @@ static void ggml_compute_forward_delta_product(
             for (int t = 0; t < n_tokens; ++t) {
                 float * y_out = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
                 const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
-                const float * kt = ggml_delta_product_row(k, t, h, b);
+                const float * kt = ggml_delta_product_row(k, t, hk, b);
                 __m256 mul = _mm256_set1_ps(t == 0 && dst->src[7] ? mask*decay : decay);
                 for (int l = 0; l < 8; ++l) vy[l] = _mm256_setzero_ps();
                 for (int col = 0; col < S_k; ++col) {
@@ -27264,8 +27267,8 @@ static void ggml_compute_forward_delta_product(
                     const int hj = j*n_heads + h;
                     const float * vt = ggml_delta_product_row(v, t, hj, b);
                     const float gate = 1.0f / (1.0f + expf(-ggml_get_f32_nd(beta, h, j, t, b)));
-                    const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, hj + n_heads, b)
-                        : ggml_delta_product_row(q, t, h, b);
+                    const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, (j + 1)*n_heads_k + hk, b)
+                        : ggml_delta_product_row(q, t, hk, b);
                     __m256 vg = _mm256_set1_ps(gate);
                     for (int l = 0; l < 8; ++l) vr[l] = _mm256_mul_ps(vg, _mm256_sub_ps(_mm256_loadu_ps(vt + 8*l), vy[l]));
                     for (int l = 0; l < 8; ++l) vy[l] = _mm256_setzero_ps();
@@ -27297,6 +27300,7 @@ static void ggml_compute_forward_delta_product(
     for (int i = first; i < last; ++i) {
         const int b = i / n_heads;
         const int h = i % n_heads;
+        const int hk = h*n_heads_k/n_heads;
         const size_t offset = (size_t) i*head_size;
         float * s = final_state + offset;
         const float * src = (const float *) state->data + offset;
@@ -27306,7 +27310,7 @@ static void ggml_compute_forward_delta_product(
         for (int t = 0; t < n_tokens; ++t) {
             float * y = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
             const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
-            const float * kt = ggml_delta_product_row(k, t, h, b);
+            const float * kt = ggml_delta_product_row(k, t, hk, b);
             ggml_vec_set_f32(S_v, y, 0.0f);
             for (int col = 0; col < S_k; ++col) {
                 float * sc = s + (size_t) col*S_v;
@@ -27329,8 +27333,8 @@ static void ggml_compute_forward_delta_product(
                 const int hj = j*n_heads + h;
                 const float * vt = ggml_delta_product_row(v, t, hj, b);
                 const float gate = 1.0f / (1.0f + expf(-ggml_get_f32_nd(beta, h, j, t, b)));
-                const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, hj + n_heads, b)
-                                                  : ggml_delta_product_row(q, t, h, b);
+                const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, (j + 1)*n_heads_k + hk, b)
+                                                  : ggml_delta_product_row(q, t, hk, b);
                 for (int row = 0; row < S_v; ++row) {
                     residual[row] = gate*(vt[row] - y[row]);
                 }
