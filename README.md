@@ -43,7 +43,7 @@ cd ik_llama.cpp
 On Debian/Ubuntu Linux, install the required packages (if using another Linux distro, you need to find the corresponding packages and adapt):
 
 ```
-apt-get update && apt-get install build-essential git libcurl4-openssl-dev curl libgomp1 cmake
+sudo apt-get update && sudo apt-get install build-essential git libcurl4-openssl-dev curl libgomp1 cmake
 ```
 
 ### Build for CPU
