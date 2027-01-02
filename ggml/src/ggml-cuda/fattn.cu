@@ -203,7 +203,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_flash_attn_ext_mma_new(ctx, dst);
         return;
     }
-    if (!dst->src[6] && new_mma_available(cc) && K->ne[0] == 128 && V->ne[0] == 128 && Q->ne[0] == 128 &&  gqa_ratio == 5) {
+    if (!dst->src[6] && new_mma_available(cc) && K->ne[0] == 128 && V->ne[0] == 128 && Q->ne[0] == 128 && (gqa_ratio == 5 || gqa_ratio == 3)) {
         ggml_cuda_flash_attn_ext_mma_new(ctx, dst);
         return;
     }
