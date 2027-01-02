@@ -31,7 +31,7 @@ int main() {
         d0[i] = (float) i;
     }
     std::vector<float> d1(d0, d0 + N_EMBD*N_ROWS);   // node 1's copy, in sync
-    void * node_data[2] = { t->data, d1.data() };
+    void * node_data[GGML_NUMA_MAX_NODES] = { t->data, d1.data() };   // one entry per shard node; nodes 2 and up have no copy
     ggml_numa_tensor_set_copies(t, node_data);
 
     const size_t row = t->nb[1];
