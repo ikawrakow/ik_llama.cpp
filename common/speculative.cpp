@@ -408,6 +408,10 @@ struct common_speculative_state_draft : public common_speculative_state {
     llama_batch  batch;
     llama_tokens prompt_dft;
 
+    // a recurrent state cannot drop its last tokens: go back to the one saved before the drafted tokens
+    const bool has_recurrent;
+    int n_ckpt = 0;
+
     bool vocab_cmpt = true; // whether retokenization is needed
     std::unordered_map<std::string, std::string> vocab_map;
 
@@ -419,7 +423,11 @@ struct common_speculative_state_draft : public common_speculative_state {
         : common_speculative_state(type)
         , ctx_tgt(ctx_tgt)
         , ctx_dft(ctx_dft)
+        , has_recurrent(common_speculative_needs_checkpoint(llama_get_model(ctx_dft)))
     {
+        if (has_recurrent) {
+            llama_spec_ckpt_init(ctx_dft, spec_ckpt, LLAMA_SPEC_CKPT_GPU_FALLBACK, 0);
+        }
         batch = llama_batch_init(llama_n_batch(ctx_dft), 0, 1);
         smpl = nullptr;
         {
@@ -506,10 +514,13 @@ struct common_speculative_state_draft : public common_speculative_state {
         const llama_tokens & prompt_cur = spec->vocab_cmpt ? prompt_tgt : prompt_cnv;
 
         const int i_start = std::max<int>(0, (int) prompt_cur.size() - n_ctx);
+        if (has_recurrent && i_start > 0) {
+            return; // the state cannot drop the oldest tokens
+        }
 
         // reuse as much as possible from the old draft context
         // ideally, the draft context should be as big as the target context and we will always reuse the entire prompt
-        for (int i = 0; i < (int) prompt_dft.size(); ++i) {
+        for (int i = 0; i < (has_recurrent ? 1 : (int) prompt_dft.size()); ++i) {
             int cur = 0;
             while (i_start + cur < (int) prompt_cur.size() &&
                     i       + cur < (int) prompt_dft.size() &&
@@ -544,6 +555,16 @@ struct common_speculative_state_draft : public common_speculative_state {
                 }
 
                 return;
+            }
+
+            if (has_recurrent && reuse_n < (int) prompt_dft.size()) {
+                if (n_ckpt > 0 && reuse_n >= n_ckpt && llama_spec_ckpt_restore(ctx_dft, spec_ckpt, 0, n_ckpt, 0)) {
+                    reuse_n = n_ckpt;
+                } else {
+                    llama_kv_cache_clear(ctx_dft);
+                    prompt_dft.clear();
+                    reuse_n = 0;
+                }
             }
 
             if (reuse_i > 0) {
@@ -588,6 +609,10 @@ struct common_speculative_state_draft : public common_speculative_state {
         //LOG_DBG("%s: draft prompt: %s\n", __func__, string_from(ctx_dft, prompt_dft).c_str());
 
         llama_decode(ctx_dft, batch);
+
+        if (has_recurrent) {
+            n_ckpt = llama_spec_ckpt_save(ctx_dft, spec_ckpt, 0) ? prompt_dft.size() : 0;
+        }
 
         common_sampler_reset(smpl);
 
