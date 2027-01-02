@@ -1780,6 +1780,18 @@ bool llama_model_loader::load_all_data(
             }
         }
 
+        // The async uploads need events, which the CUDA backend does not have in a build with
+        // GGML_CUDA_NO_PEER_COPY: such a build uploads the tensors the way it does with --check-tensors.
+        if (cuda_backend) {
+            ggml_backend_event_t event = ggml_backend_event_new(cuda_backend);
+            if (event) {
+                ggml_backend_event_free(event);
+            } else {
+                ggml_backend_free(cuda_backend);
+                cuda_backend = nullptr;
+            }
+        }
+
         // If the cuda backend is active create pinned memory buffers and events for synchronization.
         if (cuda_backend) {
             for (size_t idx = 0; idx < (size_t)n_workers; ++idx) {
