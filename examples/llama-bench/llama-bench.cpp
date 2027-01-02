@@ -2205,7 +2205,7 @@ struct sql_printer : public printer {
     }
 };
 
-static void test_prompt(llama_context * ctx, int n_prompt, int n_past, int n_batch, int n_threads, const std::vector<llama_token> & text) {
+static bool test_prompt(llama_context * ctx, int n_prompt, int n_past, int n_batch, int n_threads, const std::vector<llama_token> & text) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model = llama_get_model(ctx);
@@ -2227,14 +2227,19 @@ static void test_prompt(llama_context * ctx, int n_prompt, int n_past, int n_bat
                 tokens[i] = std::rand() % n_vocab;
             }
         }
-        llama_decode(ctx, llama_batch_get_one(tokens.data(), n_tokens, n_past + n_processed, 0));
+        const int ret = llama_decode(ctx, llama_batch_get_one(tokens.data(), n_tokens, n_past + n_processed, 0));
+        if (ret != 0) {
+            fprintf(stderr, "%s: error: llama_decode failed, ret = %d (use -v for details)\n", __func__, ret);
+            return false;
+        }
         n_processed += n_tokens;
     }
 
     llama_synchronize(ctx);
+    return true;
 }
 
-static void test_gen(llama_context * ctx, int n_gen, int n_past, int n_threads, const std::vector<llama_token> & text) {
+static bool test_gen(llama_context * ctx, int n_gen, int n_past, int n_threads, const std::vector<llama_token> & text) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model = llama_get_model(ctx);
@@ -2243,10 +2248,15 @@ static void test_gen(llama_context * ctx, int n_gen, int n_past, int n_threads, 
     llama_token token = !text.empty() ? text[n_past % text.size()] : llama_add_bos_token(model) ? llama_token_bos(model) : std::rand() % n_vocab;
 
     for (int i = 0; i < n_gen; i++) {
-        llama_decode(ctx, llama_batch_get_one(&token, 1, n_past + i, 0));
+        const int ret = llama_decode(ctx, llama_batch_get_one(&token, 1, n_past + i, 0));
+        if (ret != 0) {
+            fprintf(stderr, "%s: error: llama_decode failed, ret = %d (use -v for details)\n", __func__, ret);
+            return false;
+        }
         llama_synchronize(ctx);
         token = !text.empty() ? text[(n_past + i + 1) % text.size()] : std::rand() % n_vocab;
     }
+    return true;
 }
 
 static void llama_null_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
@@ -2378,35 +2388,43 @@ int main(int argc, char ** argv) {
 
         llama_kv_cache_clear(ctx);
 
+        bool ok = true;
+
         // warmup run
         if (params.warmup || params.extra.batch_warmup) {
             llama_set_warmup(ctx, !params.extra.batch_warmup);
             if (t.n_prompt > 0) {
                 //test_prompt(ctx, std::min(t.n_batch, std::min(t.n_prompt, 32)), 0, t.n_batch, t.n_threads);
-                test_prompt(ctx, params.extra.batch_warmup ? std::min(t.n_ubatch, t.n_prompt) : 1, 0, t.n_batch, t.n_threads.second, text);
+                ok = test_prompt(ctx, params.extra.batch_warmup ? std::min(t.n_ubatch, t.n_prompt) : 1, 0, t.n_batch, t.n_threads.second, text);
             }
-            if (params.warmup && t.n_gen > 0) {
+            if (ok && params.warmup && t.n_gen > 0) {
                 llama_set_warmup(ctx, true);
-                test_gen(ctx, 1, 0, t.n_threads.first, text);
+                ok = test_gen(ctx, 1, 0, t.n_threads.first, text);
             }
             llama_set_warmup(ctx, false);
         }
 
-        for (int i = 0; i < params.reps; i++) {
+        for (int i = 0; ok && i < params.reps; i++) {
             llama_kv_cache_clear(ctx);
 
             uint64_t t_start = get_time_ns();
 
             if (t.n_prompt > 0) {
-                test_prompt(ctx, t.n_prompt, 0, t.n_batch, t.n_threads.second, text);
+                ok = test_prompt(ctx, t.n_prompt, 0, t.n_batch, t.n_threads.second, text);
             }
             if (t.test_kind == TEST_KIND_GP) t_start = get_time_ns();
-            if (t.n_gen > 0) {
-                test_gen(ctx, t.n_gen, t.n_prompt, t.n_threads.first, text);
+            if (ok && t.n_gen > 0) {
+                ok = test_gen(ctx, t.n_gen, t.n_prompt, t.n_threads.first, text);
             }
 
             uint64_t t_ns = get_time_ns() - t_start;
             t.samples_ns.push_back(t_ns);
+        }
+
+        if (!ok) {
+            llama_free(ctx);
+            llama_free_model(lmodel);
+            return 1;
         }
 
         if (params.sweep_memory) {

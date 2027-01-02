@@ -42,7 +42,10 @@ int main(int argc, char ** argv) {
     auto tokens = common_tokenize(ctx, params.prompt, true);
 
     // evaluate prompt
-    llama_decode(ctx, llama_batch_get_one(tokens.data(), tokens.size(), n_past, 0));
+    if (llama_decode(ctx, llama_batch_get_one(tokens.data(), tokens.size(), n_past, 0)) != 0) {
+        fprintf(stderr, "%s: error: failed to decode the prompt\n", __func__);
+        return 1;
+    }
     n_past += tokens.size();
 
     // save state (rng, logits, embedding and kv_cache) to file
