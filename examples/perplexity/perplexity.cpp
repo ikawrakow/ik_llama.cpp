@@ -24,6 +24,9 @@
 #include <cerrno>
 #include <chrono>
 #include <string>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
@@ -633,6 +636,27 @@ static results_perplexity perplexity(llama_context * ctx, const gpt_params & par
     GGML_ASSERT(n_batch < n_ctx || n_batch % n_ctx == 0);
     GGML_ASSERT(params.n_ctx == n_seq * n_ctx);
 
+    int start_i = 0;
+    if (!params.ppl_state_file.empty() && params.logits_file.empty()) {
+        std::ifstream sf(params.ppl_state_file);
+        if (sf) {
+            int s_ctx = 0, s_chunks = 0, s_seq = 0, s_batch = 0, s_next = 0;
+            double s_nll = 0.0, s_nll2 = 0.0;
+            int s_count = 0;
+            if (sf >> s_ctx >> s_chunks >> s_seq >> s_batch >> s_next >> s_count >> s_nll >> s_nll2 &&
+                s_ctx == n_ctx && s_seq == n_seq && s_batch == n_batch &&
+                s_next > 0 && s_next <= n_chunk) {
+                start_i = s_next;
+                count = s_count;
+                nll = s_nll;
+                nll2 = s_nll2;
+                fprintf(stderr, "%s: resuming from %s at chunk %d/%d (count=%d)\n", __func__, params.ppl_state_file.c_str(), start_i, n_chunk, count);
+            } else {
+                fprintf(stderr, "%s: ignoring incompatible perplexity state %s\n", __func__, params.ppl_state_file.c_str());
+            }
+        }
+    }
+
     llama_batch batch = llama_batch_init(std::min(n_batch, n_ctx*n_seq), 0, 1);
 
     std::vector<float> logits;
@@ -667,7 +691,7 @@ static results_perplexity perplexity(llama_context * ctx, const gpt_params & par
     // process the entire prompt.
     const int first = n_ctx/2;
 
-    for (int i = 0; i < n_chunk; i += n_seq) {
+    for (int i = start_i; i < n_chunk; i += n_seq) {
         const int start =     i * n_ctx;
         const int end   = start + n_ctx;
 
@@ -765,6 +789,20 @@ static results_perplexity perplexity(llama_context * ctx, const gpt_params & par
             }
         }
         fflush(stdout);
+
+        if (!params.ppl_state_file.empty() && params.logits_file.empty()) {
+            const int next_i = i + n_seq_batch;
+            const std::string tmp = params.ppl_state_file + ".tmp." + std::to_string((long) getpid());
+            FILE * sf = fopen(tmp.c_str(), "w");
+            if (sf) {
+                fprintf(sf, "%d %d %d %d %d %d %.17g %.17g\n",
+                        n_ctx, n_chunk, n_seq, n_batch, next_i, count, nll, nll2);
+                fclose(sf);
+                if (std::rename(tmp.c_str(), params.ppl_state_file.c_str()) != 0) {
+                    fprintf(stderr, "%s: failed to rename %s\n", __func__, tmp.c_str());
+                }
+            }
+        }
 
         logits.clear();
     }
@@ -2194,6 +2232,10 @@ int main(int argc, char ** argv) {
 
         llama_print_timings(ctx);
         write_logfile(ctx, params, model, results);
+
+        // A state file describes the completed run; do not resume from it again
+        // on the next hot-swap iteration (where the tensors have changed).
+        params.ppl_state_file.clear();
 
         if (hotswap_signal_mode) {
             fprintf(stderr, "%s: hot-swap iteration %d finished, waiting for the next command\n", __func__, hotswap_iter);
