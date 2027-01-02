@@ -2457,6 +2457,8 @@ void ggml_cuda_flash_attn_ext_mma_new(ggml_backend_cuda_context & ctx, ggml_tens
         GGML_ASSERT(Q->ne[0] == 128 && V->ne[0] == 128);
         if (gqa_ratio == 5 && Q->ne[1] > 1) {
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<128, 128, 2>(ctx, dst);
+        } else if (gqa_ratio == 3) {
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<128, 128, 4>(ctx, dst);
         } else if (gqa_ratio == 12) {
             ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 1, 16>(ctx, dst);
         } else if (gqa_ratio == 6 || gqa_ratio == 5) {

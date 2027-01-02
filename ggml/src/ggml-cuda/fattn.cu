@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #define FATTN_KQ_STRIDE 256
+#define CC_GB10 1210
 
 static inline bool mma_better_than_turing(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) > CC_TURING;
@@ -203,9 +204,17 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_flash_attn_ext_mma_new(ctx, dst);
         return;
     }
-    if (!dst->src[6] && new_mma_available(cc) && K->ne[0] == 128 && V->ne[0] == 128 && Q->ne[0] == 128 &&  gqa_ratio == 5) {
+    if (!dst->src[6] && new_mma_available(cc) && K->ne[0] == 128 && V->ne[0] == 128 && Q->ne[0] == 128 && gqa_ratio == 5) {
         ggml_cuda_flash_attn_ext_mma_new(ctx, dst);
         return;
+    }
+    if (!dst->src[6] && new_mma_available(cc) && K->ne[0] == 128 && V->ne[0] == 128 && Q->ne[0] == 128 && gqa_ratio == 3 &&
+        !ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+        auto cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (cc != CC_GB10) {
+            ggml_cuda_flash_attn_ext_mma_new(ctx, dst);
+            return;
+        }
     }
 
     if (new_mma_available(cc) && K->ne[0] == 256 && V->ne[0] == 256 && Q->ne[0] == 256 && Q->ne[1] == 1 && (gqa_ratio == 6 || gqa_ratio == 12)) {
