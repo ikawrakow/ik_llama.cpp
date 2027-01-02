@@ -5,10 +5,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <regex>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -46,6 +50,71 @@ static std::string build_repetition(const std::string & item_rule, int min_items
         result = "(" + result + ")?";
     }
     return result;
+}
+
+// Narrows [lo, hi] to the integers allowed by the bounds of the schema. INT64_MIN and INT64_MAX mean "no bound".
+// Returns false if no supported integer is left.
+static bool narrow_integer_range(const json & schema, int64_t & lo, int64_t & hi) {
+    constexpr int64_t imin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t imax = std::numeric_limits<int64_t>::max();
+    constexpr double  two63 = 9223372036854775808.0;
+
+    auto lower = [&](const char * key, bool exclusive) {
+        if (!schema.contains(key) || !schema[key].is_number()) {
+            return true;
+        }
+        const json & v = schema[key];
+        int64_t bound;
+        if (v.is_number_float()) {
+            const double d = exclusive ? std::floor(v.get<double>()) + 1 : std::ceil(v.get<double>());
+            if (d >= two63) {
+                return false;
+            }
+            bound = d < -two63 ? imin : (int64_t) d;
+        } else {
+            if (v.is_number_unsigned() && v.get<uint64_t>() > (uint64_t) imax) {
+                return false;
+            }
+            bound = v.get<int64_t>();
+            if (exclusive) {
+                if (bound == imax) {
+                    return false;
+                }
+                bound++;
+            }
+        }
+        lo = std::max(lo, bound);
+        return true;
+    };
+    auto upper = [&](const char * key, bool exclusive) {
+        if (!schema.contains(key) || !schema[key].is_number()) {
+            return true;
+        }
+        const json & v = schema[key];
+        int64_t bound;
+        if (v.is_number_float()) {
+            const double d = exclusive ? std::ceil(v.get<double>()) - 1 : std::floor(v.get<double>());
+            if (d < -two63) {
+                return false;
+            }
+            bound = d >= two63 ? imax : (int64_t) d;
+        } else if (v.is_number_unsigned() && v.get<uint64_t>() > (uint64_t) imax) {
+            bound = imax;
+        } else {
+            bound = v.get<int64_t>();
+            if (exclusive) {
+                if (bound == imin) {
+                    return false;
+                }
+                bound--;
+            }
+        }
+        hi = std::min(hi, bound);
+        return true;
+    };
+    return lower("minimum", false) && lower("exclusiveMinimum", true) &&
+           upper("maximum", false) && upper("exclusiveMaximum", true) &&
+           lo <= hi && hi != imin;
 }
 
 static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true) {
@@ -453,10 +522,37 @@ private:
     std::vector<std::string> _errors;
     std::vector<std::string> _warnings;
 
+    // Thrown when no value matches a schema. Unions and optional parts skip such a schema, otherwise it is an error.
+    struct unsatisfiable : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+    std::vector<std::string> _added_rules;
+    int _visit_depth = 0;
+
+    // Visits the schema; if it is unsatisfiable, removes the rules added on the way and returns false
+    bool _try_visit(const json & schema, const std::string & name, std::string & rule) {
+        const size_t n_added = _added_rules.size();
+        try {
+            rule = visit(schema, name);
+            return true;
+        } catch (const unsatisfiable &) {
+            while (_added_rules.size() > n_added) {
+                _rules.erase(_added_rules.back());
+                _added_rules.pop_back();
+            }
+            return false;
+        }
+    }
+
     std::string _add_rule(const std::string & name, const std::string & rule) {
         std::string esc_name = regex_replace(name, INVALID_RULE_CHARS_RE, "-");
-        if (_rules.find(esc_name) == _rules.end() || _rules[esc_name] == rule) {
+        auto it = _rules.find(esc_name);
+        if (it == _rules.end()) {
             _rules[esc_name] = rule;
+            _added_rules.push_back(esc_name);
+            return esc_name;
+        }
+        if (it->second == rule) {
             return esc_name;
         }
         int i = 0;
@@ -464,6 +560,9 @@ private:
             i++;
         }
         std::string key = esc_name + std::to_string(i);
+        if (_rules.find(key) == _rules.end()) {
+            _added_rules.push_back(key);
+        }
         _rules[key] = rule;
         return key;
     }
@@ -472,7 +571,13 @@ private:
         std::vector<std::string> rules;
         rules.reserve(alt_schemas.size());
         for (size_t i = 0; i < alt_schemas.size(); i++) {
-            rules.push_back(visit(alt_schemas[i], name + (name.empty() ? "alternative-" : "-") + std::to_string(i)));
+            std::string rule;
+            if (_try_visit(alt_schemas[i], name + (name.empty() ? "alternative-" : "-") + std::to_string(i), rule)) {
+                rules.push_back(rule);
+            }
+        }
+        if (rules.empty() && !alt_schemas.empty()) {
+            throw unsatisfiable("No alternative can be satisfied: " + json(alt_schemas).dump());
         }
         return string_join(rules, " | ");
     }
@@ -863,7 +968,12 @@ private:
         if (_rules.find(ref_name) == _rules.end() && _refs_being_resolved.find(ref) == _refs_being_resolved.end()) {
             _refs_being_resolved.insert(ref);
             json resolved = _refs[ref];
-            ref_name = visit(resolved, ref_name);
+            try {
+                ref_name = visit(resolved, ref_name);
+            } catch (const unsatisfiable &) {
+                _refs_being_resolved.erase(ref);
+                throw;
+            }
             _refs_being_resolved.erase(ref);
         }
         return ref_name;
@@ -873,7 +983,8 @@ private:
         const std::vector<std::pair<std::string, json>> & properties,
         const std::unordered_set<std::string> & required,
         const std::string & name,
-        const json & additional_properties)
+        const json & additional_properties,
+        const std::set<std::string> * explicit_required = nullptr) // if set, other required properties may be dropped
     {
         std::vector<std::string> required_props;
         std::vector<std::string> optional_props;
@@ -883,7 +994,15 @@ private:
             const auto &prop_name = kv.first;
             const auto &prop_schema = kv.second;
 
-            std::string prop_rule_name = visit(prop_schema, name + (name.empty() ? "" : "-") + prop_name);
+            const std::string prop_rule_base = name + (name.empty() ? "" : "-") + prop_name;
+            std::string prop_rule_name;
+            if (explicit_required ? explicit_required->count(prop_name) > 0 : required.count(prop_name) > 0) {
+                prop_rule_name = visit(prop_schema, prop_rule_base);
+            } else if (!_try_visit(prop_schema, prop_rule_base, prop_rule_name)) {
+                // the property can only be omitted
+                prop_names.push_back(prop_name);
+                continue;
+            }
             prop_kv_rule_names[prop_name] = _add_rule(
                 name + (name.empty() ? "" : "-") + prop_name + "-kv",
                 format_literal(json(prop_name).dump()) + " space \":\" space " + prop_rule_name
@@ -895,12 +1014,15 @@ private:
             }
             prop_names.push_back(prop_name);
         }
-        if ((additional_properties.is_boolean() && additional_properties.get<bool>()) || additional_properties.is_object()) {
-            std::string sub_name = name + (name.empty() ? "" : "-") + "additional";
-            std::string value_rule =
-                additional_properties.is_object() ? visit(additional_properties, sub_name + "-value")
-                : _add_primitive("value", PRIMITIVE_RULES.at("value"));
-
+        const std::string sub_name = name + (name.empty() ? "" : "-") + "additional";
+        std::string value_rule;
+        bool has_additional = additional_properties == true;
+        if (additional_properties.is_object()) {
+            has_additional = _try_visit(additional_properties, sub_name + "-value", value_rule);
+        } else if (has_additional) {
+            value_rule = _add_primitive("value", PRIMITIVE_RULES.at("value"));
+        }
+        if (has_additional) {
             auto key_rule =
                 prop_names.empty() ? _add_primitive("string", PRIMITIVE_RULES.at("string"))
                 : _add_rule(sub_name + "-k", _not_strings(prop_names));
@@ -1108,7 +1230,146 @@ public:
         return format_literal(value.dump());
     }
 
+    // allOf children that describe an object without listing its properties
+    static bool _is_plain_object(const std::vector<json> & schemas) {
+        for (const auto & schema : schemas) {
+            if (!schema.is_object() || (schema.contains("type") && schema["type"] != "object")) {
+                return false;
+            }
+            for (const auto & kv : schema.items()) {
+                if (kv.key() != "type" && kv.key() != "required" && kv.key() != "additionalProperties" &&
+                    kv.key() != "title" && kv.key() != "description") {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Checks an enum value against the type, const and numeric bounds of the schemas
+    static bool _allowed_by_all(const std::vector<json> & schemas, const json & value) {
+        for (const auto & schema : schemas) {
+            if (!schema.is_object()) {
+                continue;
+            }
+            if (schema.contains("const") && schema["const"] != value) {
+                return false;
+            }
+            if (schema.contains("type")) {
+                const json types = schema["type"].is_array() ? schema["type"] : json::array({schema["type"]});
+                bool ok = false;
+                for (const auto & t : types) {
+                    ok = ok || (t == "string"  && value.is_string())  || (t == "boolean" && value.is_boolean()) ||
+                               (t == "null"    && value.is_null())    || (t == "object"  && value.is_object())  ||
+                               (t == "array"   && value.is_array())   || (t == "number"  && value.is_number())  ||
+                               (t == "integer" && value.is_number() && std::floor(value.get<double>()) == value.get<double>());
+                }
+                if (!ok) {
+                    return false;
+                }
+            }
+            if (value.is_number()) {
+                auto bound = [&](const char * key, auto cmp) {
+                    return !schema.contains(key) || !schema[key].is_number() || cmp(value, schema[key]);
+                };
+                if (!bound("minimum",          [](const json & a, const json & b) { return a >= b; }) ||
+                    !bound("maximum",          [](const json & a, const json & b) { return a <= b; }) ||
+                    !bound("exclusiveMinimum", [](const json & a, const json & b) { return a >  b; }) ||
+                    !bound("exclusiveMaximum", [](const json & a, const json & b) { return a <  b; })) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static json _types_of(const json & schema) {
+        return schema["type"].is_array() ? schema["type"] : json::array({schema["type"]});
+    }
+
+    // Merges allOf children without properties into one schema. Keywords that cannot be combined keep the first value.
+    static json _merge_leaves(const std::vector<json> & leaves) {
+        json merged = json::object();
+        for (const auto & leaf : leaves) {
+            for (const auto & kv : leaf.items()) {
+                const auto & key = kv.key();
+                if (!merged.contains(key)) {
+                    merged[key] = kv.value();
+                } else if (key == "type") {
+                    json types = json::array();
+                    for (const auto & a : _types_of(merged)) {
+                        for (const auto & b : _types_of(leaf)) {
+                            if (a == b || (a == "integer" && b == "number")) {
+                                types.push_back(a);
+                            } else if (a == "number" && b == "integer") {
+                                types.push_back(b);
+                            }
+                        }
+                    }
+                    if (types.empty()) {
+                        throw unsatisfiable("No type satisfies all of: " + json(leaves).dump());
+                    }
+                    merged["type"] = types.size() == 1 ? types[0] : types;
+                } else if (key == "minimum" || key == "exclusiveMinimum" || key == "minLength" || key == "minItems") {
+                    merged[key] = std::max(merged[key], kv.value());
+                } else if (key == "maximum" || key == "exclusiveMaximum" || key == "maxLength" || key == "maxItems") {
+                    merged[key] = std::min(merged[key], kv.value());
+                }
+            }
+        }
+        if (merged.contains("const") && !_allowed_by_all(leaves, merged["const"])) {
+            throw unsatisfiable("The constant does not satisfy all of: " + json(leaves).dump());
+        }
+        return merged;
+    }
+
+    // A schema that requires all of the given ones. It is stored as a reference, because it can be recursive.
+    std::map<std::string, std::string> _conjunctions;
+    json _conjunction(const std::vector<json> & schemas) {
+        json all = json::array();
+        auto add = [&](const json & s) {
+            if (std::find(all.begin(), all.end(), s) == all.end()) {
+                all.push_back(s);
+            }
+        };
+        for (const auto & s : schemas) {
+            if (s.contains("$ref") && s["$ref"].is_string() && s["$ref"].get<std::string>().rfind("#/all-of-", 0) == 0) {
+                for (const auto & child : _refs[s["$ref"]]["allOf"]) {
+                    add(child);
+                }
+            } else {
+                add(s);
+            }
+        }
+        if (all.empty()) {
+            return {{"description", "any value"}}; // {} would be converted to an object
+        }
+        if (all.size() == 1) {
+            return all[0];
+        }
+        auto it = _conjunctions.emplace(all.dump(), "#/all-of-" + std::to_string(_conjunctions.size())).first;
+        _refs[it->second] = {{"allOf", all}};
+        return {{"$ref", it->second}};
+    }
+
     std::string visit(const json & schema, const std::string & name) {
+        struct depth_guard {
+            int & depth;
+            ~depth_guard() { depth--; }
+        } guard { _visit_depth };
+        _visit_depth++;
+        if (_visit_depth > 1) {
+            return _visit(schema, name);
+        }
+        try {
+            return _visit(schema, name);
+        } catch (const unsatisfiable & e) {
+            _errors.push_back(e.what());
+            return "";
+        }
+    }
+
+    std::string _visit(const json & schema, const std::string & name) {
         json schema_type = schema.contains("type") ? schema["type"] : json();
         std::string schema_format = schema.contains("format") ? schema["format"].get<std::string>() : "";
         std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
@@ -1162,14 +1423,44 @@ public:
                     schema.contains("additionalProperties") ? schema["additionalProperties"] : json()));
         }
         if ((schema_type.is_null() || schema_type == "object" || schema_type == "string") && schema.contains("allOf")) {
-            std::unordered_set<std::string> required;
+            std::unordered_set<std::string> required;          // these and the properties of all direct children
+            std::set<std::string>           explicit_required; // listed in "required"
             std::vector<std::pair<std::string, json>> properties;
             std::map<std::string, size_t> enum_values;
+            std::map<std::string, json> enum_json;
+            std::vector<json> leaves;  // direct children without properties and enum
+            std::vector<json> objects; // direct children with properties or additionalProperties
+            size_t n_children = schema["allOf"].size();
+            bool has_properties = false;
+            bool has_any_of     = false;
             const std::string& hybrid_name = name;
             std::function<void(const json &, bool)> add_component = [&](const json & comp_schema, bool is_required) {
                 if (comp_schema.contains("$ref")) {
                     add_component(_refs[comp_schema["$ref"]], is_required);
-                } else if (comp_schema.contains("properties")) {
+                    return;
+                }
+                if (is_required) {
+                    if (comp_schema == false) {
+                        throw unsatisfiable("No value satisfies: " + schema.dump());
+                    }
+                    if (comp_schema.empty() || comp_schema.is_boolean()) {
+                        n_children--;
+                        return;
+                    }
+                    if (comp_schema.contains("required") && comp_schema["required"].is_array()) {
+                        for (const auto & item : comp_schema["required"]) {
+                            if (item.is_string()) {
+                                required.insert(item.get<std::string>());
+                                explicit_required.insert(item.get<std::string>());
+                            }
+                        }
+                    }
+                    if (comp_schema.contains("properties") || comp_schema.contains("additionalProperties")) {
+                        objects.push_back(comp_schema);
+                    }
+                }
+                if (comp_schema.contains("properties")) {
+                    has_properties = true;
                     for (const auto & prop : comp_schema["properties"].items()) {
                         properties.emplace_back(prop.key(), prop.value());
                         if (is_required) {
@@ -1183,13 +1474,15 @@ public:
                             enum_values[rule] = 0;
                         }
                         enum_values[rule] += 1;
+                        enum_json[rule] = v;
                     }
-                } else {
-                  // todo warning
+                } else if (is_required) {
+                    leaves.push_back(comp_schema);
                 }
             };
             for (const auto & t : schema["allOf"]) {
                 if (t.contains("anyOf")) {
+                    has_any_of = true;
                     for (const auto & tt : t["anyOf"]) {
                         add_component(tt, false);
                     }
@@ -1200,15 +1493,79 @@ public:
             if (!enum_values.empty()) {
                 std::vector<std::string> enum_intersection;
                 for (const auto & p : enum_values) {
-                    if (p.second == schema["allOf"].size()) {
+                    if (p.second + leaves.size() == n_children && _allowed_by_all(leaves, enum_json[p.first])) {
                         enum_intersection.push_back(p.first);
                     }
                 }
                 if (!enum_intersection.empty()) {
                     return _add_rule(rule_name, "(" + string_join(enum_intersection, " | ") + ") space");
                 }
+                if (!has_properties && !has_any_of && !leaves.empty()) {
+                    throw unsatisfiable("No enum value satisfies: " + schema.dump());
+                }
             }
-            return _add_rule(rule_name, _build_object_rule(properties, required, hybrid_name, json()));
+
+            const bool plain_object = !has_properties && schema_type != "string" && _is_plain_object(leaves) &&
+                                      (!explicit_required.empty() || !objects.empty());
+            if (!has_properties && !plain_object && !leaves.empty()) {
+                if (!schema_type.is_null()) {
+                    leaves.push_back({{"type", schema_type}});
+                }
+                return visit(_merge_leaves(leaves), name);
+            }
+
+            // A property has to satisfy all children that define it, and additionalProperties of the others.
+            // Returns false if the property is not allowed.
+            auto constraints = [&](const std::string & prop_name, std::vector<json> & out) {
+                for (const auto & object : objects) {
+                    if (object.contains("properties") && object["properties"].contains(prop_name)) {
+                        out.push_back(object["properties"][prop_name]);
+                    } else if (object.contains("additionalProperties") && !object.contains("patternProperties")) {
+                        const auto & additional = object["additionalProperties"];
+                        if (additional == false) {
+                            return false;
+                        }
+                        if (additional.is_object() && !additional.empty()) {
+                            out.push_back(additional);
+                        }
+                    }
+                }
+                return true;
+            };
+            for (const auto & prop_name : explicit_required) {
+                if (std::none_of(properties.begin(), properties.end(), [&](const auto & kv) { return kv.first == prop_name; })) {
+                    properties.emplace_back(prop_name, json());
+                }
+            }
+            std::vector<std::pair<std::string, json>> merged;
+            std::set<std::string> done;
+            for (const auto & kv : properties) {
+                const auto & prop_name = kv.first;
+                if (done.count(prop_name)) {
+                    continue;
+                }
+                std::vector<json> all;
+                const bool allowed = constraints(prop_name, all);
+                if (required.count(prop_name)) {
+                    done.insert(prop_name);
+                } else {
+                    all.push_back(kv.second); // from anyOf
+                }
+                if (allowed) {
+                    merged.emplace_back(prop_name, _conjunction(all));
+                } else if (explicit_required.count(prop_name)) {
+                    throw unsatisfiable("No object satisfies: " + schema.dump());
+                }
+            }
+            properties = std::move(merged);
+
+            if (plain_object) {
+                std::vector<json> all;
+                const bool open = constraints("", all);
+                return _add_rule(rule_name, _build_object_rule(properties, required, hybrid_name,
+                    !open ? json(false) : all.empty() ? json(true) : _conjunction(all), &explicit_required));
+            }
+            return _add_rule(rule_name, _build_object_rule(properties, required, hybrid_name, json(), &explicit_required));
         }
         if ((schema_type.is_null() || schema_type == "array") && (schema.contains("items") || schema.contains("prefixItems"))) {
             json items = schema.contains("items") ? schema["items"] : schema["prefixItems"];
@@ -1223,10 +1580,20 @@ public:
                 rule += " \"]\" space";
                 return _add_rule(rule_name, rule);
             }
-            std::string item_rule_name = visit(items, name + (name.empty() ? "" : "-") + "item");
             int min_items = schema.contains("minItems") ? schema["minItems"].get<int>() : 0;
             json max_items_json = schema.contains("maxItems") ? schema["maxItems"] : json();
             int max_items = max_items_json.is_number_integer() ? max_items_json.get<int>() : std::numeric_limits<int>::max();
+
+            if (min_items > max_items) {
+                throw unsatisfiable("No array satisfies: " + schema.dump());
+            }
+            const std::string item_name = name + (name.empty() ? "" : "-") + "item";
+            std::string item_rule_name;
+            if (min_items > 0) {
+                item_rule_name = visit(items, item_name);
+            } else if (!_try_visit(items, item_name, item_rule_name)) {
+                return _add_rule(rule_name, "\"[\" space \"]\" space");
+            }
 
             return _add_rule(rule_name, "\"[\" space " + build_repetition(item_rule_name, min_items, max_items, "\",\" space") + " \"]\" space");
         }
@@ -1244,20 +1611,19 @@ public:
             std::string char_rule = _add_primitive("char", PRIMITIVE_RULES.at("char"));
             int min_len = schema.contains("minLength") ? schema["minLength"].get<int>() : 0;
             int max_len = schema.contains("maxLength") ? schema["maxLength"].get<int>() : std::numeric_limits<int>::max();
+            if (min_len > max_len) {
+                throw unsatisfiable("No string satisfies: " + schema.dump());
+            }
             return _add_rule(rule_name, "\"\\\"\" " + build_repetition(char_rule, min_len, max_len) + " \"\\\"\" space");
         }
         if (schema_type == "integer" && (schema.contains("minimum") || schema.contains("exclusiveMinimum") || schema.contains("maximum") || schema.contains("exclusiveMaximum"))) {
             int64_t min_value = std::numeric_limits<int64_t>::min();
             int64_t max_value = std::numeric_limits<int64_t>::max();
-            if (schema.contains("minimum")) {
-                min_value = schema["minimum"].get<int64_t>();
-            } else if (schema.contains("exclusiveMinimum")) {
-                min_value = schema["exclusiveMinimum"].get<int64_t>() + 1;
+            if (!narrow_integer_range(schema, min_value, max_value)) {
+                throw unsatisfiable("No integer satisfies: " + schema.dump());
             }
-            if (schema.contains("maximum")) {
-                max_value = schema["maximum"].get<int64_t>();
-            } else if (schema.contains("exclusiveMaximum")) {
-                max_value = schema["exclusiveMaximum"].get<int64_t>() - 1;
+            if (min_value == std::numeric_limits<int64_t>::min() && max_value == std::numeric_limits<int64_t>::max()) {
+                return _add_primitive(rule_name == "root" ? "root" : "integer", PRIMITIVE_RULES.at("integer"));
             }
             std::stringstream out;
             out << "(";
