@@ -961,7 +961,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                 for (int j = iq1_first+1; j < iq1_last-1; ++j) scan_row(j, lo, hi);
                 lo &= ~31;
                 hi = std::min(nek1, (hi + 31) & ~31);
-                auto rel_bias = bias_for(iq1_first, iq2, 0, false);
+                auto rel_bias = bias_for(iq1_first, iq2, lo, false);
                 auto M = mask ? (const void *)((const char *)mask + size_t(iq1_first)*stride_m + lo*sizeof(uint16_t)) : nullptr;
                 auto sinksf = sinks ? (const float *)sinks + iq2 : nullptr;
                 if (!iqk_flash_attn_impl(int_type_k, int_type_v,
