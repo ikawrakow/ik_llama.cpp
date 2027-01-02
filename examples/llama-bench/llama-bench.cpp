@@ -2328,6 +2328,8 @@ int main(int argc, char ** argv) {
         inst.extra_args = params.extra_args;
     }
 
+    int exit_code = 0;
+
     llama_model * lmodel = nullptr;
     const cmd_params_instance * prev_inst = nullptr;
     std::vector<llama_token> text;
@@ -2422,9 +2424,10 @@ int main(int argc, char ** argv) {
         }
 
         if (!ok) {
+            // leave the loop: the printers still have to write their footers
             llama_free(ctx);
-            llama_free_model(lmodel);
-            return 1;
+            exit_code = 1;
+            break;
         }
 
         if (params.sweep_memory) {
@@ -2459,5 +2462,5 @@ int main(int argc, char ** argv) {
 
     llama_backend_free();
 
-    return 0;
+    return exit_code;
 }
