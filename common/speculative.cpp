@@ -2319,10 +2319,10 @@ static void common_speculative_apply_draft_affinity(const gpt_params & parsed, c
 
 bool common_speculative_load_draft_model(
         common_params_speculative & params,
-        const gpt_params         & params_base) {
-    if (!params.has_dft()) {
-        return true;
-    }
+        const gpt_params         & params_base,
+        const llama_model        * model) {
+    // without -md, a looped model drafts for itself with one loop
+    const bool self_draft = !params.has_dft();
 
     // never inherit the target affinity flags into the draft copy
     params.cpu_affinity.clear();
@@ -2365,7 +2365,9 @@ bool common_speculative_load_draft_model(
     common_speculative_apply_draft_threads(params, params_dft);
     common_speculative_apply_draft_affinity(params_dft, params);
 
-    LOG_INF("%s: loading draft model '%s'\n", __func__, params_dft.model.c_str());
+    if (!self_draft) {
+        LOG_INF("%s: loading draft model '%s'\n", __func__, params_dft.model.c_str());
+    }
 
     if (params.has_dflash_family_stage() && params.n_ctx > 0) {
         params_dft.n_ctx = params.n_ctx;
@@ -2380,11 +2382,16 @@ bool common_speculative_load_draft_model(
 
     params.mparams_dft.path = params_dft.model;
 
-    llama_model_params mparams_dft = common_model_params_to_llama(params_dft);
-    llama_model * loaded_model = llama_model_load_from_file(params_dft.model.c_str(), mparams_dft);
-    if (loaded_model == nullptr) {
-        LOG_ERR("%s: failed to load draft model '%s'\n", __func__, params.model.c_str());
-        return false;
+    llama_model * loaded_model = nullptr;
+    if (self_draft) {
+        loaded_model = llama_model_get_loop_draft(model);
+    } else {
+        llama_model_params mparams_dft = common_model_params_to_llama(params_dft);
+        loaded_model = llama_model_load_from_file(params_dft.model.c_str(), mparams_dft);
+        if (loaded_model == nullptr) {
+            LOG_ERR("%s: failed to load draft model '%s'\n", __func__, params.model.c_str());
+            return false;
+        }
     }
 
     params.model_dft = loaded_model;
@@ -2551,9 +2558,9 @@ bool common_speculative_finalize_startup(
         return false;
     }
 
-    if (params.has_dft()) {
+    if (params.has_dft() || params.has_stage_type(COMMON_SPECULATIVE_TYPE_DRAFT)) {
         LLAMA_LOG_INFO("\n\n==================================loading DRAFT model==================================\n\n");
-        if (!common_speculative_load_draft_model(params, params_base)) {
+        if (!common_speculative_load_draft_model(params, params_base, model)) {
             return false;
         }
 

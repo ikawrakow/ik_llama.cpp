@@ -4848,6 +4848,50 @@ static void llm_prepare_dory2(llama_model & model) {
     }
 }
 
+static std::unique_ptr<llama_model> llm_make_dory2_loop_draft(const llama_model & model) {
+    const auto & hp = model.hparams;
+    auto draft = std::make_unique<llama_model>();
+
+    draft->arch            = model.arch;
+    draft->hparams         = hp;
+    draft->vocab           = model.vocab;
+    draft->tensors_by_name = model.tensors_by_name;
+    draft->swa_compress    = model.swa_compress;
+    draft->split_mode      = model.split_mode;
+    draft->main_gpu        = model.main_gpu;
+    draft->n_gpu_layers    = model.n_gpu_layers;
+    draft->rpc_servers     = model.rpc_servers;
+    draft->devices         = model.devices;
+    draft->splits          = model.splits;
+    draft->tensor_overrides     = model.tensor_overrides;
+    draft->default_layer_device = model.default_layer_device;
+    draft->buft_layer      = model.buft_layer;
+    draft->layers          = model.layers;
+    draft->tok_embd        = model.tok_embd;
+    draft->output_norm     = model.output_norm;
+    draft->output          = model.output;
+    draft->state_update    = model.state_update;
+    draft->state_update_b  = model.state_update_b;
+
+    auto & dhp = draft->hparams;
+    const uint32_t first = hp.loop_end;
+    const uint32_t skip  = (hp.loop_end - hp.loop_start) * (hp.n_loops - 1);
+    auto drop = [&](auto & v) { v.erase(v.begin() + first, v.begin() + first + skip); };
+    drop(draft->layers);
+    drop(draft->buft_layer);
+    drop(draft->default_layer_device);
+    for (uint32_t il = first; il + skip < hp.n_layer; ++il) {
+        dhp.n_head_arr[il]          = hp.n_head_arr[il + skip];
+        dhp.n_head_kv_arr[il]       = hp.n_head_kv_arr[il + skip];
+        dhp.recurrent_layer_arr[il] = hp.recurrent_layer_arr[il + skip];
+    }
+    dhp.n_loops = 1;
+    dhp.n_layer = dhp.n_layer_all = hp.n_layer - skip;
+
+    llm_prepare_dory2(*draft);
+    return draft;
+}
+
 // Mainline GGUFs store the MiniMax-M3 indexer projections as F32, although their values are usually exact in BF16.
 static void llm_minimaxm3_indexer_to_bf16(llama_model & model, bool uses_mmap) {
     std::vector<ggml_tensor *> exact;
@@ -5008,6 +5052,9 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             if (model.hparams.kv_slot(il) == il) {
                 ++loop_visits[model.hparams.phys_layer(il)];
             }
+        }
+        if (model.use_loop_draft) {
+            for (auto & n : loop_visits) ++n;
         }
     }
     std::vector<double> result(n_layer+1, 0);
@@ -5822,6 +5869,7 @@ static bool llm_load_tensors(
                                     n_seq_max, flash_attn, swa_compress, n_ubatch));
                     }
                     size_t copies = 2*kv + sizeof(ggml_fp16_t)*max_ctx_size*n_ubatch;
+                    if (model.use_loop_draft) copies *= 2;
                     for (auto & mem : device_mem) mem -= std::min(mem, copies);
                 }
                 int id = model.devices.size() - 1;
@@ -6330,6 +6378,9 @@ static bool llm_load_tensors(
     }
     if (model.arch == LLM_ARCH_DORY2) {
         llm_prepare_dory2(model);
+        if (model.use_loop_draft) {
+            model.loop_draft = llm_make_dory2_loop_draft(model);
+        }
     }
     if (!dry_run && model.arch == LLM_ARCH_MINIMAX_M3 && model.dsa) {
         llm_minimaxm3_indexer_to_bf16(model, ml.use_mmap);
@@ -6483,6 +6534,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         model.hparams.vocab_only = params.vocab_only;
 
         model.mtp = params.mtp;
+        model.use_loop_draft = params.loop_draft;
         // MiniMax-M3 sparse attention runs only without GPU devices (see llama_init_from_model), so do not load its indexer
         model.dsa = params.dsa && llama_get_device_count(model, 0) == 0;
 
@@ -6544,6 +6596,10 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         if (params.vocab_only) {
             LLAMA_LOG_INFO("%s: vocab only - skipping tensors\n", __func__);
             return 0;
+        }
+
+        if (model.use_loop_draft && (model.arch != LLM_ARCH_DORY2 || model.hparams.n_loops < 2)) {
+            throw std::runtime_error("the draft stage requires a draft model (-md), or a Dory 2.0 model with two or more loops");
         }
 
         if (!llm_load_tensors(
@@ -10402,6 +10458,7 @@ struct llama_model_params llama_model_default_params() {
         /*.merge_qkv                   =*/ false,
         /*.merge_up_gate_exps          =*/ false,
         /*.mtp                         =*/ false,
+        /*.loop_draft                  =*/ false,
         /*.dsa                         =*/ false,
         /*.dry_run                     =*/ false,
         /*.flash_attn                  =*/ true,
@@ -10732,6 +10789,10 @@ struct llama_model * llama_model_load_from_file(
     llama_all_loaded_models().push_back(model);
 
     return model;
+}
+
+struct llama_model * llama_model_get_loop_draft(const struct llama_model * model) {
+    return model->loop_draft.get();
 }
 
 void llama_free_model(struct llama_model * model) {

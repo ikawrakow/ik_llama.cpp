@@ -1451,7 +1451,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
             throw std::runtime_error("Error: MTP speculative stage requested, but the server was not started with MTP support");
         }
 
-        if (slot.params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_DRAFT) && !params_base.speculative.has_dft()) {
+        if (slot.params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_DRAFT) && !params_base.speculative.model_dft) {
             throw std::runtime_error("Error: draft speculative stage requested, but no draft model is loaded");
         }
 

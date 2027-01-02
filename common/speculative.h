@@ -105,7 +105,8 @@ bool common_speculative_finalize_startup(
 
 bool common_speculative_load_draft_model(
         common_params_speculative & params,
-        const gpt_params         & params_base);
+        const gpt_params         & params_base,
+        const llama_model        * model);
 
 void common_speculative_reset_draft_offload_defaults(gpt_params & params);
 

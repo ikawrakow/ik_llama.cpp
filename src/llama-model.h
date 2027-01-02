@@ -733,6 +733,8 @@ struct llama_model {
     int n_gpu_layers;
 
     bool mtp; // use mtp if is supported by the Model
+    bool use_loop_draft = false;
+    std::unique_ptr<llama_model> loop_draft; // drafts for this model with one loop, borrows its weights
     bool dsa = false; // load the MiniMax-M3 indexer
     bool swa_compress = false; // value the cache-size fit was computed with
     bool fit = false;
