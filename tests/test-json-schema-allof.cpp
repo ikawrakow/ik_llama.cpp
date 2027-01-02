@@ -92,8 +92,21 @@ int main() {
         {R"({"a":"x","b":1})"}, {"{}", R"({"a":1,"b":1})"});
     check(R"({"allOf": [{"anyOf": [{"properties": {"a": {"type": "string"}}}]}, {"required": ["a"]}]})", {R"({"a":"x"})"}, {"{}"});
 
+    // additionalProperties of a child applies to the properties of the others
     check(R"({"allOf": [{"properties": {"a": {"type": "string"}}}, {"required": ["b"], "additionalProperties": {"type": "integer"}}]})",
-        {R"({"a":"x","b":1})"}, {R"({"a":"x"})", R"({"a":"x","b":"x"})"});
+        {R"({"b":1})"}, {R"({"a":"x","b":1})", R"({"a":1,"b":1})", R"({"b":"x"})", "{}"});
+    check(R"({"allOf": [{"properties": {"a": {"type": "number"}}}, {"additionalProperties": {"type": "integer"}}]})", {R"({"a":1})"}, {R"({"a":1.5})"});
+    check(R"({"allOf": [{"properties": {"a": {"type": "string"}}, "additionalProperties": false}, {"properties": {"b": {"type": "string"}}}]})",
+        {R"({"a":"x"})"}, {R"({"b":"x"})", R"({"a":"x","b":"x"})"});
+    check(R"({"allOf": [{"properties": {"a": {"minimum": 3}}}, {"properties": {"a": {"type": "integer"}}}]})",
+        {R"({"a":3})"}, {R"({"a":2})", R"({"a":3,"a":3})"});
+    check(R"({"allOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}], "$defs": {
+        "A": {"properties": {"n": {"anyOf": [{"$ref": "#/$defs/A"}, {"type": "null"}]}, "v": {"type": "integer"}}},
+        "B": {"properties": {"v": {"minimum": 2}}}}})",
+        {R"({"n":null,"v":2})", R"({"n":{"n":null,"v":1},"v":2})"}, {R"({"n":null,"v":1})"});
+    // two recursive schemas: has to terminate
+    grammar(R"({"allOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}], "$defs": {
+        "A": {"properties": {"n": {"$ref": "#/$defs/A"}}}, "B": {"properties": {"n": {"$ref": "#/$defs/B"}}}}})");
     assert(fails(R"({"allOf": [{"type": "object", "required": ["a"], "additionalProperties": false}]})"));
 
     // a child without a type takes the type next to allOf
@@ -102,6 +115,20 @@ int main() {
     // enum with other children
     check(R"({"allOf": [{"enum": [1, 2, "x"]}, {"type": "integer", "minimum": 2}]})", {"2"}, {"1", "3", "\"x\""});
     assert(fails(R"({"allOf": [{"enum": [1, 2]}, {"type": "string"}]})"));
+
+    // other plain types
+    check(R"({"allOf": [{"type": "string"}, {"minLength": 3}]})", {R"("abc")"}, {R"("ab")", "{}"});
+    assert(fails(R"({"allOf": [{"type": "string"}, {"type": "integer"}]})"));
+
+    // a part that nothing satisfies is skipped where it is not needed
+    check(R"({"type": ["integer", "null"], "exclusiveMinimum": 1, "exclusiveMaximum": 2})", {"null"}, {"1", "2"});
+    check(R"({"anyOf": [{"type": "integer", "minimum": 5, "maximum": 1}, {"type": "string"}]})", {R"("x")"}, {"1", "5"});
+    check(R"({"allOf": [{"type": ["integer", "null"]}, {"minimum": 0.2, "maximum": 0.8}]})", {"null"}, {"0", "1"});
+    check(R"({"type": "object", "properties": {"a": {"type": "integer", "minimum": 5, "maximum": 1}, "b": {"type": "null"}}, "additionalProperties": true})",
+        {"{}", R"({"b":null})", R"({"c":1})"}, {R"({"a":1})"});
+    check(R"({"allOf": [{"properties": {"a": {"type": "integer", "minimum": 5, "maximum": 1}, "b": {"type": "null"}}}]})", {R"({"b":null})"}, {R"({"a":1,"b":null})"});
+    check(R"({"type": "array", "items": {"type": "integer", "minimum": 5, "maximum": 1}})", {"[]"}, {"[1]"});
+    assert(fails(R"({"type": "object", "required": ["a"], "properties": {"a": {"type": "integer", "minimum": 5, "maximum": 1}}})"));
 
     return 0;
 }
