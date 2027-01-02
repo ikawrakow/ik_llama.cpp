@@ -481,6 +481,13 @@ typedef struct {
 } block_q8_k128_r16;
 static_assert(sizeof(block_q8_k128_r16) == GGML_Q8_K_R16_ALIGN + 16*128, "wrong q8_k128_r16 block size/padding");
 
+typedef struct {
+    float     d[16];
+    int8_t    scales[16*QK_K/32];
+    uint8_t   qs[16*QK_K];
+} block_q8_b32_r16;
+static_assert(sizeof(block_q8_b32_r16) == 16*sizeof(float) + 16*QK_K/32 + 16*QK_K, "wrong q8_b32_r16 block size/padding");
+
 // (Almost) "true" 2-bit quantization.
 // Due to the need to use blocks as per ggml design, it ends up using
 // 2.0625 bpw because of the 16-bit scale for each block of 256.
@@ -952,7 +959,11 @@ static_assert(sizeof(block_iq5_ks_r16) == 16 + 10*QK8_0, "wrong iq5_ks_r16 block
 #if defined(GGML_COMMON_IMPL_C)
 #include <stdint.h>
 
+#ifdef __cplusplus
+#define GGML_TABLE_BEGIN(type, name, size) static constexpr type name[size] = {
+#else
 #define GGML_TABLE_BEGIN(type, name, size) static const type name[size] = {
+#endif
 #define GGML_TABLE_END() };
 
 #define GGML_COMMON_IMPL
