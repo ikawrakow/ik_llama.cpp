@@ -201,10 +201,10 @@ This mode works with any of the evaluation flavours (`perplexity`, `--kl-diverge
 * **Warned as stale**: the pre-transposed `wk_b_pp` under `-sm graph/attn`, and the runtime-requantized MTP head (`output_extra.weight`) after an `output.weight` reload.
 * **`-rtr` (run-time repacking)**: a warning is emitted at registration - restores write the plain file type and cannot reproduce the repacked state (mathematically equivalent for lossless repacks, but `F16 -> BF16_R16` is lossy), so benchmark results may be inconsistent.
 
-**llama-server specifics.** The `/health` hot-swap hook now only attempts a reload when no slot is processing (best effort - a request arriving concurrently can still race it), and after a successful reload it clears the KV cache, the RAM prompt cache, the per-slot context checkpoints (including spilled checkpoint files) and the cached system prompt KV (re-evaluated on the next request), since all of those were computed with the previous weights. Note that a draft/speculative model and an mtmd projector are separate models with their own files and are not covered by the hot-swap registry.
+**llama-server specifics.** The new `POST /tensors/reload` endpoint reloads changed tensor files on demand when no slot is processing; after a successful reload it clears the KV cache, the RAM prompt cache, the per-slot context checkpoints (including spilled checkpoint files) and the cached system prompt KV (re-evaluated on the next request), since all of those were computed with the previous weights. The old `/health` reload trigger is deprecated but kept for compatibility (it only attempts a reload when no slot is processing, best effort). Note that a draft/speculative model and an mtmd projector are separate models with their own files and are not covered by the hot-swap registry.
 
 ### `examples/server/server.cpp`
-On every health-check (`/health`) request, if `LLAMA_HOTSWAP_ENABLED` is set, the server calls `llama_reload_changed_tensors()`. This provides a convenient, external trigger: simply `touch` or overwrite a tensor’s source GGUF file and poll `/health` to apply the change.
+The preferred external trigger is `POST /tensors/reload`, which calls `llama_reload_changed_tensors()` when `LLAMA_HOTSWAP_ENABLED` is set: `touch` or overwrite a tensor’s source GGUF file and `POST /tensors/reload` to apply the change.  For compatibility the old `/health` hook (polling `/health` also triggers a reload when `LLAMA_HOTSWAP_ENABLED` is set) is deprecated and should not be used by new clients.
 
 ---
 
@@ -376,21 +376,355 @@ Notice that when the script restores a tensor to its original Q4_X shard, the re
 
 ---
 
+
+---
+
+## OOM-Triggered Tensor Downgrade
+
+The hot-swap machinery above is driven externally (a driver swaps files and
+calls `llama_reload_changed_tensors()`). There is also an **automatic** mode
+for memory pressure: when a CUDA allocation fails with out-of-memory on a
+device, a hook picks the largest routed-expert tensor resident on that GPU and
+swaps it to the next smaller quant available in the per-tensor split
+directory, frees the old buffer, and the allocator retries.
+
+### Enabling
+
+| Variable | Purpose |
+|----------|---------|
+| `LLAMA_OOM_SWAP_ENABLED=1` | Enable the OOM hook and (auto) standalone buffers for routed-expert tensors at load. |
+| `LLAMA_CUDA_STANDALONE_TENSORS_ENABLED=1` | Allocate routed-expert tensors in their own buffers at load (off by default; auto-enabled by `LLAMA_OOM_SWAP_ENABLED=1`). Without the OOM hook the buffers are still separate, but no downgrade/restore happens. |
+| `LLAMA_OOM_SWAP_DIR=<path>` | Override the quant split root. If unset, it is derived from the tensor's resolved source path (see below). |
+| `LLAMA_OOM_SWAP_TYPES=IQ3_KT,IQ2_KT,IQ1_KT` | Optional preference order (quant type name or quant directory name). Default: largest smaller quant first. |
+| `LLAMA_OOM_SWAP_MARGIN_MB=N` | Free-memory margin to leave after a swap (default 256 MiB). |
+
+### How the default quant directory is found
+
+The per-tensor layout expected by the hook is:
+
+```
+<split-root>/<quant>/blk/<N>/<tensor>.gguf
+<split-root>/<quant>/<top-level-tensor>.gguf
+```
+
+For example, with the DeepSeek-V4.1-Flash-1214 MXFP4 split:
+
+```
+/opt/deepseek-ai/DeepSeek-V4.1-Flash-1214/split-mxfp4_r8/MXFP4_R8/blk/8/ffn_down_exps.weight.gguf
+```
+
+Given a tensor `blk.8.ffn_down_exps.weight`:
+
+1. Its source path (from the GGUF loader, typically a symlink in a composition
+   directory) is resolved with `realpath()`.
+2. The tensor-relative path is built from the name:
+   `blk.8.ffn_down_exps.weight` -> `blk/8/ffn_down_exps.weight.gguf`;
+   `token_embd.weight` -> `token_embd.weight.gguf`.
+3. If the resolved path ends with `/<rel>`, the prefix is the **quant
+   directory** (e.g. `/opt/.../split-mxfp4_r8/MXFP4_R8`) and its parent is the
+   **split root** (e.g. `/opt/.../split-mxfp4_r8`).
+4. Alternatives are the files `<split-root>/<other-quant>/<rel>` for sibling
+   quant directories (e.g. `/opt/.../split-mxfp4_r8/IQ3_KT/blk/8/ffn_down_exps.weight.gguf`).
+
+If the source file does not resolve to that layout (or it is not a symlink in a
+composition directory), set `LLAMA_OOM_SWAP_DIR` to the split root explicitly.
+
+### Producing the per-tensor split layout
+
+`llama-quantize` itself does **not** write one GGUF per tensor in this layout.
+Use the `gguf-dump` / `gguf-quant.sh` tools from the
+[gguf-quant repository](https://github.com/magikRUKKOLA/gguf-quant):
+
+```bash
+gguf-dump --split-tensors model.gguf /path/to/pool
+# or, for a whole model (all shards):
+gguf-dump --split-tensors shard-00001-of-*.gguf shard-00002-of-*.gguf ... /path/to/pool
+```
+
+`gguf-dump --split-tensors` produces the `<quant>/blk/N/<tensor>.gguf` directory
+tree (one directory per quant type with per-tensor files inside), the
+metadata-only main shard and the per-tensor relative symlinks that make up the
+pool. `gguf-dump --compose <pool>` builds a selection directory on top of the
+pool and `gguf-quant.sh` provides helpers for composing, verifying, swapping,
+and measuring PPL. That is the layout the OOM hook expects; alternatively,
+point `LLAMA_OOM_SWAP_DIR` at a directory tree with the same structure.
+
+`llama-gguf-split --split-max-tensors 1 --no-tensor-first-split <in.gguf> <out>`
+can also split one GGUF into one-tensor-per-file shards (this is what the GGUF
+Tool Suite's `monitor_and_split.sh` uses), but it does not create the per-quant
+directory tree.
+
+### How the swap is chosen
+
+1. On CUDA OOM for device `d` (allocation failure in `cudaMalloc`,
+   `cuMemCreate`, or a kernel launch returning `cudaErrorMemoryAllocation`),
+   the hook runs for device `d`.
+2. Candidate tensors are routed-expert weights
+   (`blk.N.ffn_{down,up,gate}_exps.weight`) resident on device `d` whose
+   buffers are private (per-tensor buffers created at load) and whose source
+   file has smaller-quant alternatives.
+3. Alternatives are discovered as described above from the resolved source path
+   and sibling quant directories.
+4. The largest smaller quant is picked first (`MXFP4_R8 -> IQ3_KT -> IQ2_KT ->
+   IQ1_KT` as available), so repeated OOMs degrade gradually.
+5. The hook keeps downgrading until `requested_size + LLAMA_OOM_SWAP_MARGIN_MB`
+   fits, leaving headroom for subsequent allocations and kernel launches.
+
+### Buffer lifecycle
+
+- At load, when `LLAMA_OOM_SWAP_ENABLED=1` (or
+  `LLAMA_CUDA_STANDALONE_TENSORS_ENABLED=1`), routed-expert tensors are
+  allocated in their own CUDA buffers instead of the per-device shared buffer.
+  This is what makes freeing a tensor return VRAM: the shared load-time buffer
+  cannot shrink.
+- Because the original buffer may be freed by a downgrade, returning to the
+  original quant does not rely on the original buffer still existing: the
+  snapshot keeps the original file path/type/nbytes and reload reads the data
+  back from that file into a freshly allocated buffer when needed.
+- The swap frees the old buffer **before** allocating the smaller one
+  (rolling back to the old buffer if the new allocation fails).
+- Graph-split tensors are also supported: each split's per-device buffer is
+  freed and replaced; the new type's block size must divide every split slice.
+- The hot-swap snapshot (`original_buffer`, `original_type`, `original_splits`,
+  `src.path`) is updated to the new storage, and the CUDA graph cache is
+  invalidated so the next evaluation re-captures with the new pointers.
+
+### Logging
+
+Every swap emits:
+
+```
+oom-swap: downgraded '<tensor>' on device <N>: <old_type> (<old MiB>) -> <new_type> (<new MiB>), freed <X MiB>
+```
+
+`grep "oom-swap:" <log>` gives the full history of which tensor on which device
+was changed to which quant. Example:
+
+```
+oom-swap: downgraded 'blk.5.ffn_up_exps.weight' on device 1: mxfp4_r8 (2295.0 MiB) -> iq2_kt (1150.9 MiB), freed 1144.1 MiB
+oom-swap: downgraded 'blk.10.ffn_up_exps.weight' on device 2: mxfp4_r8 (2295.0 MiB) -> iq3_kt (1690.9 MiB), freed 604.1 MiB
+```
+
+### Kernel-launch OOM retry
+
+A CUDA kernel launch can fail with `cudaErrorMemoryAllocation` when the
+device is exactly full. `ggml_cuda_op_mul_mat_id()` checks the launch result,
+invokes the OOM hook, and retries the `mul_mat_vec_q_id` launch (up to 16
+times). Combined with the default 256 MiB margin this avoids the
+`CUDA_CHECK` abort seen with high batch sizes and `--fit-margin 0`.
+
+### Restoring the original quant (llama-server)
+
+The hook records the original source file/type/nbytes of every tensor it
+downgrades. The neutral `/tensors/*` endpoints expose and undo the downgrades;
+the old `/oom-swap/*` routes are deprecated aliases kept for compatibility:
+
+- `GET /tensors/swap` (alias `GET /oom-swap/info`) lists only the
+  OOM-downgraded (swapped) tensors. It returns JSON:
+
+```json
+{
+  "oom_swap_enabled": true,
+  "margin_mb": 256,
+  "downgraded_count": 1,
+  "tensors": [
+    {
+      "name": "blk.25.ffn_down_exps.weight",
+      "type": "iq4_kt",
+      "original_type": "mxfp4_r8",
+      "nbytes": 2167675008,
+      "devices": [5],
+      "buffer": "0x...",
+      "downgraded": true,
+      "original_path": "/opt/.../split-mxfp4_r8/MXFP4_R8/blk/25/ffn_down_exps.weight.gguf",
+      "source_path": "/opt/.../split-mxfp4_r8/IQ4_KT/blk/25/ffn_down_exps.weight.gguf"
+    }
+  ]
+}
+```
+
+  Each entry has `name`, current `type`, `original_type`, `nbytes`, `devices`
+  (CUDA device indices), `downgraded` (always `true` here), `original_path` and
+  `source_path`. CPU-resident tensors have `"devices": []`.
+
+- `GET /tensors/info` (alias `GET /oom-swap/tensors`) lists **all** loaded
+  tensors (downgraded or not), with the same fields plus `"downgraded": false`
+  for untouched tensors.
+
+- `POST /tensors/restore` (alias `POST /oom-swap/restore`) restores every
+  OOM-downgraded tensor to its original
+  quant from the original file (allocation must fit; if it does not, the tensor
+  stays downgraded and its record remains). On success it clears the KV cache,
+  cached prompts, slot checkpoints and system prompt KV (same as a hot-swap
+  reload) and returns:
+
+```json
+{"status": "restored", "restored": 12}
+```
+
+  If there is nothing downgraded: `{"status": "noop", "restored": 0}`.
+  The endpoint is refused (503) while any slot is processing.
+
+- `POST /tensors/reload` reloads tensors whose source files changed on disk
+  (hot-swap, requires `LLAMA_HOTSWAP_ENABLED=1`), clears the caches and
+  returns `{"status":"reloaded","reloaded":true}` or
+  `{"status":"noop","reloaded":false}`.  It is refused (503) while any slot
+  is processing.
+
+### Reproducing the OOM fallback
+
+The commands below were run on an 8x RTX 3090 host with the
+DeepSeek-V4.1-Flash-1214 MXFP4 original split (`split-mxfp4_r8`), 1K batches.
+
+1. **Baseline full-wiki perplexity** (ctx 512, full `wiki.test.raw`, no `--chunks`):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 LLAMA_OOM_SWAP_ENABLED=1 \
+/opt/ik_llama.cpp/ik_llama.cpp/build/bin/llama-perplexity \
+  --model /opt/deepseek-ai/DeepSeek-V4.1-Flash-1214/split-mxfp4_r8/DeepSeek-V4.1-Flash-1214-MXFP4_R8-weights-00001-of-01045.gguf \
+  --ngram-file /opt/deepseek-ai/DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1214-MXFP4-ngram.gguf \
+  --fit -ngl 99 --fit-margin 0 \
+  -c 512 -b 1024 -ub 1024 \
+  -ctk q8_0 -ictk q8_0 -fa on \
+  -f /opt/ik_llama.cpp/wiki.test.raw -t 64
+```
+
+2. **OOM-triggering sweep-bench** (ctx 131072, `--fit-margin 0`, 12 swaps):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 LLAMA_OOM_SWAP_ENABLED=1 \
+/opt/ik_llama.cpp/ik_llama.cpp/build/bin/llama-sweep-bench \
+  --model /opt/deepseek-ai/DeepSeek-V4.1-Flash-1214/split-mxfp4_r8/DeepSeek-V4.1-Flash-1214-MXFP4_R8-weights-00001-of-01045.gguf \
+  --ngram-file /opt/deepseek-ai/DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1214-MXFP4-ngram.gguf \
+  --fit -ngl 99 --fit-margin 0 \
+  -c 131072 -b 1024 -ub 1024 \
+  -ctk q8_0 -ictk q8_0 -fa on \
+  --sweep-stride 16 --warmup-batch -n 128 -t 64
+```
+
+3. **OOM-triggering sweep-bench** (ctx 65536, 1 swap):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 LLAMA_OOM_SWAP_ENABLED=1 \
+/opt/ik_llama.cpp/ik_llama.cpp/build/bin/llama-sweep-bench \
+  --model /opt/deepseek-ai/DeepSeek-V4.1-Flash-1214/split-mxfp4_r8/DeepSeek-V4.1-Flash-1214-MXFP4_R8-weights-00001-of-01045.gguf \
+  --ngram-file /opt/deepseek-ai/DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1214-MXFP4-ngram.gguf \
+  --fit -ngl 99 --fit-margin 0 \
+  -c 65536 -b 1024 -ub 1024 \
+  -ctk q8_0 -ictk q8_0 -fa on \
+  --sweep-stride 8 --warmup-batch -n 128 -t 64
+```
+
+4. **Full-offload balanced model sweep** (actual flags from `run-ik_llama.cpp.sh` + `run-sweep-test.env`: GPUS `3 4 5 6 7 2 1 0`, THREADS=64, SWEEP_CTX=4096, SWEEP_BATCH=1024, SWEEP_UBATCH=1024, SWEEP_N=128):
+
+```bash
+CUDA_VISIBLE_DEVICES=3,4,5,6,7,2,1,0 LLAMA_OOM_SWAP_ENABLED=1 \
+/opt/ik_llama.cpp/ik_llama.cpp/build/bin/llama-sweep-bench \
+  --mlock -wgt 1 --seed 42 \
+  --model /opt/deepseek-ai/DeepSeek-V4.1-Flash-1214/deepseek-balanced-1m-2.492bpw-35329550de4db9d3/DeepSeek-V4.1-Flash-1214-MXFP4_R8-weights-00001-of-01045.gguf \
+  --ngram-file /opt/deepseek-ai/DeepSeek-V4.1-Flash-1214/deepseek-balanced-1m-2.492bpw-35329550de4db9d3/../DeepSeek-V4.1-Flash-1214-MXFP4-ngram.gguf \
+  --defer-ple --alias DeepSeek-V4.1-Flash-1214 \
+  --reasoning on --reasoning-format deepseek \
+  --chat-template-kwargs '{"reasoning_effort":"high"}' \
+  --swa-compress -cram 24576 --ctx-checkpoints 100 \
+  --ctx-checkpoints-interval 24576 --ctx-checkpoints-live-n 8 \
+  --ctx-size 4096 --keep -1 --slot-prompt-similarity 0.5 \
+  -b 1024 -ub 1024 --temp 1.0 --top-p 1.0 --top-k 200 --min-p 0.01 \
+  --dry-multiplier 0.05 --dry-base 1.75 --dry-allowed-length 1120 \
+  --dry-penalty-last-n 2240 -ctk q8_0 -ictk q8_0 \
+  -fidx -ptcall -amb 128 -mea 128 \
+  --split-mode layer --graph-reduce-type bf16 \
+  -ger -smgs -sas -fa on --threads 64 \
+  -ngl 99 --dry-sequence-breaker none -n 128
+```
+
+5. **Server endpoints**:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 LLAMA_OOM_SWAP_ENABLED=1 \
+/opt/ik_llama.cpp/ik_llama.cpp/build/bin/llama-server \
+  --model /opt/deepseek-ai/DeepSeek-V4.1-Flash-1214/split-mxfp4_r8/DeepSeek-V4.1-Flash-1214-MXFP4_R8-weights-00001-of-01045.gguf \
+  --ngram-file /opt/deepseek-ai/DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1214-MXFP4-ngram.gguf \
+  --fit -ngl 99 --fit-margin 0 \
+  -c 131072 -b 1024 -ub 1024 \
+  -ctk q8_0 -ictk q8_0 -fa on --split-mode layer \
+  --host 127.0.0.1 --port 8080
+
+curl http://127.0.0.1:8080/tensors/info
+curl http://127.0.0.1:8080/tensors/swap
+curl -X POST http://127.0.0.1:8080/tensors/reload
+curl -X POST http://127.0.0.1:8080/tensors/restore
+# deprecated aliases:
+curl http://127.0.0.1:8080/oom-swap/info
+curl -X POST http://127.0.0.1:8080/oom-swap/restore
+```
+
+### Validation (OOM-triggering runs only)
+
+On 8x RTX 3090 with the DeepSeek-V4.1-Flash-1214 MXFP4 original split
+(`--fit -ngl 99 --fit-margin 0`, `LLAMA_OOM_SWAP_ENABLED=1`):
+
+| Config | ctx | b/ub | split mode | swaps | Result |
+|---|---:|---:|---|---:|---|
+| sweep-bench | 65536 | 1024 | layer | 1 | PP 415.5 t/s, TG 27.7 t/s |
+| sweep-bench | 131072 | 1024 | layer | 12 | PP 388.9 t/s, TG 26.2 t/s |
+| perplexity (full wiki) | 512 | 1024 | layer | 0 | baseline PPL 3.0855 +/- 0.01688 |
+| perplexity (full wiki, higher batch) | 512 | 2048/2048 | layer | 5 | PPL 3.2113 +/- 0.01807 |
+| perplexity (full wiki, balanced 2.492 bpw) | 512 | 1024 | layer | 0 | baseline PPL 3.4802 +/- 0.01963 |
+| perplexity (full wiki, balanced 2.492 bpw, higher batch) | 512 | 8192/4096 | layer | 1 | PPL 3.4852 +/- 0.01963 |
+
+### Combining hot-swap and OOM-swap
+
+Both modes can be enabled together (`LLAMA_HOTSWAP_ENABLED=1
+LLAMA_OOM_SWAP_ENABLED=1`). They share the `reload_info` registry and are
+serialized by an internal mutex.
+
+- OOM swap keeps `src.path` pointing at the original source file; the smaller
+  quant file currently in use is tracked in `src.current_path`, and the
+  original path/type/nbytes are kept in `oom_swap_records`.
+- Hot-swap file-mtime tracking therefore still follows the original file. If a
+  hot-swap reload returns a tensor to its snapshot type after the snapshot
+  buffer was freed by an OOM swap, `reload_tensor()` allocates a fresh buffer
+  and reloads the data from the saved original file path.
+- If hot-swap already restored a tensor to its original quant, the stale
+  `oom_swap_records` entry is dropped on the next `/tensors/restore` (or `/oom-swap/restore`).
+
+### Notes and limitations
+
+- Only tensors currently resident on a GPU can be downgraded. Tensors `--fit`
+  placed on CPU (e.g. the MXFP4 original split on 8x24 GB GPUs) are not
+  affected.
+- The hook is skipped while a CUDA graph is being captured, because
+  `cudaMalloc`/`cudaFree` are not allowed during capture. The margin leaves
+  enough headroom for the capture and later launches.
+- The downgrade is destructive (quality drops) and stays in effect until
+  `POST /tensors/restore` (or `llama_oom_swap_restore_all()`) is called; the
+  restore requires enough VRAM for the original quants.
+- The hook is global; it iterates `llama_all_loaded_models()` and swaps in the
+  first model that has a candidate on the OOM device.
+
+---
+
 ## Summary of Changed Files
 
 | File | Change |
 |------|--------|
 | `examples/perplexity/perplexity.cpp` | Hot-swap loop + pre-reload script execution. |
-| `examples/server/server.cpp` | Trigger reload on `/health` when env var is set. |
+| `examples/server/server.cpp` | Trigger reload on `POST /tensors/reload` (the old `/health` trigger is deprecated but kept); add `/tensors/info` (all tensors), `/tensors/swap` (downgraded tensors), `/tensors/restore` (restore original quants); `/oom-swap/*` are deprecated aliases. |
 | `ggml/include/ggml-cuda.h` | Add `ggml_backend_cuda_invalidate_graphs()`. |
 | `ggml/include/ggml.h` | Conditional `GGML_MAX_SRC` override. |
 | `ggml/src/CMakeLists.txt` | Propagate `GGML_MAX_SRC` compile definition. |
 | `ggml/src/ggml-cuda.cu` | Implement graph invalidation; debug prints for split tensors. |
 | `ggml/src/ggml.c` | Debug print in `ggml_mul_mat_id` for shape mismatches. |
-| `include/llama.h` | Declare `llama_reload_changed_tensors()`. |
+| `include/llama.h` | Declare `llama_reload_changed_tensors()`, `llama_oom_swap_restore_all()`, `llama_oom_swap_info_json()`. |
 | `src/llama-mmap.cpp/h` | Expose `llama_file::get_path()` so reload registry knows the source file path. |
 | `src/llama-model.h` | Add `std::unique_ptr<reload_info> reload` to `llama_model`. |
 | `src/llama-reload-info.h` | **New.** Defines `tensor_reload_source`, `reload_state`, and `reload_info` registry. |
 | `src/llama-reload.cpp` | **New.** Core implementation: GGUF header parser, snapshot, reload, MoE resync, buffer management, CPU fallback, shape verification. |
 | `src/llama.cpp` | Wire reload registry into `llama_model_load`; reset cached compute graphs (`ctx->prev` / `ctx->prev_mtp`) on reload; export C API. |
 | `src/CMakeLists.txt` | Propagate `GGML_MAX_SRC` compile definition. |
+| `ggml/include/ggml-cuda.h` | Add OOM hook API, buffer-type device helpers, `ggml_backend_cuda_invalidate_all_graphs()`. |
+| `ggml/src/ggml-cuda.cu` | OOM hook invocation in device malloc / VMM / kernel-launch retry; per-tensor preallocation support; capture-depth guard. |
+| `src/llama-reload-info.h` | OOM swap declarations and alternative-quant cache. |
+| `src/llama-reload.cpp` | OOM swap implementation: candidate discovery, buffer free/realloc, split-tensor support, margin, snapshot update. |
+| `src/llama.cpp` | Preallocate routed-expert tensors; register hook; load preallocated tensors from buffer-less contexts. |

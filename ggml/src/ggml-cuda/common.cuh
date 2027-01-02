@@ -929,6 +929,9 @@ struct ggml_cuda_type_traits<GGML_TYPE_TQP7> {
 
 struct ggml_backend_cuda_context;
 
+bool ggml_cuda_invoke_oom_hook(int device, size_t size);
+bool ggml_cuda_oom_hook_active();
+
 struct ggml_cuda_device_info {
     int device_count;
 
@@ -1087,7 +1090,13 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handle(int device) {
         if (cublas_handles[device] == nullptr) {
             ggml_cuda_set_device(device);
-            CUBLAS_CHECK(cublasCreate(&cublas_handles[device]));
+            cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+            for (int attempt = 0; attempt < 16; ++attempt) {
+                st = cublasCreate(&cublas_handles[device]);
+                if (st != CUBLAS_STATUS_ALLOC_FAILED) break;
+                if (!ggml_cuda_oom_hook_active() || !ggml_cuda_invoke_oom_hook(device, 0)) break;
+            }
+            CUBLAS_CHECK(st);
             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device], CUBLAS_TF32_TENSOR_OP_MATH));
         }
         return cublas_handles[device];

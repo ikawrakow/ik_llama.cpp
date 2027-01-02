@@ -24,6 +24,17 @@ extern "C" {
 GGML_API GGML_CALL ggml_backend_t ggml_backend_cuda_init(int device, const void * params, const void * model);
 GGML_API GGML_CALL bool ggml_backend_cuda_oom_recovery_enabled(const void * params);
 
+// Called when a device allocation fails with out-of-memory.
+// `device` is the GPU that ran out of memory, `size` the failed request.
+// Returning true means the hook released memory and the allocation is retried.
+typedef bool (*ggml_backend_cuda_oom_hook_t)(int device, size_t size, void * user_data);
+GGML_API GGML_CALL void ggml_backend_cuda_set_oom_hook(ggml_backend_cuda_oom_hook_t hook, void * user_data);
+
+// buffer-type helpers: is the buffer type a CUDA (or CUDA split) one, and on which device?
+// Returns -2 for the split buffer type, -1 for non-CUDA buffer types.
+GGML_API GGML_CALL bool ggml_backend_cuda_buft_is_cuda(ggml_backend_buffer_type_t buft);
+GGML_API GGML_CALL int  ggml_backend_cuda_buft_get_device(ggml_backend_buffer_type_t buft);
+
 GGML_API GGML_CALL bool ggml_backend_is_cuda(ggml_backend_t backend);
 
 // device buffer
@@ -46,6 +57,7 @@ GGML_API GGML_CALL void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 GGML_API GGML_CALL void ggml_backend_cuda_log_set_callback(ggml_log_callback log_callback, void * user_data);
 
 GGML_API GGML_CALL void ggml_backend_cuda_invalidate_graphs(const void * model);
+GGML_API GGML_CALL void ggml_backend_cuda_invalidate_all_graphs(void);
 
 GGML_API GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float * src, void * dst, int64_t nrows, int64_t n_per_row, int64_t nslice, const float * imatrix);
 
