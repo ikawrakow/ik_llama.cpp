@@ -1213,6 +1213,10 @@ public:
             }
             if (properties.empty() && !leaves.empty()) {
                 if (leaves.size() == 1) {
+                    // the type next to allOf still applies to a child without its own type
+                    if (!schema_type.is_null() && leaves[0].is_object() && !leaves[0].contains("type")) {
+                        leaves[0]["type"] = schema_type;
+                    }
                     return visit(leaves[0], name);
                 }
                 bool all_numeric = true;

@@ -58,6 +58,14 @@ int main() {
 
     assert(fails(R"({"allOf": [{"type": "integer", "minimum": 9}, {"type": "integer", "maximum": 5}]})"));
 
+    // a child without a type takes the type next to allOf
+    expect("allOf with a string constraint next to a string type",
+        R"({"type": "string", "allOf": [{"minLength": 3}]})",
+        grammar(R"({"type": "string", "minLength": 3})"));
+    expect("allOf with a typeless child next to an object type",
+        R"({"type": "object", "allOf": [{"required": ["a"]}]})",
+        grammar(R"({"type": "object"})"));
+
     // object children keep the existing merge
     const auto obj = grammar(R"({"allOf": [{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
                                             {"properties": {"b": {"type": "integer"}}}]})");
