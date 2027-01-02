@@ -33,8 +33,33 @@ ggml_cgraph * llm_build_context::build_bert() {
     inpL = llm_build_norm(ctx0, inpL, hparams, model.tok_norm, model.tok_norm_b, LLM_NORM, cb, -1);
     cb(inpL, "inp_norm", -1);
 
+    // With flash attention and every sequence of the batch in one contiguous run of tokens,
+    // attention is computed per sequence: no mask, no padding, and the cost is the sum of
+    // len_s^2 instead of n_tokens^2 when several texts are packed into one batch.
+    std::vector<std::pair<int, int>> seq_runs; // (first token, number of tokens)
+    // the CUDA kernels need more padding than there is between the sequences, see fa_kv_padding()
+    if (cparams.flash_attn && fa_kv_padding() == 32 && batch.seq_id && batch.n_seq_id && n_tokens > 0) {
+        std::vector<llama_seq_id> seen;
+        bool ok = true;
+        for (int i = 0; i < n_tokens && ok; ++i) {
+            if (batch.n_seq_id[i] != 1) { ok = false; break; }
+            const llama_seq_id sid = batch.seq_id[i][0];
+            if (i > 0 && sid == batch.seq_id[i-1][0]) {
+                seq_runs.back().second++;
+                continue;
+            }
+            for (auto s : seen) if (s == sid) { ok = false; break; }
+            seen.push_back(sid);
+            seq_runs.push_back({i, 1});
+        }
+        // max_nodes() has room for n_seq_max sequences
+        if (!ok || seq_runs.size() > cparams.n_seq_max) seq_runs.clear();
+    }
+    const bool per_seq_attn = !seq_runs.empty();
+
     // KQ_mask (mask for 1 head, it will be broadcasted to all heads)
-    struct ggml_tensor * KQ_mask = cparams.flash_attn ? build_inp_KQ_mask_enc_fa() : build_inp_KQ_mask(false);
+    struct ggml_tensor * KQ_mask = per_seq_attn ? nullptr
+                                 : cparams.flash_attn ? build_inp_KQ_mask_enc_fa() : build_inp_KQ_mask(false);
 
     // iterate layers
     for (int il = 0; il < n_layer; ++il) {
@@ -92,7 +117,29 @@ ggml_cgraph * llm_build_context::build_bert() {
             cb(Kcur, "Kcur", il);
         }
 
-        if (cparams.flash_attn) {
+        if (per_seq_attn) {
+            struct ggml_tensor * Kh = ggml_cast(ctx0, Kcur, GGML_TYPE_F16);
+            struct ggml_tensor * Vh = ggml_cast(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), GGML_TYPE_F16);
+            std::vector<ggml_tensor *> parts;
+            parts.reserve(seq_runs.size());
+            for (auto [i0, len] : seq_runs) {
+                auto q = ggml_permute(ctx0, ggml_view_3d(ctx0, Qcur, n_embd_head, n_head,    len, Qcur->nb[1], Qcur->nb[2], i0*Qcur->nb[2]), 0, 2, 1, 3);
+                auto k = ggml_permute(ctx0, ggml_view_3d(ctx0, Kh,   n_embd_head, n_head_kv, len, Kh->nb[1],   Kh->nb[2],   i0*Kh->nb[2]),   0, 2, 1, 3);
+                auto v = ggml_permute(ctx0, ggml_view_3d(ctx0, Vh,   n_embd_head, n_head_kv, len, Vh->nb[1],   Vh->nb[2],   i0*Vh->nb[2]),   0, 2, 1, 3);
+                auto o = ggml_flash_attn_ext(ctx0, q, k, v, nullptr, 1.0f/sqrtf(float(n_embd_head)), hparams.f_max_alibi_bias, 0.0f);
+                ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
+                parts.push_back(ggml_reshape_2d(ctx0, o, n_embd_gqa, len));
+            }
+            // pairwise concatenation along the token dimension (log2(n_seq) copies instead of n_seq)
+            while (parts.size() > 1) {
+                std::vector<ggml_tensor *> next;
+                for (size_t j = 0; j + 1 < parts.size(); j += 2) next.push_back(ggml_concat(ctx0, parts[j], parts[j+1], 1));
+                if (parts.size() % 2) next.push_back(parts.back());
+                parts.swap(next);
+            }
+            cur = parts[0];
+            cb(cur, "fa", il);
+        } else if (cparams.flash_attn) {
             // non-causal flash attention: K/V in F16, no transposed V copy, no n_tokens x n_tokens KQ tensor
             // K/V are padded to the width of the mask (see build_inp_KQ_mask_enc_fa)
             const int n_pad = int(KQ_mask->ne[0] - n_tokens);

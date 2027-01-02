@@ -739,6 +739,8 @@ static void why_not_reuse_previous(const llama_batch & u_batch, const llama_cont
 
 bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) {
     if (!cparams.graph_reuse) return false;
+    // encoder graphs and mean pooling depend on the sequence layout of the batch
+    if (!model.hparams.causal_attn || (cparams.embeddings && cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN)) return false;
     if (qsa_pooled_stale) return false; // the rebuild needs a graph with the full pooling window
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
     if (!the_prev || !the_prev->graph) return false;
@@ -992,6 +994,10 @@ int llama_context::max_nodes(int n_tokens, int n_kv) const {
         max_nodes += 8 * model.hparams.n_layer * (cparams.n_seq_max - 1);
     }
     max_nodes += llama_openpangu_chunked_graph_nodes(model, cparams, n_tokens, n_kv);
+    if (!model.hparams.causal_attn && cparams.flash_attn) {
+        // build_bert: per-sequence attention adds about 10 nodes per sequence and layer
+        max_nodes += 10 * model.hparams.n_layer * std::max<int>(1, std::min<int>(n_tokens, cparams.n_seq_max));
+    }
     if (model.arch == LLM_ARCH_MINIMAX_M3 && !kv_self.kr_l.empty()) {
         // build_minimaxm3 scores each MINIMAXM3_MSA_SCORE_CHUNK query rows separately, 16 nodes per chunk and layer
         max_nodes += 16*model.hparams.n_layer*((n_tokens + MINIMAXM3_MSA_SCORE_CHUNK - 1)/MINIMAXM3_MSA_SCORE_CHUNK);
@@ -8277,9 +8283,11 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_mean->buffer));
 
         float * data = (float *) lctx.inp_mean->data;
-        memset(lctx.inp_mean->data, 0, n_tokens * n_tokens * ggml_element_size(lctx.inp_mean));
+        const int64_t n_rows = lctx.inp_mean->ne[1];
+        memset(lctx.inp_mean->data, 0, ggml_nbytes(lctx.inp_mean));
 
         const auto rows = llama_pooled_rows(batch);
+        GGML_ASSERT((int64_t) rows.size() <= n_rows);
 
         std::vector<uint64_t> sum(n_tokens, 0);
         for (int i = 0; i < n_tokens; ++i) {
