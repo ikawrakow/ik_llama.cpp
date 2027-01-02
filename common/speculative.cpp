@@ -583,28 +583,22 @@ struct common_speculative_state_draft : public common_speculative_state {
         // prepare a batch to evaluate any new tokens in the prompt
         common_batch_clear(batch);
 
-        for (size_t i = i_start + reuse_n; i < prompt_cur.size(); ++i) {
+        for (size_t i = i_start + reuse_n; i <= prompt_cur.size(); ++i) {
             //LOG_DBG("i = %d, i_start = %d, reuse_n = %d, i - i_start = %d, id = %6d\n", i, i_start, reuse_n, i - i_start, prompt_cur[i]);
-            common_batch_add(batch, prompt_cur[i], i - i_start, { 0 }, false);
+            if (batch.n_tokens == (int) llama_n_batch(ctx_dft)) {
+                //LOG_DBG("%s: draft prompt batch: %s\n", __func__, string_from(ctx, batch).c_str());
 
-            prompt_dft.push_back(prompt_cur[i]);
+                llama_decode(ctx_dft, batch);
+                common_batch_clear(batch);
+            }
+            const bool is_last = i == prompt_cur.size();
+            prompt_dft.push_back(is_last ? id_last : prompt_cur[i]);
+            common_batch_add(batch, prompt_dft.back(), i - i_start, { 0 }, is_last);
         }
 
-        // we should rarely end-up here during normal decoding
-        if (batch.n_tokens > 0) {
-            //LOG_DBG("%s: draft prompt batch: %s\n", __func__, string_from(ctx, batch).c_str());
-
-            llama_decode(ctx_dft, batch);
-        }
-
-        const llama_pos n_past = prompt_dft.size();
+        const llama_pos n_past = prompt_dft.size() - 1;
 
         LOG_DBG("%s: n_past = %d\n", __func__, n_past);
-
-        common_batch_clear(batch);
-        common_batch_add  (batch, id_last, n_past, { 0 }, true);
-
-        prompt_dft.push_back(id_last);
 
         //LOG_DBG("%s: draft prompt: %s\n", __func__, string_from(ctx_dft, prompt_dft).c_str());
 
@@ -620,7 +614,7 @@ struct common_speculative_state_draft : public common_speculative_state {
         for (int i = 0; i < params.n_max; ++i) {
             common_batch_clear(batch);
 
-            common_sampler_sample(smpl, ctx_dft, 0, true);
+            common_sampler_sample(smpl, ctx_dft, -1, true);
 
             const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
