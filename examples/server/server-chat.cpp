@@ -1,7 +1,9 @@
 #include "server-chat.h"
 #include "server-common.h"
 
+#include <cctype>
 #include <sstream>
+#include <string_view>
 
 json server_chat_convert_responses_to_chatcmpl(const json& response_body) {
     if (!response_body.contains("input")) {
@@ -274,6 +276,201 @@ json server_chat_convert_responses_to_chatcmpl(const json& response_body) {
     return chatcmpl_body;
 }
 
+struct anthropic_local_command_scan {
+    std::string text;
+    int thinking = 0; // 1 = off, -1 = on, 0 = not mentioned
+    bool stripped = false;
+};
+
+static std::string anthropic_trim_ws(std::string_view s) {
+    const size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    const size_t last = s.find_last_not_of(" \t\r\n");
+    return std::string(s.substr(first, last - first + 1));
+}
+
+static int anthropic_parse_thinking_arg(std::string_view args) {
+    int thinking = 0;
+    size_t pos = 0;
+    while (pos < args.size()) {
+        while (pos < args.size() && std::isspace(static_cast<unsigned char>(args[pos]))) {
+            ++pos;
+        }
+        if (pos >= args.size()) {
+            break;
+        }
+        const size_t start = pos;
+        while (pos < args.size() && !std::isspace(static_cast<unsigned char>(args[pos])) && args[pos] != '=') {
+            ++pos;
+        }
+        const std::string_view key = args.substr(start, pos - start);
+        while (pos < args.size() && std::isspace(static_cast<unsigned char>(args[pos]))) {
+            ++pos;
+        }
+        if (pos < args.size() && args[pos] == '=') {
+            ++pos;
+            while (pos < args.size() && std::isspace(static_cast<unsigned char>(args[pos]))) {
+                ++pos;
+            }
+            const size_t vstart = pos;
+            while (pos < args.size() && !std::isspace(static_cast<unsigned char>(args[pos]))) {
+                ++pos;
+            }
+            const std::string_view val = args.substr(vstart, pos - vstart);
+            if (key == "thinking") {
+                if (val == "false") thinking = 1;
+                else if (val == "true") thinking = -1;
+            }
+        }
+    }
+    return thinking;
+}
+
+// Claude Code's /config thinking=false is conversation text, not an API field:
+// <command-name>/config</command-name>, <command-args>thinking=false</command-args>,
+// and <local-command-stdout>Set Thinking mode to false</local-command-stdout>.
+// Strip those blocks and return the last recognised thinking setting.
+static anthropic_local_command_scan scan_anthropic_local_commands(const std::string & text) {
+    struct tag_desc { std::string_view open; std::string_view close; };
+    static constexpr tag_desc tags[] = {
+        { "<command-name>", "</command-name>" },
+        { "<command-message>", "</command-message>" },
+        { "<command-args>", "</command-args>" },
+        { "<local-command-stdout>", "</local-command-stdout>" },
+    };
+    anthropic_local_command_scan res;
+    res.text = text;
+
+    std::string cleaned;
+    cleaned.reserve(text.size());
+    int thinking = 0;
+    bool pending_config = false;
+    bool stripped = false;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t best = std::string::npos;
+        int best_i = -1;
+        for (int i = 0; i < 4; ++i) {
+            const size_t p = text.find(tags[i].open, pos);
+            if (p != std::string::npos && (best == std::string::npos || p < best)) {
+                best = p;
+                best_i = i;
+            }
+        }
+        if (best == std::string::npos) {
+            cleaned.append(text, pos, std::string::npos);
+            break;
+        }
+        const size_t open_end = best + tags[best_i].open.size();
+        const size_t close_start = text.find(tags[best_i].close, open_end);
+        if (close_start == std::string::npos) {
+            // Malformed/unclosed tag: leave the rest untouched.
+            cleaned.append(text, pos, std::string::npos);
+            break;
+        }
+        cleaned.append(text, pos, best - pos);
+        const std::string_view inner = std::string_view(text).substr(open_end, close_start - open_end);
+
+        if (best_i == 0) {
+            pending_config = anthropic_trim_ws(inner) == "/config";
+        } else if (best_i == 2) {
+            if (pending_config) {
+                const int t = anthropic_parse_thinking_arg(inner);
+                if (t != 0) {
+                    thinking = t;
+                }
+                pending_config = false;
+            }
+        } else if (best_i == 3) {
+            const std::string stdout_text = anthropic_trim_ws(inner);
+            const size_t p_false = stdout_text.rfind("Set Thinking mode to false");
+            const size_t p_true  = stdout_text.rfind("Set Thinking mode to true");
+            if (p_false != std::string::npos || p_true != std::string::npos) {
+                thinking = (p_true != std::string::npos &&
+                        (p_false == std::string::npos || p_true > p_false)) ? -1 : 1;
+            }
+        }
+        stripped = true;
+        pos = close_start + tags[best_i].close.size();
+    }
+
+    res.stripped = stripped;
+    res.thinking = thinking;
+    if (stripped) {
+        res.text = anthropic_trim_ws(cleaned);
+    }
+    return res;
+}
+
+// Returns 1 = thinking off, -1 = thinking on, 0 = not mentioned.
+static int clean_anthropic_local_commands(json & oai_messages) {
+    int thinking = 0;
+    std::vector<json> cleaned_messages;
+    cleaned_messages.reserve(oai_messages.size());
+    for (auto & m : oai_messages) {
+        if (!m.is_object() || json_value(m, "role", std::string()) != "user") {
+            cleaned_messages.push_back(std::move(m));
+            continue;
+        }
+        bool message_changed = false;
+        auto handle_text = [&](std::string & t) {
+            const anthropic_local_command_scan scan = scan_anthropic_local_commands(t);
+            if (scan.thinking != 0) {
+                thinking = scan.thinking;
+            }
+            if (scan.stripped) {
+                t = scan.text;
+                message_changed = true;
+            }
+        };
+        if (m.contains("content") && m.at("content").is_string()) {
+            std::string t = m.at("content").get<std::string>();
+            handle_text(t);
+            if (message_changed) {
+                m["content"] = std::move(t);
+            }
+        } else if (m.contains("content") && m.at("content").is_array()) {
+            json content = json::array();
+            for (auto & b : m.at("content")) {
+                bool drop_block = false;
+                if (b.is_object() && b.contains("text") && b.at("text").is_string()) {
+                    std::string t = b.at("text").get<std::string>();
+                    const anthropic_local_command_scan scan = scan_anthropic_local_commands(t);
+                    if (scan.thinking != 0) {
+                        thinking = scan.thinking;
+                    }
+                    if (scan.stripped) {
+                        message_changed = true;
+                        if (scan.text.empty()) {
+                            drop_block = true;
+                        } else {
+                            b["text"] = scan.text;
+                        }
+                    }
+                }
+                if (!drop_block) {
+                    content.push_back(std::move(b));
+                }
+            }
+            m["content"] = std::move(content);
+        }
+        if (message_changed) {
+            // Drop a user message that consisted only of local command blocks.
+            if (m.at("content").is_string() && m.at("content").get<std::string>().empty()) {
+                continue;
+            }
+            if (m.at("content").is_array() && m.at("content").empty()) {
+                continue;
+            }
+        }
+        cleaned_messages.push_back(std::move(m));
+    }
+    oai_messages = std::move(cleaned_messages);
+    return thinking;
+}
+
 json server_chat_convert_anthropic_to_oai(const json & body) {
     json oai_body;
 
@@ -424,6 +621,11 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         }
     }
 
+    // Claude Code's /config thinking=false is conversation text, not an API
+    // field, so the request itself still says thinking "adaptive".  Read the
+    // latest such command and drop the command blocks from user messages so
+    // the model does not see local noise.
+    const int thinking_cmd = clean_anthropic_local_commands(oai_messages);
     oai_body["messages"] = oai_messages;
 
     // Convert tools
@@ -477,6 +679,19 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         }
     }
 
+    // Pass through reasoning controls from the Anthropic dialect.
+    if (body.contains("chat_template_kwargs")) {
+        const json & kwargs = body.at("chat_template_kwargs");
+        if (kwargs.is_object()) {
+            oai_body["chat_template_kwargs"] = kwargs;
+        } else if (!kwargs.is_null()) {
+            throw std::runtime_error("'chat_template_kwargs' must be an object");
+        }
+    }
+    if (body.contains("reasoning_effort")) {
+        oai_body["reasoning_effort"] = body.at("reasoning_effort");
+    }
+
     // Handle Anthropic-specific thinking param
     if (body.contains("thinking")) {
         json thinking = json_value(body, "thinking", json::object());
@@ -500,6 +715,12 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         if (!effort.empty()) {
             oai_body["reasoning_effort"] = effort;
         }
+    }
+
+    // The slash command in the user message text wins over the API field:
+    // Claude Code sends thinking "adaptive" even after /config thinking=false.
+    if (thinking_cmd != 0) {
+        oai_body["chat_template_kwargs"]["enable_thinking"] = thinking_cmd > 0 ? false : true;
     }
 
     // Handle Anthropic-specific metadata param
