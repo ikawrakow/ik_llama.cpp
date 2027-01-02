@@ -623,6 +623,24 @@ ggml_tensor * llm_build_context::build_inp_KQ_mask(bool causal) {
     return flash_attn ? ggml_cast(ctx0, lctx.inp_KQ_mask, GGML_TYPE_F16) : lctx.inp_KQ_mask;
 }
 
+// Number of keys per sequence that flash attention needs without a KV cache: the iqk kernels take
+// a multiple of 32, the CUDA kernels need the padding of the KV cache. With any other backend in the
+// context the node may run there, also when the layer itself is not offloaded.
+uint32_t llm_build_context::fa_kv_padding() const {
+    const bool cpu_only = lctx.backends.size() == 1 && lctx.backends.front() == lctx.backend_cpu;
+    return cpu_only ? 32 : llama_kv_cache::get_padding(/*flash_attn=*/ true);
+}
+
+// Non-causal mask for flash attention in encoders (BERT): F16, n_kv padded for the FA kernels, see
+// fa_kv_padding(). K/V must be padded to the same width; the padded columns are filled with -INF
+// when the mask is set.
+ggml_tensor * llm_build_context::build_inp_KQ_mask_enc_fa() {
+    lctx.inp_KQ_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, GGML_PAD(n_tokens, fa_kv_padding()), GGML_PAD(n_tokens, GGML_KQ_MASK_PAD));
+    cb(lctx.inp_KQ_mask, "KQ_mask", -1);
+    ggml_set_input(lctx.inp_KQ_mask);
+    return lctx.inp_KQ_mask;
+}
+
 ggml_tensor * llm_build_context::build_inp_KQ_mask_swa(bool causal) {
     GGML_ASSERT(hparams.n_swa > 0);
     if (causal && flash_attn) {

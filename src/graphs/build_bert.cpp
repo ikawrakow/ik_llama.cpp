@@ -34,7 +34,7 @@ ggml_cgraph * llm_build_context::build_bert() {
     cb(inpL, "inp_norm", -1);
 
     // KQ_mask (mask for 1 head, it will be broadcasted to all heads)
-    struct ggml_tensor * KQ_mask = build_inp_KQ_mask(false);
+    struct ggml_tensor * KQ_mask = cparams.flash_attn ? build_inp_KQ_mask_enc_fa() : build_inp_KQ_mask(false);
 
     // iterate layers
     for (int il = 0; il < n_layer; ++il) {
@@ -92,26 +92,44 @@ ggml_cgraph * llm_build_context::build_bert() {
             cb(Kcur, "Kcur", il);
         }
 
-        struct ggml_tensor * q =                 ggml_permute(ctx0, Qcur, 0, 2, 1, 3);
-        struct ggml_tensor * k = ggml_cont(ctx0, ggml_permute(ctx0, Kcur, 0, 2, 1, 3));
+        if (cparams.flash_attn) {
+            // non-causal flash attention: K/V in F16, no transposed V copy, no n_tokens x n_tokens KQ tensor
+            // K/V are padded to the width of the mask (see build_inp_KQ_mask_enc_fa)
+            const int n_pad = int(KQ_mask->ne[0] - n_tokens);
+            struct ggml_tensor * Vcur3 = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+            if (n_pad > 0) {
+                Kcur  = ggml_pad(ctx0, Kcur,  0, 0, n_pad, 0);
+                Vcur3 = ggml_pad(ctx0, Vcur3, 0, 0, n_pad, 0);
+            }
+            struct ggml_tensor * q = ggml_permute(ctx0, Qcur, 0, 2, 1, 3);
+            struct ggml_tensor * k = ggml_permute(ctx0, ggml_cast(ctx0, Kcur,  GGML_TYPE_F16), 0, 2, 1, 3);
+            struct ggml_tensor * v = ggml_permute(ctx0, ggml_cast(ctx0, Vcur3, GGML_TYPE_F16), 0, 2, 1, 3);
+            cur = ggml_flash_attn_ext(ctx0, q, k, v, KQ_mask, 1.0f/sqrtf(float(n_embd_head)), hparams.f_max_alibi_bias, 0.0f);
+            ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+            cb(cur, "fa", il);
+            cur = ggml_reshape_2d(ctx0, cur, n_embd_gqa, n_tokens);
+        } else {
+            struct ggml_tensor * q =                 ggml_permute(ctx0, Qcur, 0, 2, 1, 3);
+            struct ggml_tensor * k = ggml_cont(ctx0, ggml_permute(ctx0, Kcur, 0, 2, 1, 3));
 
-        struct ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
-        cb(kq, "kq", il);
+            struct ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
+            cb(kq, "kq", il);
 
-        kq = ggml_soft_max_ext(ctx0, kq, KQ_mask, 1.0f/sqrtf(float(n_embd_head)), hparams.f_max_alibi_bias);
-        cb(kq, "kq_soft_max_ext", il);
+            kq = ggml_soft_max_ext(ctx0, kq, KQ_mask, 1.0f/sqrtf(float(n_embd_head)), hparams.f_max_alibi_bias);
+            cb(kq, "kq_soft_max_ext", il);
 
-        struct ggml_tensor * v = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, Vcur, n_embd_gqa, n_tokens)));
-        cb(v, "v", il);
+            struct ggml_tensor * v = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, Vcur, n_embd_gqa, n_tokens)));
+            cb(v, "v", il);
 
-        struct ggml_tensor * kqv = ggml_mul_mat(ctx0, ggml_reshape_3d(ctx0, v, n_tokens, n_embd_head, n_head_kv), kq);
-        cb(kqv, "kqv", il);
+            struct ggml_tensor * kqv = ggml_mul_mat(ctx0, ggml_reshape_3d(ctx0, v, n_tokens, n_embd_head, n_head_kv), kq);
+            cb(kqv, "kqv", il);
 
-        struct ggml_tensor * kqv_merged = ggml_permute(ctx0, kqv, 0, 2, 1, 3);
-        cb(kqv_merged, "kqv_merged", il);
+            struct ggml_tensor * kqv_merged = ggml_permute(ctx0, kqv, 0, 2, 1, 3);
+            cb(kqv_merged, "kqv_merged", il);
 
-        cur = ggml_cont_2d(ctx0, kqv_merged, n_embd_gqa, n_tokens);
-        cb(cur, "kqv_merged_cont", il);
+            cur = ggml_cont_2d(ctx0, kqv_merged, n_embd_gqa, n_tokens);
+            cb(cur, "kqv_merged_cont", il);
+        }
 
         ggml_build_forward_expand(gf, cur);
 
