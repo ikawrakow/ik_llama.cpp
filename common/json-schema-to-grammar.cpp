@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -46,6 +49,71 @@ static std::string build_repetition(const std::string & item_rule, int min_items
         result = "(" + result + ")?";
     }
     return result;
+}
+
+// Narrows [lo, hi] to the integers allowed by the bounds of the schema. INT64_MIN and INT64_MAX mean "no bound".
+// Returns false if no supported integer is left.
+static bool narrow_integer_range(const json & schema, int64_t & lo, int64_t & hi) {
+    constexpr int64_t imin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t imax = std::numeric_limits<int64_t>::max();
+    constexpr double  two63 = 9223372036854775808.0;
+
+    auto lower = [&](const char * key, bool exclusive) {
+        if (!schema.contains(key) || !schema[key].is_number()) {
+            return true;
+        }
+        const json & v = schema[key];
+        int64_t bound;
+        if (v.is_number_float()) {
+            const double d = exclusive ? std::floor(v.get<double>()) + 1 : std::ceil(v.get<double>());
+            if (d >= two63) {
+                return false;
+            }
+            bound = d < -two63 ? imin : (int64_t) d;
+        } else {
+            if (v.is_number_unsigned() && v.get<uint64_t>() > (uint64_t) imax) {
+                return false;
+            }
+            bound = v.get<int64_t>();
+            if (exclusive) {
+                if (bound == imax) {
+                    return false;
+                }
+                bound++;
+            }
+        }
+        lo = std::max(lo, bound);
+        return true;
+    };
+    auto upper = [&](const char * key, bool exclusive) {
+        if (!schema.contains(key) || !schema[key].is_number()) {
+            return true;
+        }
+        const json & v = schema[key];
+        int64_t bound;
+        if (v.is_number_float()) {
+            const double d = exclusive ? std::ceil(v.get<double>()) - 1 : std::floor(v.get<double>());
+            if (d < -two63) {
+                return false;
+            }
+            bound = d >= two63 ? imax : (int64_t) d;
+        } else if (v.is_number_unsigned() && v.get<uint64_t>() > (uint64_t) imax) {
+            bound = imax;
+        } else {
+            bound = v.get<int64_t>();
+            if (exclusive) {
+                if (bound == imin) {
+                    return false;
+                }
+                bound--;
+            }
+        }
+        hi = std::min(hi, bound);
+        return true;
+    };
+    return lower("minimum", false) && lower("exclusiveMinimum", true) &&
+           upper("maximum", false) && upper("exclusiveMaximum", true) &&
+           lo <= hi && hi != imin;
 }
 
 static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true) {
@@ -1108,6 +1176,80 @@ public:
         return format_literal(value.dump());
     }
 
+    // allOf children that only restrict numbers: an integer or number type, or bounds without a type
+    static bool _is_numeric(const json & schema) {
+        if (!schema.is_object()) {
+            return false;
+        }
+        for (const char * key : {"oneOf", "anyOf", "allOf", "not", "const"}) {
+            if (schema.contains(key)) {
+                return false;
+            }
+        }
+        if (schema.contains("type")) {
+            return schema["type"] == "integer" || schema["type"] == "number";
+        }
+        for (const char * key : {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"}) {
+            if (schema.contains(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // allOf children that describe an object without listing its properties
+    static bool _is_plain_object(const std::vector<json> & schemas) {
+        for (const auto & schema : schemas) {
+            if (!schema.is_object() || (schema.contains("type") && schema["type"] != "object")) {
+                return false;
+            }
+            for (const auto & kv : schema.items()) {
+                if (kv.key() != "type" && kv.key() != "required" && kv.key() != "additionalProperties" &&
+                    kv.key() != "title" && kv.key() != "description") {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Checks an enum value against the type, const and numeric bounds of the schemas
+    static bool _allowed_by_all(const std::vector<json> & schemas, const json & value) {
+        for (const auto & schema : schemas) {
+            if (!schema.is_object()) {
+                continue;
+            }
+            if (schema.contains("const") && schema["const"] != value) {
+                return false;
+            }
+            if (schema.contains("type")) {
+                const json types = schema["type"].is_array() ? schema["type"] : json::array({schema["type"]});
+                bool ok = false;
+                for (const auto & t : types) {
+                    ok = ok || (t == "string"  && value.is_string())  || (t == "boolean" && value.is_boolean()) ||
+                               (t == "null"    && value.is_null())    || (t == "object"  && value.is_object())  ||
+                               (t == "array"   && value.is_array())   || (t == "number"  && value.is_number())  ||
+                               (t == "integer" && value.is_number() && std::floor(value.get<double>()) == value.get<double>());
+                }
+                if (!ok) {
+                    return false;
+                }
+            }
+            if (value.is_number()) {
+                auto bound = [&](const char * key, auto cmp) {
+                    return !schema.contains(key) || !schema[key].is_number() || cmp(value, schema[key]);
+                };
+                if (!bound("minimum",          [](const json & a, const json & b) { return a >= b; }) ||
+                    !bound("maximum",          [](const json & a, const json & b) { return a <= b; }) ||
+                    !bound("exclusiveMinimum", [](const json & a, const json & b) { return a >  b; }) ||
+                    !bound("exclusiveMaximum", [](const json & a, const json & b) { return a <  b; })) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     std::string visit(const json & schema, const std::string & name) {
         json schema_type = schema.contains("type") ? schema["type"] : json();
         std::string schema_format = schema.contains("format") ? schema["format"].get<std::string>() : "";
@@ -1165,12 +1307,33 @@ public:
             std::unordered_set<std::string> required;
             std::vector<std::pair<std::string, json>> properties;
             std::map<std::string, size_t> enum_values;
+            std::map<std::string, json> enum_json;
             std::vector<json> leaves;
+            bool has_properties = false;
+            bool closed = false;
+            json additional = json::array();
             const std::string& hybrid_name = name;
             std::function<void(const json &, bool)> add_component = [&](const json & comp_schema, bool is_required) {
                 if (comp_schema.contains("$ref")) {
                     add_component(_refs[comp_schema["$ref"]], is_required);
-                } else if (comp_schema.contains("properties")) {
+                    return;
+                }
+                if (is_required && comp_schema.contains("required") && comp_schema["required"].is_array()) {
+                    for (const auto & item : comp_schema["required"]) {
+                        if (item.is_string()) {
+                            required.insert(item.get<std::string>());
+                        }
+                    }
+                }
+                if (is_required && comp_schema.contains("additionalProperties")) {
+                    const auto & ap = comp_schema["additionalProperties"];
+                    closed = closed || ap == false;
+                    if (ap.is_object() && !ap.empty()) {
+                        additional.push_back(ap);
+                    }
+                }
+                if (comp_schema.contains("properties")) {
+                    has_properties = true;
                     for (const auto & prop : comp_schema["properties"].items()) {
                         properties.emplace_back(prop.key(), prop.value());
                         if (is_required) {
@@ -1184,6 +1347,7 @@ public:
                             enum_values[rule] = 0;
                         }
                         enum_values[rule] += 1;
+                        enum_json[rule] = v;
                     }
                 } else if (is_required && !comp_schema.empty()) {
                     // Direct non-structural children are used for merging. anyOf alternatives are not merged.
@@ -1200,18 +1364,49 @@ public:
                     add_component(t, true);
                 }
             }
+            // schema of a property that no child defines; {} would be converted to an object
+            auto undefined_value = [&]() -> json {
+                if (additional.empty()) {
+                    return {{"description", "any value"}};
+                }
+                return additional.size() == 1 ? additional[0] : json {{"allOf", additional}};
+            };
+            auto add_undefined_required = [&]() {
+                std::set<std::string> undefined(required.begin(), required.end());
+                for (const auto & kv : properties) {
+                    undefined.erase(kv.first);
+                }
+                if (closed && !undefined.empty()) {
+                    _errors.push_back("No object satisfies: " + schema.dump());
+                    return false;
+                }
+                for (const auto & prop_name : undefined) {
+                    properties.emplace_back(prop_name, undefined_value());
+                }
+                return true;
+            };
             if (!enum_values.empty()) {
                 std::vector<std::string> enum_intersection;
                 for (const auto & p : enum_values) {
-                    if (p.second == schema["allOf"].size()) {
+                    if (p.second + leaves.size() == schema["allOf"].size() && _allowed_by_all(leaves, enum_json[p.first])) {
                         enum_intersection.push_back(p.first);
                     }
                 }
                 if (!enum_intersection.empty()) {
                     return _add_rule(rule_name, "(" + string_join(enum_intersection, " | ") + ") space");
                 }
+                if (!has_properties && !leaves.empty()) {
+                    _errors.push_back("No enum value satisfies: " + schema.dump());
+                    return "";
+                }
             }
-            if (properties.empty() && !leaves.empty()) {
+            if (!has_properties && !leaves.empty()) {
+                if (!required.empty() && schema_type != "string" && _is_plain_object(leaves)) {
+                    if (!add_undefined_required()) {
+                        return "";
+                    }
+                    return _add_rule(rule_name, _build_object_rule(properties, required, hybrid_name, additional.empty() ? json(true) : undefined_value()));
+                }
                 if (leaves.size() == 1) {
                     // the type next to allOf still applies to a child without its own type
                     if (!schema_type.is_null() && leaves[0].is_object() && !leaves[0].contains("type")) {
@@ -1220,44 +1415,41 @@ public:
                     return visit(leaves[0], name);
                 }
                 bool all_numeric = true;
+                bool any_number  = false;
                 bool any_integer = false;
                 int64_t lo = std::numeric_limits<int64_t>::min();
                 int64_t hi = std::numeric_limits<int64_t>::max();
+                bool in_range = true;
                 for (const auto & leaf : leaves) {
-                    const json leaf_type = leaf.contains("type") ? leaf["type"] : json();
-                    if (leaf_type == "integer") {
-                        any_integer = true;
-                        if (leaf.contains("minimum")) {
-                            lo = std::max(lo, leaf["minimum"].get<int64_t>());
-                        } else if (leaf.contains("exclusiveMinimum")) {
-                            lo = std::max(lo, leaf["exclusiveMinimum"].get<int64_t>() + 1);
-                        }
-                        if (leaf.contains("maximum")) {
-                            hi = std::min(hi, leaf["maximum"].get<int64_t>());
-                        } else if (leaf.contains("exclusiveMaximum")) {
-                            hi = std::min(hi, leaf["exclusiveMaximum"].get<int64_t>() - 1);
-                        }
-                    } else if (leaf_type != "number") {
+                    if (!_is_numeric(leaf)) {
                         all_numeric = false;
+                        break;
                     }
+                    any_number  = any_number  || leaf.contains("type");
+                    any_integer = any_integer || (leaf.contains("type") && leaf["type"] == "integer");
+                    in_range    = narrow_integer_range(leaf, lo, hi) && in_range;
                 }
-                if (all_numeric) {
-                    if (lo > hi) {
-                        _errors.push_back("allOf has an empty numeric range");
+                if (all_numeric && any_integer) {
+                    if (!in_range) {
+                        _errors.push_back("No integer satisfies: " + schema.dump());
                         return "";
                     }
-                    if (any_integer) {
-                        json merged = {{"type", "integer"}};
-                        if (lo != std::numeric_limits<int64_t>::min()) {
-                            merged["minimum"] = lo;
-                        }
-                        if (hi != std::numeric_limits<int64_t>::max()) {
-                            merged["maximum"] = hi;
-                        }
-                        return visit(merged, name);
+                    json merged = {{"type", "integer"}};
+                    if (lo != std::numeric_limits<int64_t>::min()) {
+                        merged["minimum"] = lo;
                     }
-                    return visit(leaves[0], name);
+                    if (hi != std::numeric_limits<int64_t>::max()) {
+                        merged["maximum"] = hi;
+                    }
+                    return visit(merged, name);
                 }
+                if (all_numeric && any_number) {
+                    // the converter does not enforce the bounds of numbers
+                    return visit(json {{"type", "number"}}, name);
+                }
+            }
+            if (has_properties && !add_undefined_required()) {
+                return "";
             }
             return _add_rule(rule_name, _build_object_rule(properties, required, hybrid_name, json()));
         }
@@ -1300,15 +1492,12 @@ public:
         if (schema_type == "integer" && (schema.contains("minimum") || schema.contains("exclusiveMinimum") || schema.contains("maximum") || schema.contains("exclusiveMaximum"))) {
             int64_t min_value = std::numeric_limits<int64_t>::min();
             int64_t max_value = std::numeric_limits<int64_t>::max();
-            if (schema.contains("minimum")) {
-                min_value = schema["minimum"].get<int64_t>();
-            } else if (schema.contains("exclusiveMinimum")) {
-                min_value = schema["exclusiveMinimum"].get<int64_t>() + 1;
+            if (!narrow_integer_range(schema, min_value, max_value)) {
+                _errors.push_back("No integer satisfies: " + schema.dump());
+                return "";
             }
-            if (schema.contains("maximum")) {
-                max_value = schema["maximum"].get<int64_t>();
-            } else if (schema.contains("exclusiveMaximum")) {
-                max_value = schema["exclusiveMaximum"].get<int64_t>() - 1;
+            if (min_value == std::numeric_limits<int64_t>::min() && max_value == std::numeric_limits<int64_t>::max()) {
+                return _add_primitive(rule_name == "root" ? "root" : "integer", PRIMITIVE_RULES.at("integer"));
             }
             std::stringstream out;
             out << "(";
