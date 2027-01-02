@@ -196,17 +196,19 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             GGML_ASSERT(dst->ne[0] == src1->ne[0]);
             auto type_size = ggml_type_size(dst->type);
             GGML_ASSERT(type_size == 2 || type_size == 4);
+            // the kernel steps through the indices as ints, whatever the size of the data is
+            constexpr size_t idx_size = sizeof(int);
             dim3 grid(dst->ne[1], dst->ne[2], dst->ne[3]);
             if (type_size == 2) {
                 k_get_rows_dim0<<<grid, k_block_size, 0, ctx.stream()>>>(dst->ne[0],
                         src0->nb[1]/type_size, src0->nb[2]/type_size, src0->nb[3]/type_size,
-                        src1->nb[1]/type_size, src1->nb[2]/type_size, src1->nb[3]/type_size,
+                        src1->nb[1]/idx_size,  src1->nb[2]/idx_size,  src1->nb[3]/idx_size,
                          dst->nb[1]/type_size,  dst->nb[2]/type_size, dst->nb[3]/type_size,
                         (const uint16_t *)src0->data, (const int *)src1->data, (uint16_t *)dst->data);
             } else {
                 k_get_rows_dim0<<<grid, k_block_size, 0, ctx.stream()>>>(dst->ne[0],
                         src0->nb[1]/type_size, src0->nb[2]/type_size, src0->nb[3]/type_size,
-                        src1->nb[1]/type_size, src1->nb[2]/type_size, src1->nb[3]/type_size,
+                        src1->nb[1]/idx_size,  src1->nb[2]/idx_size,  src1->nb[3]/idx_size,
                          dst->nb[1]/type_size,  dst->nb[2]/type_size,  dst->nb[3]/type_size,
                         (const uint32_t *)src0->data, (const int *)src1->data, (uint32_t *)dst->data);
             }
@@ -220,17 +222,18 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             auto row_size = ggml_row_size(dst->type, dst->ne[0]);
             GGML_ASSERT(row_size % 2 == 0);
             auto type_size = row_size % 4 == 0 ? 4 : 2;
+            constexpr size_t idx_size = sizeof(int);
             dim3 grid(dst->ne[1], dst->ne[2], dst->ne[3]);
             if (type_size == 2) {
                 k_get_rows_dim1<<<grid, k_block_size, 0, ctx.stream()>>>(row_size/type_size,
                         src0->nb[1]/type_size, src0->nb[2]/type_size, src0->nb[3]/type_size,
-                        src1->nb[1]/type_size, src1->nb[2]/type_size,
+                        src1->nb[1]/idx_size,  src1->nb[2]/idx_size,
                          dst->nb[1]/type_size,  dst->nb[2]/type_size, dst->nb[3]/type_size,
                         (const uint16_t *)src0->data, (const int *)src1->data, (uint16_t *)dst->data);
             } else {
                 k_get_rows_dim1<<<grid, k_block_size, 0, ctx.stream()>>>(row_size/type_size,
                         src0->nb[1]/type_size, src0->nb[2]/type_size, src0->nb[3]/type_size,
-                        src1->nb[1]/type_size, src1->nb[2]/type_size,
+                        src1->nb[1]/idx_size,  src1->nb[2]/idx_size,
                          dst->nb[1]/type_size,  dst->nb[2]/type_size,  dst->nb[3]/type_size,
                         (const uint32_t *)src0->data, (const int *)src1->data, (uint32_t *)dst->data);
             }
