@@ -466,6 +466,50 @@ void llm_load_hparams(
 
                 model.type = n_phys == 72 ? e_model::MODEL_4B : e_model::MODEL_UNKNOWN;
             } break;
+        case LLM_ARCH_DORY2:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+                ml.get_key("dory2.ssm.householder_count", hparams.nemochonk_gdp_householder_count);
+
+                uint32_t n_input = 0, n_recurrent = 0;
+                std::string pattern, kv_mode;
+                ml.get_key("dory2.input_layer_count",           n_input);
+                ml.get_key("dory2.recurrent_layer_count",       n_recurrent);
+                ml.get_key(LLM_KV_NUM_LOOPS,                    hparams.n_loops);
+                ml.get_key("dory2.loop_conditioning.hidden_size", hparams.loop_cond_size);
+                ml.get_key("dory2.loop_conditioning.max_loops", hparams.loop_cond_max_loops);
+                ml.get_key("dory2.loop_adapter_rank",           hparams.loop_adapter_rank);
+                ml.get_key("dory2.layer_pattern",               pattern);
+                ml.get_key("dory2.recurrent_kv_cache_mode",     kv_mode);
+
+                const uint32_t n_phys = hparams.n_layer;
+                const uint64_t slots  = n_phys + ((uint64_t) hparams.n_loops - 1) * n_recurrent;
+                if (pattern.size() != n_phys || n_recurrent == 0 || n_input + n_recurrent > n_phys ||
+                        hparams.n_loops < 1 || slots > LLAMA_MAX_LAYERS) {
+                    throw std::runtime_error("dory2: invalid layer pattern, block sizes or loop count");
+                }
+                if (kv_mode != "per_loop" && kv_mode != "last_loop") {
+                    throw std::runtime_error("dory2: recurrent_kv_cache_mode must be per_loop or last_loop, got " + kv_mode);
+                }
+                for (uint32_t il = 0; il < n_phys; ++il) {
+                    hparams.recurrent_layer_arr[il] = pattern[il] == 'M';
+                    if (pattern[il] != '*') {
+                        hparams.n_head_arr[il] = hparams.n_head_kv_arr[il] = 0;
+                    }
+                }
+                hparams.loop_start     = n_input;
+                hparams.loop_end       = n_input + n_recurrent;
+                hparams.loop_shared_kv = kv_mode == "last_loop";
+                hparams.n_layer_phys   = n_phys;
+                hparams.n_layer_all    = (uint32_t) slots;
+
+                model.type = n_phys == 52 ? e_model::MODEL_4B : e_model::MODEL_UNKNOWN;
+            } break;
         case LLM_ARCH_INKLING2_LOOP:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);

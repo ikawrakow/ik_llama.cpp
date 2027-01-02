@@ -338,7 +338,7 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
     ggml_tensor * conv_states = ggml_reshape_3d(ctx0, read_state(conv_state_flat), ssm_d_conv - 1, conv_dim, n_seqs);
     ggml_tensor * state       = gdp
         ? ggml_reshape_4d(ctx0, multi ? ggml_get_rows(ctx0, ssm_state_flat, inp_s_seq_qnext) : ssm_state_flat,
-                head_v_dim, key_dim, 1, n_seqs)
+                head_v_dim, head_k_dim * num_v_heads, 1, n_seqs)
         : ggml_reshape_4d(ctx0, ssm_state_flat, head_v_dim, head_v_dim, num_v_heads, 1);
     cb(conv_states, "conv_states", il);
     cb(state, "state_predelta", il);

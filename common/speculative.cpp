@@ -408,6 +408,13 @@ struct common_speculative_state_draft : public common_speculative_state {
     llama_batch  batch;
     llama_tokens prompt_dft;
 
+    // a recurrent state cannot drop its last tokens: go back to the one saved before the drafted tokens,
+    // or to the one saved near the end of a prompt: the next turn of a chat often drops what was generated
+    const bool has_recurrent;
+    const llama_ckpt_data prompt_ckpt = { LLAMA_CHECKPOINT_REWIND, 0, 0 };
+    int n_ckpt = 0;
+    int n_prompt_ckpt = 0;
+
     bool vocab_cmpt = true; // whether retokenization is needed
     std::unordered_map<std::string, std::string> vocab_map;
 
@@ -419,7 +426,12 @@ struct common_speculative_state_draft : public common_speculative_state {
         : common_speculative_state(type)
         , ctx_tgt(ctx_tgt)
         , ctx_dft(ctx_dft)
+        , has_recurrent(common_speculative_needs_checkpoint(llama_get_model(ctx_dft)))
     {
+        if (has_recurrent) {
+            llama_spec_ckpt_init(ctx_dft, spec_ckpt, LLAMA_SPEC_CKPT_GPU_FALLBACK, 0);
+            llama_spec_ckpt_init(ctx_dft, prompt_ckpt, LLAMA_SPEC_CKPT_GPU_FALLBACK, 0);
+        }
         batch = llama_batch_init(llama_n_batch(ctx_dft), 0, 1);
         smpl = nullptr;
         {
@@ -506,10 +518,13 @@ struct common_speculative_state_draft : public common_speculative_state {
         const llama_tokens & prompt_cur = spec->vocab_cmpt ? prompt_tgt : prompt_cnv;
 
         const int i_start = std::max<int>(0, (int) prompt_cur.size() - n_ctx);
+        if (has_recurrent && i_start > 0) {
+            return; // the state cannot drop the oldest tokens
+        }
 
         // reuse as much as possible from the old draft context
         // ideally, the draft context should be as big as the target context and we will always reuse the entire prompt
-        for (int i = 0; i < (int) prompt_dft.size(); ++i) {
+        for (int i = 0; i < (has_recurrent ? 1 : (int) prompt_dft.size()); ++i) {
             int cur = 0;
             while (i_start + cur < (int) prompt_cur.size() &&
                     i       + cur < (int) prompt_dft.size() &&
@@ -531,6 +546,7 @@ struct common_speculative_state_draft : public common_speculative_state {
         if (reuse_n == 0) {
             llama_kv_cache_clear(ctx_dft);
             prompt_dft.clear();
+            n_prompt_ckpt = 0;
         } else {
             // this happens when a previous draft has been discarded (for example, due to being too small), but the
             // target model agreed with it. in this case, we simply pass back the previous results to save compute
@@ -544,6 +560,18 @@ struct common_speculative_state_draft : public common_speculative_state {
                 }
 
                 return;
+            }
+
+            if (has_recurrent && reuse_n < (int) prompt_dft.size()) {
+                if (n_ckpt > 0 && reuse_n >= n_ckpt && llama_spec_ckpt_restore(ctx_dft, spec_ckpt, 0, n_ckpt, 0)) {
+                    reuse_n = n_ckpt;
+                } else if (n_prompt_ckpt > 0 && reuse_n >= n_prompt_ckpt && llama_spec_ckpt_restore(ctx_dft, prompt_ckpt, 0, n_prompt_ckpt, 0)) {
+                    reuse_n = n_prompt_ckpt;
+                } else {
+                    llama_kv_cache_clear(ctx_dft);
+                    prompt_dft.clear();
+                    reuse_n = n_prompt_ckpt = 0;
+                }
             }
 
             if (reuse_i > 0) {
@@ -562,32 +590,37 @@ struct common_speculative_state_draft : public common_speculative_state {
         // prepare a batch to evaluate any new tokens in the prompt
         common_batch_clear(batch);
 
-        for (size_t i = i_start + reuse_n; i < prompt_cur.size(); ++i) {
+        // the last tokens of the prompt can differ in the history. a prompt that only grows, as with tool results, keeps the older state
+        const int n_save = has_recurrent && reuse_n <= n_prompt_ckpt ? (int) prompt_cur.size() - 5 : 0;
+
+        for (size_t i = i_start + reuse_n; i <= prompt_cur.size(); ++i) {
             //LOG_DBG("i = %d, i_start = %d, reuse_n = %d, i - i_start = %d, id = %6d\n", i, i_start, reuse_n, i - i_start, prompt_cur[i]);
-            common_batch_add(batch, prompt_cur[i], i - i_start, { 0 }, false);
+            const bool is_save = n_save > 0 && (int) i == n_save;
+            if (batch.n_tokens == (int) llama_n_batch(ctx_dft) || (is_save && batch.n_tokens > 0)) {
+                //LOG_DBG("%s: draft prompt batch: %s\n", __func__, string_from(ctx, batch).c_str());
 
-            prompt_dft.push_back(prompt_cur[i]);
+                llama_decode(ctx_dft, batch);
+                common_batch_clear(batch);
+            }
+            if (is_save) {
+                n_prompt_ckpt = llama_spec_ckpt_save(ctx_dft, prompt_ckpt, 0) ? n_save : 0;
+            }
+            const bool is_last = i == prompt_cur.size();
+            prompt_dft.push_back(is_last ? id_last : prompt_cur[i]);
+            common_batch_add(batch, prompt_dft.back(), i - i_start, { 0 }, is_last);
         }
 
-        // we should rarely end-up here during normal decoding
-        if (batch.n_tokens > 0) {
-            //LOG_DBG("%s: draft prompt batch: %s\n", __func__, string_from(ctx, batch).c_str());
-
-            llama_decode(ctx_dft, batch);
-        }
-
-        const llama_pos n_past = prompt_dft.size();
+        const llama_pos n_past = prompt_dft.size() - 1;
 
         LOG_DBG("%s: n_past = %d\n", __func__, n_past);
-
-        common_batch_clear(batch);
-        common_batch_add  (batch, id_last, n_past, { 0 }, true);
-
-        prompt_dft.push_back(id_last);
 
         //LOG_DBG("%s: draft prompt: %s\n", __func__, string_from(ctx_dft, prompt_dft).c_str());
 
         llama_decode(ctx_dft, batch);
+
+        if (has_recurrent) {
+            n_ckpt = llama_spec_ckpt_save(ctx_dft, spec_ckpt, 0) ? prompt_dft.size() : 0;
+        }
 
         common_sampler_reset(smpl);
 
@@ -595,7 +628,7 @@ struct common_speculative_state_draft : public common_speculative_state {
         for (int i = 0; i < params.n_max; ++i) {
             common_batch_clear(batch);
 
-            common_sampler_sample(smpl, ctx_dft, 0, true);
+            common_sampler_sample(smpl, ctx_dft, -1, true);
 
             const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
@@ -2286,10 +2319,10 @@ static void common_speculative_apply_draft_affinity(const gpt_params & parsed, c
 
 bool common_speculative_load_draft_model(
         common_params_speculative & params,
-        const gpt_params         & params_base) {
-    if (!params.has_dft()) {
-        return true;
-    }
+        const gpt_params         & params_base,
+        const llama_model        * model) {
+    // without -md, a looped model drafts for itself with one loop
+    const bool self_draft = !params.has_dft();
 
     // never inherit the target affinity flags into the draft copy
     params.cpu_affinity.clear();
@@ -2332,7 +2365,9 @@ bool common_speculative_load_draft_model(
     common_speculative_apply_draft_threads(params, params_dft);
     common_speculative_apply_draft_affinity(params_dft, params);
 
-    LOG_INF("%s: loading draft model '%s'\n", __func__, params_dft.model.c_str());
+    if (!self_draft) {
+        LOG_INF("%s: loading draft model '%s'\n", __func__, params_dft.model.c_str());
+    }
 
     if (params.has_dflash_family_stage() && params.n_ctx > 0) {
         params_dft.n_ctx = params.n_ctx;
@@ -2347,11 +2382,16 @@ bool common_speculative_load_draft_model(
 
     params.mparams_dft.path = params_dft.model;
 
-    llama_model_params mparams_dft = common_model_params_to_llama(params_dft);
-    llama_model * loaded_model = llama_model_load_from_file(params_dft.model.c_str(), mparams_dft);
-    if (loaded_model == nullptr) {
-        LOG_ERR("%s: failed to load draft model '%s'\n", __func__, params.model.c_str());
-        return false;
+    llama_model * loaded_model = nullptr;
+    if (self_draft) {
+        loaded_model = llama_model_get_loop_draft(model);
+    } else {
+        llama_model_params mparams_dft = common_model_params_to_llama(params_dft);
+        loaded_model = llama_model_load_from_file(params_dft.model.c_str(), mparams_dft);
+        if (loaded_model == nullptr) {
+            LOG_ERR("%s: failed to load draft model '%s'\n", __func__, params.model.c_str());
+            return false;
+        }
     }
 
     params.model_dft = loaded_model;
@@ -2518,9 +2558,9 @@ bool common_speculative_finalize_startup(
         return false;
     }
 
-    if (params.has_dft()) {
+    if (params.has_dft() || params.has_stage_type(COMMON_SPECULATIVE_TYPE_DRAFT)) {
         LLAMA_LOG_INFO("\n\n==================================loading DRAFT model==================================\n\n");
-        if (!common_speculative_load_draft_model(params, params_base)) {
+        if (!common_speculative_load_draft_model(params, params_base, model)) {
             return false;
         }
 

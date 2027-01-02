@@ -35,6 +35,10 @@ struct llama_hparams {
     uint32_t n_loops = 1;               // number of times the physical layers are repeated
     uint32_t loop_start = 0;
     uint32_t loop_end = 0;
+    uint32_t loop_cond_size = 0;
+    uint32_t loop_cond_max_loops = 0;
+    uint32_t loop_adapter_rank = 0;
+    bool loop_shared_kv = false;
     uint32_t loop_gate_rank = 0;
     bool     loop_varying = false;
     bool     loop_tail_sparse = false;  // tail layers keep their unrolled index in the file
@@ -426,6 +430,12 @@ struct llama_hparams {
             return loop_start + (il - loop_start) % region;
         }
         return il - region * (n_loops - 1);
+    }
+
+    uint32_t kv_slot(uint32_t il) const {
+        const uint32_t ip = phys_layer(il);
+        const bool shared = loop_shared_kv && ip >= loop_start && ip < loop_end && !recurrent_layer_arr[ip];
+        return shared ? ip + (loop_end - loop_start) * (n_loops - 1) : il;
     }
 
     uint32_t inkling_state_width(uint32_t il) const {

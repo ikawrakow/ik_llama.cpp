@@ -192,7 +192,7 @@ struct llama_vocab {
 
 private:
     struct impl;
-    std::unique_ptr<impl> pimpl;
+    std::shared_ptr<impl> pimpl;
 };
 
 const struct llama_vocab * llama_get_vocab(const struct llama_context * ctx);

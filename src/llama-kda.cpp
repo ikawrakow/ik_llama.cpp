@@ -399,6 +399,19 @@ ggml_tensor * delta_net::build_layer_attn_kda_nano_core(ggml_context * ctx0, ggm
     return out;
 }
 
+void delta_net::build_inputs(ggml_context * ctx0, const llm_build_cb & cb) const {
+    if (all_same_seq) {
+        lctx.inp_s_seq_qnext = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, batch.n_tokens);
+    } else {
+        lctx.inp_s_seq_qnext = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, batch.n_tokens);
+        lctx.inp_s_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, batch.n_tokens);
+        cb(lctx.inp_s_mask, "inp_s_mask", -1);
+        ggml_set_input(lctx.inp_s_mask);
+    }
+    cb(lctx.inp_s_seq_qnext, "inp_s_seq_qnext", -1);
+    ggml_set_input(lctx.inp_s_seq_qnext);
+}
+
 ggml_tensor * delta_net::build_gdp(ggml_context * ctx0, ggml_cgraph * gf, ggml_tensor * input,
         int il, const llm_build_cb & cb) const {
     const auto & hp = lctx.model.hparams;
@@ -426,10 +439,10 @@ ggml_tensor * delta_net::build_gdp(ggml_context * ctx0, ggml_cgraph * gf, ggml_t
 
     y = ggml_fused_mul_unary(ctx0, z, y, GGML_UNARY_OP_SILU);
 #if defined(GGML_USE_METAL) || defined(GGML_USE_VULKAN)
-    y = ggml_rms_norm(ctx0, ggml_reshape_2d(ctx0, y, width, heads * count), hp.f_norm_rms_eps);
+    y = ggml_rms_norm(ctx0, ggml_reshape_2d(ctx0, y, hp.ssm_d_inner / hp.ssm_n_group, hp.ssm_n_group * count), hp.f_norm_rms_eps);
     y = ggml_mul(ctx0, ggml_reshape_2d(ctx0, y, hp.ssm_d_inner, count), layer.ssm_norm);
 #else
-    y = ggml_fused_grouped_rms_norm(ctx0, y, layer.ssm_norm, hp.f_norm_rms_eps, heads);
+    y = ggml_fused_grouped_rms_norm(ctx0, y, layer.ssm_norm, hp.f_norm_rms_eps, hp.ssm_n_group);
 #endif
     auto out = llm_build_context::llm_build_lora_mm(lctx, ctx0, layer.ssm_out, y);
     cb(out, "gdb_out", il);

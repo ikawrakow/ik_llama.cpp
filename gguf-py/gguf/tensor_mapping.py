@@ -264,6 +264,22 @@ class TensorNameMap:
         MODEL_TENSOR.HC_ATTN_FN: ("model.layers.{bid}.mhc_attn",),
         MODEL_TENSOR.HC_FFN_FN:  ("model.layers.{bid}.mhc_ffn",),
 
+        MODEL_TENSOR.LOOP_COND_UP:      ("model.loop_conditioner.mlp.0",),
+        MODEL_TENSOR.LOOP_COND_DOWN:    ("model.loop_conditioner.mlp.2",),
+        MODEL_TENSOR.LOOP_ENTRY_NORM:   ("model.loop_seam.entry_norm",),
+        MODEL_TENSOR.LOOP_ENTRY_GAMMA:  ("model.loop_seam.entry_gamma",),
+        MODEL_TENSOR.LOOP_ENTRY_BETA:   ("model.loop_seam.entry_beta",),
+        MODEL_TENSOR.LOOP_INPUT_MIX:    ("model.loop_seam.input_mix",),
+        MODEL_TENSOR.LOOP_EXIT_GATE:    ("model.loop_seam.exit_gate",),
+        MODEL_TENSOR.STATE_UPDATE:      ("model.state_update.proj",),
+        MODEL_TENSOR.STATE_ALPHA:       ("model.state_update.base_alpha_raw",),
+        MODEL_TENSOR.LOOP_GAMMA:        ("model.layers.{bid}.loop_conditioning.gamma_head",),
+        MODEL_TENSOR.LOOP_BETA:         ("model.layers.{bid}.loop_conditioning.beta_head",),
+        MODEL_TENSOR.LOOP_GATE:         ("model.layers.{bid}.loop_conditioning.gate_head",),
+        MODEL_TENSOR.LOOP_ADAPTER_GATE: ("model.layers.{bid}.loop_conditioning.adapter_gate",),
+        MODEL_TENSOR.LOOP_ADAPTER_DOWN: ("model.layers.{bid}.loop_conditioning.down_proj",),
+        MODEL_TENSOR.LOOP_ADAPTER_UP:   ("model.layers.{bid}.loop_conditioning.up_proj",),
+
         # Dory (looped nGPT): raw learned per-channel scales and residual rates
         MODEL_TENSOR.OUTPUT_SCALE:    ("lm_head.logit_scale",),
         MODEL_TENSOR.ATTN_QK_SCALE:   ("backbone.layers.{bid}.mixer.sqk",),

@@ -183,6 +183,14 @@ static const char * hotswap_unsupported_reason(const llama_model & model, const 
         // load time; raw file bytes would be unscaled and wrong
         return "the constant nGPT rescale was folded into it at load time (llm_fold_dory_scales)";
     }
+    if (model.arch == LLM_ARCH_DORY2 &&
+        ((n.find(".attn_norm.") != std::string::npos && std::atoi(n.c_str() + 4) >= (int) model.hparams.loop_start) ||
+         n.find(".ssm_conv1d.") != std::string::npos ||
+         n.find("state_alpha.") != std::string::npos ||
+         (n.find("loop_") != std::string::npos && n.find("loop_adapter_up.") == std::string::npos &&
+          n.find("loop_adapter_down.") == std::string::npos))) {
+        return "the graph uses vectors computed from it at load time (llm_prepare_dory2)";
+    }
     if (model.arch == LLM_ARCH_BITNET && n.size() > 6 && n.compare(n.size() - 6, 6, ".scale") == 0) {
         // the scalar was copied into the paired weight's op_params at load
         // time and the graph reads it from there
